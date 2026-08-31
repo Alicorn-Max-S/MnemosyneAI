@@ -113,3 +113,74 @@ DREAMER_PROFILE_TEMPERATURE = 0.1
 ENTITY_GRAPH_NAME = "entity"
 TEMPORAL_GRAPH_NAME = "temporal"
 CAUSAL_GRAPH_NAME = "causal"
+
+# --- Phase 6: Refinement layer ---
+
+# MemRL Q-value tracking
+QVALUE_DEFAULT = 0.0
+QVALUE_LEARNING_RATE = 0.1            # alpha in the temporal-difference update
+QVALUE_POSITIVE_REWARD = 1.0          # explicit thumbs up
+QVALUE_NEGATIVE_REWARD = -0.5         # explicit thumbs down (asymmetric by design)
+QVALUE_IMPLICIT_POSITIVE = 0.05       # engaged response
+QVALUE_IMPLICIT_NEGATIVE = -0.05      # topic change
+QVALUE_WEIGHT_IN_COMPOSITE = 0.15     # scales the normalized Q into the composite score
+QVALUE_ZSCORE_WINDOW = 100            # notes considered for z-score normalization
+QVALUE_ZSCORE_MIN_SAMPLES = 10        # below this, Q-values are used unnormalized
+QVALUE_BOOST_CLAMP = 0.3              # boost is clamped to [-clamp, +clamp]
+QVALUE_STD_EPSILON = 1e-8             # guards against division by zero std
+
+# Feedback ingestion
+FEEDBACK_TYPE_THUMBS_UP = "thumbs_up"
+FEEDBACK_TYPE_THUMBS_DOWN = "thumbs_down"
+FEEDBACK_TYPE_CORRECTION = "correction"
+FEEDBACK_TYPE_IMPLICIT_POSITIVE = "implicit_positive"
+FEEDBACK_TYPE_IMPLICIT_NEGATIVE = "implicit_negative"
+FEEDBACK_SIGNAL_POSITIVE = "positive"
+FEEDBACK_SIGNAL_NEGATIVE = "negative"
+FEEDBACK_CORRECTION_CONFIDENCE = 0.3  # confidence the invalidated note drops to
+FEEDBACK_REPLACEMENT_PROVENANCE = "user_confirmed"
+FEEDBACK_REPLACEMENT_CONFIDENCE = 1.0
+FEEDBACK_SESSION_WINDOW = 10
+FEEDBACK_HISTORY_LIMIT = 50
+
+# Memory correction detection (pure heuristic — no LLM call)
+CORRECTION_SIMILARITY_THRESHOLD = 0.6
+CORRECTION_SIGNAL_WORDS = [
+    "no",
+    "actually",
+    "that's wrong",
+    "that's not right",
+    "i meant",
+    "correction",
+    "wrong",
+    "incorrect",
+]
+
+# Adaptive retrieval routing
+ROUTER_SIMPLE_THRESHOLD = 0.6         # score spread below this is a complex signal
+ROUTER_COMPLEX_BUDGET = 3             # max reflective iterations a complex query may spend
+ROUTER_DISTANCE_PERCENTILE = 75       # cosine-distance percentile treated as "far"
+ROUTER_MIN_CANDIDATES = 3             # fewer scoring candidates than this is a complex signal
+ROUTER_MIN_CANDIDATE_SCORE = 0.0      # a candidate counts only if its score exceeds this
+ROUTER_COMPLEX_SIGNAL_COUNT = 2       # signals that must fire to route as complex
+ROUTER_DISTANCE_TOP_K = 5             # top results embedded for the distance signal
+ROUTER_SIMPLE = "simple"
+ROUTER_COMPLEX = "complex"
+
+# MemR3 reflective loop
+MEMR3_MAX_ITERATIONS = 3
+MEMR3_EVIDENCE_CONFIDENCE_THRESHOLD = 0.7
+MEMR3_MASK_THRESHOLD = 0.85           # cosine above this means "already retrieved"
+MEMR3_REFLECT_MODEL = "deepseek/deepseek-v3.2"
+MEMR3_REFLECT_TEMPERATURE = 0.1
+MEMR3_REFLECT_MAX_RETRIES = 2
+MEMR3_REFLECT_RETRY_DELAYS = [1.0, 2.0]
+MEMR3_ACTION_RETRIEVE = "retrieve"
+MEMR3_ACTION_ANSWER = "answer"
+
+# Anti-sycophancy — agent-topic decay flagging
+ANTISYC_TOPIC_CLUSTER_CAP = 0.4
+ANTISYC_EPSILON = 0.1
+ANTISYC_AGENT_TOPIC_DECAY_SESSIONS = 3
+ANTISYC_CLUSTER_SIMILARITY = 0.75
+AGENT_TOPIC_PENALTY = 0.5             # multiplier applied to notes on flagged topics

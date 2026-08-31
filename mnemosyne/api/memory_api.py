@@ -5,13 +5,41 @@ import logging
 import os
 import re
 
-from mnemosyne.config import DEFAULT_DATA_DIR, RRF_K, SQLITE_DB_NAME
+from mnemosyne.config import (
+    DEFAULT_DATA_DIR,
+    FEEDBACK_HISTORY_LIMIT,
+    FEEDBACK_SIGNAL_NEGATIVE,
+    FEEDBACK_SIGNAL_POSITIVE,
+    FEEDBACK_TYPE_CORRECTION,
+    FEEDBACK_TYPE_IMPLICIT_NEGATIVE,
+    FEEDBACK_TYPE_IMPLICIT_POSITIVE,
+    FEEDBACK_TYPE_THUMBS_DOWN,
+    FEEDBACK_TYPE_THUMBS_UP,
+    RRF_K,
+    SQLITE_DB_NAME,
+)
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.dreamer import CycleResult, create_dreamer
 from mnemosyne.dreamer.gemini_client import GeminiClient
 from mnemosyne.graph import MAGMAGraph, create_magma_graph
 from mnemosyne.intelligence import create_reranker
-from mnemosyne.models import Message, Note, Peer, RetrievalResult, Session
+from mnemosyne.models import (
+    FeedbackEvent,
+    Message,
+    Note,
+    Peer,
+    ReflectiveResult,
+    RetrievalResult,
+    Session,
+)
+from mnemosyne.pipeline.deriver import Deriver
+from mnemosyne.refinement import (
+    create_agent_topic_tracker,
+    create_feedback_processor,
+    create_qvalue_tracker,
+    create_reflective_retriever,
+    create_router,
+)
 from mnemosyne.retrieval import create_retriever
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.zvec_store import ZvecStore
@@ -36,6 +64,12 @@ class MemoryAPI:
         self._colbert_reranker = None
         self._magma_graph: MAGMAGraph | None = None
         self._dreamer = None
+        self._qvalue_tracker = None
+        self._feedback = None
+        self._agent_topics = None
+        self._deriver: Deriver | None = None
+        self._router = None
+        self._reflective = None
 
     async def initialize(self) -> None:
         """Create stores, load embedder if not injected, and prepare for use."""
@@ -55,10 +89,38 @@ class MemoryAPI:
         # MAGMA entity graph
         self._magma_graph = create_magma_graph(self._sqlite)
 
-        # Retriever with ColBERT reranker
+        # Refinement layer — MemRL Q-values and feedback ingestion
+        self._qvalue_tracker = create_qvalue_tracker(self._sqlite)
+        self._feedback = create_feedback_processor(
+            self._sqlite, self._qvalue_tracker, self._embedder, self._zvec,
+        )
+
+        # Anti-sycophancy — tracks agent-introduced topics the user never took up
+        self._agent_topics = create_agent_topic_tracker(self._sqlite)
+
+        # Retriever with ColBERT reranker, Q-value boosting, and the
+        # anti-sycophancy guards (topic diversity cap + epsilon exploration)
         self._retriever = create_retriever(
             self._sqlite, self._zvec, self._embedder,
             colbert_reranker=self._colbert_reranker,
+            qvalue_tracker=self._qvalue_tracker,
+            agent_topic_tracker=self._agent_topics,
+        )
+
+        # Reflect client for MemR3 (optional — requires NOUSRESEARCH_API_KEY).
+        # Without it complex queries still route, but cannot reflect.
+        nous_key = os.environ.get("NOUSRESEARCH_API_KEY")
+        if nous_key:
+            self._deriver = Deriver(api_key=nous_key)
+            logger.info("Reflect client initialized with NousResearch API key")
+
+        # Adaptive routing + MemR3 reflective loop
+        self._router = create_router(self._embedder)
+        self._reflective = create_reflective_retriever(
+            self._retriever,
+            router=self._router,
+            deriver_client=self._deriver,
+            embedder=self._embedder,
         )
 
         # Dreamer (optional — requires GEMINI_API_KEY)
@@ -77,6 +139,11 @@ class MemoryAPI:
         """Shut down the SQLite connection and release references."""
         if self._sqlite:
             await self._sqlite.close()
+        if self._deriver:
+            await self._deriver.close()
+        self._deriver = None
+        self._router = None
+        self._reflective = None
         self._sqlite = None
         self._zvec = None
         self._embedder = None
@@ -84,6 +151,9 @@ class MemoryAPI:
         self._colbert_reranker = None
         self._magma_graph = None
         self._dreamer = None
+        self._qvalue_tracker = None
+        self._feedback = None
+        self._agent_topics = None
 
     # ── Delegated CRUD ─────────────────────────────────────────────
 
@@ -169,6 +239,20 @@ class MemoryAPI:
         """Run the full retrieval pipeline with scoring and dedup."""
         return await self._retriever.retrieve(query, peer_id, limit=limit)
 
+    # ── Reflective retrieval (Phase 6) ─────────────────────────────
+
+    async def retrieve_reflective(
+        self, query: str, peer_id: str, limit: int = 10
+    ) -> ReflectiveResult:
+        """Retrieve with adaptive routing, escalating complex queries to MemR3.
+
+        Simple queries cost one standard retrieval and return with
+        `is_complex=False`. Complex ones run the bounded retrieve/reflect loop.
+        Without NOUSRESEARCH_API_KEY the reflect step is unavailable and the
+        loop stops after its first pass.
+        """
+        return await self._reflective.retrieve(query, peer_id, limit=limit)
+
     # ── Dreamer (Phase 5) ──────────────────────────────────────────
 
     async def run_dreamer_cycle(self, peer_id: str) -> CycleResult:
@@ -198,6 +282,67 @@ class MemoryAPI:
         if peer is None:
             return None
         return peer.static_profile
+
+    # ── Feedback (Phase 6) ─────────────────────────────────────────
+
+    async def record_feedback(
+        self,
+        peer_id: str,
+        session_id: str | None,
+        note_ids: list[str],
+        feedback_type: str,
+        correction_text: str | None = None,
+    ) -> FeedbackEvent | Note:
+        """Record user feedback over surfaced notes and update their Q-values.
+
+        Args:
+            peer_id: Peer the feedback belongs to.
+            session_id: Session the feedback occurred in, if any.
+            note_ids: Notes that were surfaced. For corrections, the first ID
+                is the note being corrected.
+            feedback_type: One of "thumbs_up", "thumbs_down", "correction",
+                "implicit_positive", "implicit_negative".
+            correction_text: Replacement content — required for corrections.
+
+        Returns:
+            The replacement Note for corrections, otherwise the FeedbackEvent.
+
+        Raises:
+            ValueError: On an unknown feedback_type, or a correction missing
+                note_ids or correction_text.
+        """
+        if feedback_type == FEEDBACK_TYPE_THUMBS_UP:
+            return await self._feedback.record_thumbs_up(peer_id, session_id, note_ids)
+
+        if feedback_type == FEEDBACK_TYPE_THUMBS_DOWN:
+            return await self._feedback.record_thumbs_down(peer_id, session_id, note_ids)
+
+        if feedback_type == FEEDBACK_TYPE_IMPLICIT_POSITIVE:
+            return await self._feedback.record_implicit(
+                peer_id, session_id, note_ids, FEEDBACK_SIGNAL_POSITIVE
+            )
+
+        if feedback_type == FEEDBACK_TYPE_IMPLICIT_NEGATIVE:
+            return await self._feedback.record_implicit(
+                peer_id, session_id, note_ids, FEEDBACK_SIGNAL_NEGATIVE
+            )
+
+        if feedback_type == FEEDBACK_TYPE_CORRECTION:
+            if not note_ids:
+                raise ValueError("Correction feedback requires a note ID to correct")
+            if not correction_text:
+                raise ValueError("Correction feedback requires correction_text")
+            return await self._feedback.record_correction(
+                peer_id, session_id, note_ids[0], correction_text
+            )
+
+        raise ValueError(f"Unknown feedback_type {feedback_type!r}")
+
+    async def get_feedback_history(
+        self, peer_id: str, limit: int = FEEDBACK_HISTORY_LIMIT
+    ) -> list[FeedbackEvent]:
+        """Return the peer's most recent feedback events, newest first."""
+        return await self._feedback.get_feedback_history(peer_id, limit=limit)
 
     # ── Search ─────────────────────────────────────────────────────
 

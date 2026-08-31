@@ -1,12 +1,13 @@
 """Unit tests for Retriever with real SQLite, mocked Embedder and ZvecStore."""
 
 import asyncio
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
 
 from mnemosyne.models import RetrievalResult
+from mnemosyne.refinement.qvalue import QValueTracker
 from mnemosyne.retrieval.retriever import Retriever
 
 
@@ -295,3 +296,128 @@ class TestRetrieverScoring:
         results = await retriever.retrieve("inference item", peer.id)
         assert len(results) >= 1
         assert results[0].inference_discount == 0.7
+
+
+# ── TestRetrieverInvalidatedNotes ────────────────────────────────
+
+
+class TestRetrieverInvalidatedNotes:
+    """Invalidated notes stay in the database but never surface."""
+
+    @pytest.mark.asyncio
+    async def test_invalidated_note_excluded(self, retriever, store, mock_zvec):
+        peer, notes = await _create_peer_and_notes(store, "tara", ["tara stale fact here"])
+        mock_zvec.search.return_value = [{"id": notes[0].id, "score": 0.9}]
+
+        before = await retriever.retrieve("stale fact", peer.id)
+        assert len(before) == 1
+
+        await store.invalidate_note(notes[0].id, invalidated_by="replacement-id")
+        after = await retriever.retrieve("stale fact", peer.id)
+        assert after == []
+
+    @pytest.mark.asyncio
+    async def test_invalidated_note_still_in_database(self, retriever, store, mock_zvec):
+        peer, notes = await _create_peer_and_notes(store, "ugo", ["ugo stale fact here"])
+        await store.invalidate_note(notes[0].id, invalidated_by="replacement-id")
+
+        stored = await store.get_note(notes[0].id)
+        assert stored is not None
+        assert stored.is_invalidated is True
+        assert stored.invalidated_by == "replacement-id"
+
+    @pytest.mark.asyncio
+    async def test_replacement_still_surfaces(self, retriever, store, mock_zvec):
+        peer, notes = await _create_peer_and_notes(
+            store, "vlad", ["vlad old detail here", "vlad new detail here"]
+        )
+        await store.invalidate_note(notes[0].id, invalidated_by=notes[1].id)
+        mock_zvec.search.return_value = [
+            {"id": n.id, "score": 0.9} for n in notes
+        ]
+
+        results = await retriever.retrieve("detail here", peer.id)
+        returned = {r.note.id for r in results}
+        assert notes[1].id in returned
+        assert notes[0].id not in returned
+
+    @pytest.mark.asyncio
+    async def test_invalidated_note_excluded_from_link_expansion(
+        self, retriever, store, mock_zvec
+    ):
+        peer, notes = await _create_peer_and_notes(
+            store, "wendy", ["wendy seed topic here", "wendy linked topic detail"]
+        )
+        await store.create_link(notes[0].id, notes[1].id, "semantic", strength=0.9)
+        await store.invalidate_note(notes[1].id, invalidated_by="replacement-id")
+        mock_zvec.search.return_value = [{"id": notes[0].id, "score": 0.9}]
+
+        results = await retriever.retrieve("seed topic", peer.id)
+        assert notes[1].id not in {r.note.id for r in results}
+
+
+# ── TestRetrieverQValueBoost ─────────────────────────────────────
+
+
+class TestRetrieverQValueBoost:
+    """Learned Q-values shift ranking without a tracker being required."""
+
+    @pytest.mark.asyncio
+    async def test_no_tracker_leaves_boost_at_zero(self, retriever, store, mock_zvec):
+        peer, notes = await _create_peer_and_notes(store, "xander", ["xander plain note"])
+        mock_zvec.search.return_value = [{"id": notes[0].id, "score": 0.9}]
+        results = await retriever.retrieve("plain note", peer.id)
+        assert results[0].q_value_boost == 0.0
+        assert results[0].agent_topic_penalty == 1.0
+
+    @pytest.mark.asyncio
+    async def test_boost_applied_when_tracker_present(self, store, mock_zvec, mock_embedder):
+        peer, notes = await _create_peer_and_notes(
+            store, "yara", [f"yara ranked note {i}" for i in range(12)]
+        )
+        # One clear favourite against a flat field.
+        await store.update_qvalue(notes[0].id, 1.0)
+
+        tracker = QValueTracker(store)
+        retriever = Retriever(store, mock_zvec, mock_embedder, qvalue_tracker=tracker)
+        mock_zvec.search.return_value = [{"id": n.id, "score": 0.5} for n in notes]
+
+        results = await retriever.retrieve("ranked note", peer.id, limit=12)
+        by_id = {r.note.id: r for r in results}
+        assert by_id[notes[0].id].q_value_boost > 0.0
+        assert by_id[notes[1].id].q_value_boost < 0.0
+
+    @pytest.mark.asyncio
+    async def test_boost_raises_score_above_unboosted_peer(
+        self, store, mock_zvec, mock_embedder
+    ):
+        peer, notes = await _create_peer_and_notes(
+            store, "zoe", [f"zoe ranked note {i}" for i in range(12)]
+        )
+        tracker = QValueTracker(store)
+        retriever = Retriever(store, mock_zvec, mock_embedder, qvalue_tracker=tracker)
+        mock_zvec.search.return_value = [{"id": n.id, "score": 0.5} for n in notes]
+
+        baseline = {r.note.id: r.score for r in await retriever.retrieve(
+            "ranked note", peer.id, limit=12
+        )}
+
+        await store.update_qvalue(notes[-1].id, 1.0)
+        boosted = {r.note.id: r.score for r in await retriever.retrieve(
+            "ranked note", peer.id, limit=12
+        )}
+        assert boosted[notes[-1].id] > baseline[notes[-1].id]
+
+    @pytest.mark.asyncio
+    async def test_tracker_failure_degrades_gracefully(
+        self, store, mock_zvec, mock_embedder
+    ):
+        peer, notes = await _create_peer_and_notes(store, "adam", ["adam resilient note"])
+        tracker = MagicMock()
+        tracker.get_qvalue_boosts = AsyncMock(side_effect=Exception("q broken"))
+        retriever = Retriever(store, mock_zvec, mock_embedder, qvalue_tracker=tracker)
+        mock_zvec.search.return_value = [{"id": notes[0].id, "score": 0.9}]
+
+        results = await retriever.retrieve("resilient note", peer.id)
+        assert len(results) == 1
+        assert results[0].q_value_boost == 0.0

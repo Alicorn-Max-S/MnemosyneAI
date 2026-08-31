@@ -16,8 +16,13 @@ from mnemosyne.config import (
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import RetrievalResult
+from mnemosyne.refinement.antisycophancy import (
+    apply_epsilon_exploration,
+    enforce_topic_diversity,
+)
 from mnemosyne.retrieval.fusion import mmr_dedup, rrf_fuse
 from mnemosyne.retrieval.scorer import (
+    compute_agent_topic_penalty,
     compute_composite_score,
     compute_decay_strength,
     compute_inference_discount,
@@ -42,12 +47,27 @@ class Retriever:
         zvec_store: ZvecStore,
         embedder: Embedder,
         colbert_reranker=None,
+        qvalue_tracker=None,
+        agent_topic_tracker=None,
+        enable_antisycophancy: bool = True,
     ) -> None:
-        """Initialize with store and embedder references."""
+        """Initialize with store and embedder references.
+
+        `agent_topic_tracker` supplies the note IDs on agent-introduced topics
+        flagged for decay. `enable_antisycophancy` turns off the topic-diversity
+        cap and epsilon exploration — useful when a caller needs retrieval to be
+        deterministic; the provenance weighting in the scorer stays on either way.
+        """
         self._db = sqlite_store
         self._zvec = zvec_store
         self._embedder = embedder
         self._reranker = colbert_reranker
+        self._qvalue = qvalue_tracker
+        self._agent_topics = agent_topic_tracker
+        self._antisycophancy = enable_antisycophancy
+        # Note IDs on agent-introduced topics flagged for decay.  Populated by
+        # the AgentTopicTracker; empty means no note is penalized.
+        self._flagged_note_ids: set[str] = set()
 
     @staticmethod
     def _sanitize_fts_query(query: str) -> str:
@@ -148,10 +168,12 @@ class Retriever:
             else:
                 source_map[nid] = "vector"
 
-        # 5. Hydrate — batch fetch and filter by peer_id
+        # 5. Hydrate — batch fetch, filter by peer_id, drop invalidated notes
         notes_map = await self._db.get_notes_by_ids(all_ids)
         notes_map = {
-            nid: note for nid, note in notes_map.items() if note.peer_id == peer_id
+            nid: note
+            for nid, note in notes_map.items()
+            if note.peer_id == peer_id and not note.is_invalidated
         }
 
         if not notes_map:
@@ -171,7 +193,7 @@ class Retriever:
                 seed_ids, depth=LINK_EXPANSION_DEPTH, max_per_seed=LINK_EXPANSION_MAX
             )
             for note in linked_notes:
-                if note.peer_id != peer_id:
+                if note.peer_id != peer_id or note.is_invalidated:
                     continue
                 if note.id in notes_map:
                     continue
@@ -192,6 +214,27 @@ class Retriever:
         # Get total memories once for decay formula
         total_memories = await self._db.count_notes(peer_id)
 
+        # Notes on agent-introduced topics the user never picked up.  Best-effort:
+        # a tracker failure scores those notes without the penalty.
+        flagged_ids: set[str] = self._flagged_note_ids
+        if self._agent_topics is not None:
+            try:
+                flagged_ids = set(await self._agent_topics.get_flagged_notes(peer_id))
+            except Exception:
+                logger.warning("Agent-topic lookup failed, scoring without the penalty")
+                flagged_ids = self._flagged_note_ids
+
+        # Q-value boosts — one normalization pass for all candidates
+        q_boosts: dict[str, float] = {}
+        if self._qvalue is not None:
+            try:
+                q_boosts = await self._qvalue.get_qvalue_boosts(
+                    peer_id, {nid: n.q_value for nid, n in notes_map.items()}
+                )
+            except Exception:
+                logger.warning("Q-value boost failed, scoring without learned utility")
+                q_boosts = {}
+
         # 9. Composite score
         now = datetime.now(timezone.utc)
         results: list[RetrievalResult] = []
@@ -209,7 +252,13 @@ class Retriever:
             prov = compute_provenance_weight(note.provenance)
             fatigue = compute_surfacing_fatigue(note.times_surfaced)
             inf_disc = compute_inference_discount(note.note_type)
-            composite = compute_composite_score(rrf, decay, prov, fatigue, inf_disc)
+            q_boost = q_boosts.get(nid, 0.0)
+            topic_penalty = compute_agent_topic_penalty(nid, flagged_ids)
+            composite = compute_composite_score(
+                rrf, decay, prov, fatigue, inf_disc,
+                q_boost=q_boost,
+                agent_topic_penalty=topic_penalty,
+            )
 
             results.append(
                 RetrievalResult(
@@ -222,6 +271,8 @@ class Retriever:
                     fatigue_factor=fatigue,
                     inference_discount=inf_disc,
                     colbert_score=None,
+                    q_value_boost=q_boost,
+                    agent_topic_penalty=topic_penalty,
                     source=source_map.get(nid, "fts"),
                 )
             )
@@ -264,6 +315,8 @@ class Retriever:
                                     fatigue_factor=r.fatigue_factor,
                                     inference_discount=r.inference_discount,
                                     colbert_score=rerank_map[nid],
+                                    q_value_boost=r.q_value_boost,
+                                    agent_topic_penalty=r.agent_topic_penalty,
                                     source=r.source,
                                 )
                             )
@@ -275,10 +328,28 @@ class Retriever:
             # Phase 3 fallback — MMR dedup
             results = await self._mmr_dedup_results(results, vec_set)
 
-        # 12. Truncate
+        # 12. Anti-sycophancy — topic diversity cap, then epsilon exploration.
+        #     Both are enhancements layered on top of a result set that is
+        #     already correct, so each runs under its own guard: if one throws,
+        #     the user still gets their memories.
+        if self._antisycophancy:
+            try:
+                results = await enforce_topic_diversity(results, self._embedder)
+            except Exception:
+                logger.warning("Topic diversity cap failed, skipping it")
+
+        # 13. Truncate.  This runs before exploration so the injected note lands
+        #     inside the window the caller actually receives — swapping the
+        #     lowest of 30 candidates when only 10 are returned would be a no-op.
         results = results[:limit]
 
-        # 13. Record access
+        if self._antisycophancy:
+            try:
+                results = await apply_epsilon_exploration(results, peer_id, self._db)
+            except Exception:
+                logger.warning("Epsilon exploration failed, skipping it")
+
+        # 14. Record access
         returned_ids = [r.note.id for r in results]
         if returned_ids:
             await self._db.record_access(returned_ids)

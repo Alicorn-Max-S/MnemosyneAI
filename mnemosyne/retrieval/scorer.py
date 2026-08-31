@@ -7,7 +7,10 @@ Formulas from mnemosyne_architecture_spec.md.
 import logging
 from math import exp
 
+from collections.abc import Container
+
 from mnemosyne.config import (
+    AGENT_TOPIC_PENALTY,
     DECAY_ACCESS_BOOST,
     DECAY_HIGH_IMPORTANCE_FLOOR,
     DECAY_HIGH_IMPORTANCE_THRESHOLD,
@@ -80,12 +83,40 @@ def compute_inference_discount(note_type: str) -> float:
     return 1.0
 
 
+def compute_agent_topic_penalty(
+    note_id: str, flagged_ids: Container[str] | None
+) -> float:
+    """Return the penalty for notes on agent-introduced topics.
+
+    Notes whose topic keeps resurfacing without organic user mention are
+    flagged for decay and have their score halved.
+    """
+    if not flagged_ids:
+        return 1.0
+    return AGENT_TOPIC_PENALTY if note_id in flagged_ids else 1.0
+
+
 def compute_composite_score(
     rrf_score: float,
     decay: float,
     provenance: float,
     fatigue: float,
     inference_discount: float,
+    q_boost: float = 0.0,
+    agent_topic_penalty: float = 1.0,
 ) -> float:
-    """Multiply all scoring factors into a single composite score."""
-    return rrf_score * decay * provenance * fatigue * inference_discount
+    """Combine all scoring factors into a single composite score.
+
+    Multiplicative factors scale the fused rank score; the learned Q-value is
+    added on top rather than multiplied, so one bad Q-value can never zero out
+    an otherwise relevant memory.
+    """
+    base = (
+        rrf_score
+        * decay
+        * provenance
+        * fatigue
+        * inference_discount
+        * agent_topic_penalty
+    )
+    return base + q_boost

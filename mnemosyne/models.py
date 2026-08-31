@@ -94,6 +94,9 @@ class Note(BaseModel):
     decay_score: float = 1.0
     is_buffered: bool = True
     canonical_note_id: str | None = None
+    is_invalidated: bool = False
+    invalidated_by: str | None = None
+    correction_of: str | None = None
     created_at: str
     updated_at: str
     zvec_id: str | None = None
@@ -109,6 +112,8 @@ class Note(BaseModel):
         # SQLite stores bools as 0/1
         if "is_buffered" in data:
             data["is_buffered"] = bool(data["is_buffered"])
+        if "is_invalidated" in data:
+            data["is_invalidated"] = bool(data["is_invalidated"])
         return cls(**data)
 
 
@@ -188,4 +193,37 @@ class RetrievalResult(BaseModel):
     fatigue_factor: float
     inference_discount: float
     colbert_score: float | None = None
+    q_value_boost: float = 0.0
+    agent_topic_penalty: float = 1.0
     source: str
+
+
+class ReflectiveResult(BaseModel):
+    """The outcome of a MemR3 reflective retrieval, with its evidence trail."""
+
+    results: list[RetrievalResult] = Field(default_factory=list)
+    is_complex: bool = False
+    iterations: int = 0
+    evidence: dict[str, str] = Field(default_factory=dict)
+    gaps: list[str] = Field(default_factory=list)
+    latency_ms: float = 0.0
+
+
+class FeedbackEvent(BaseModel):
+    """A recorded user feedback signal over a set of surfaced notes."""
+
+    id: str
+    peer_id: str
+    session_id: str | None = None
+    note_ids: list[str] = Field(default_factory=list)
+    feedback_type: str
+    correction_text: str | None = None
+    created_at: str
+
+    @classmethod
+    def from_row(cls, row: dict) -> "FeedbackEvent":
+        """Construct from an aiosqlite Row dict."""
+        data = dict(row)
+        if isinstance(data.get("note_ids"), str):
+            data["note_ids"] = json.loads(data["note_ids"])
+        return cls(**data)

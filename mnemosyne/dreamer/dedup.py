@@ -10,6 +10,7 @@ import numpy as np
 
 from mnemosyne.config import DEDUP_COSINE_THRESHOLD, DEDUP_MIN_CLUSTER_SIZE
 from mnemosyne.db.sqlite_store import SQLiteStore
+from mnemosyne.utils.unionfind import UnionFind as _UnionFind
 from mnemosyne.vectors.embedder import Embedder
 
 logger = logging.getLogger(__name__)
@@ -22,32 +23,6 @@ class DedupResult:
     notes_processed: int
     clusters_found: int
     notes_merged: int
-
-
-class _UnionFind:
-    """Disjoint-set with path compression and union by rank."""
-
-    def __init__(self, elements: list[str]) -> None:
-        """Initialize each element as its own root."""
-        self._parent: dict[str, str] = {e: e for e in elements}
-        self._rank: dict[str, int] = {e: 0 for e in elements}
-
-    def find(self, x: str) -> str:
-        """Find root of x with path compression."""
-        if self._parent[x] != x:
-            self._parent[x] = self.find(self._parent[x])
-        return self._parent[x]
-
-    def union(self, x: str, y: str) -> None:
-        """Merge sets containing x and y by rank."""
-        rx, ry = self.find(x), self.find(y)
-        if rx == ry:
-            return
-        if self._rank[rx] < self._rank[ry]:
-            rx, ry = ry, rx
-        self._parent[ry] = rx
-        if self._rank[rx] == self._rank[ry]:
-            self._rank[rx] += 1
 
 
 class DedupProcessor:

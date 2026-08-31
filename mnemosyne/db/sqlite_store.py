@@ -6,10 +6,40 @@ from datetime import datetime, timezone
 
 import aiosqlite
 
-from mnemosyne.models import Link, Message, Note, Peer, PeerProfile, Session, TaskItem
+from mnemosyne.models import (
+    FeedbackEvent,
+    Link,
+    Message,
+    Note,
+    Peer,
+    PeerProfile,
+    Session,
+    TaskItem,
+)
 from mnemosyne.utils.ids import generate_id
 
 logger = logging.getLogger(__name__)
+
+# Columns added after the initial schema, applied to pre-existing databases by
+# _migrate_columns().  Values are literal DDL fragments — no caller input.
+_ADDED_COLUMNS: dict[str, dict[str, str]] = {
+    "notes": {
+        "is_invalidated": "is_invalidated INTEGER NOT NULL DEFAULT 0",
+        "invalidated_by": "invalidated_by TEXT",
+        "correction_of": "correction_of TEXT",
+    },
+}
+
+
+# Columns update_agent_topic() is allowed to set.  Keys are validated against
+# this set before any SQL is built.
+_AGENT_TOPIC_COLUMNS = frozenset({
+    "topic_cluster",
+    "consecutive_agent_sessions",
+    "last_organic_session_id",
+    "last_seen_session_id",
+    "flagged_for_decay",
+})
 
 
 def _utcnow() -> str:
@@ -45,6 +75,7 @@ class SQLiteStore:
         await self._db.execute("PRAGMA foreign_keys = ON")
 
         await self._create_tables()
+        await self._migrate_columns()
         await self._create_fts()
         await self._create_indexes()
 
@@ -126,6 +157,9 @@ class SQLiteStore:
                 decay_score REAL NOT NULL DEFAULT 1.0,
                 is_buffered INTEGER NOT NULL DEFAULT 1,
                 canonical_note_id TEXT,
+                is_invalidated INTEGER NOT NULL DEFAULT 0,
+                invalidated_by TEXT,
+                correction_of TEXT,
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 zvec_id TEXT
@@ -180,7 +214,48 @@ class SQLiteStore:
                 num_tokens INTEGER NOT NULL,
                 created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
             );
+
+            CREATE TABLE IF NOT EXISTS feedback_events (
+                id TEXT PRIMARY KEY,
+                peer_id TEXT NOT NULL REFERENCES peers(id),
+                session_id TEXT REFERENCES sessions(id),
+                note_ids TEXT NOT NULL DEFAULT '[]',
+                feedback_type TEXT NOT NULL,
+                correction_text TEXT,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_topic_tracker (
+                id TEXT PRIMARY KEY,
+                peer_id TEXT NOT NULL REFERENCES peers(id),
+                topic_cluster TEXT NOT NULL,
+                consecutive_agent_sessions INTEGER NOT NULL DEFAULT 0,
+                last_organic_session_id TEXT,
+                last_seen_session_id TEXT,
+                flagged_for_decay INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
         """)
+
+    async def _migrate_columns(self) -> None:
+        """Add columns introduced after the initial schema to pre-existing tables.
+
+        ``CREATE TABLE IF NOT EXISTS`` is a no-op on databases created by an
+        earlier version, so newer columns are added here with ALTER TABLE.
+        Column names and DDL fragments come from the module-level
+        ``_ADDED_COLUMNS`` constant — never from caller input.
+        """
+        for table, columns in _ADDED_COLUMNS.items():
+            cursor = await self._db.execute(f"PRAGMA table_info({table})")
+            rows = await cursor.fetchall()
+            existing = {row["name"] for row in rows}
+            for column, ddl in columns.items():
+                if column in existing:
+                    continue
+                await self._db.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+                logger.info("Migrated %s: added column %s", table, column)
+        await self._db.commit()
 
     async def _create_fts(self) -> None:
         """Create FTS5 virtual table and sync triggers."""
@@ -230,6 +305,11 @@ class SQLiteStore:
             CREATE INDEX IF NOT EXISTS idx_entity_mentions_peer_id ON entity_mentions(peer_id);
             CREATE INDEX IF NOT EXISTS idx_entity_mentions_entity_name ON entity_mentions(entity_name);
             CREATE INDEX IF NOT EXISTS idx_entity_mentions_note_id ON entity_mentions(note_id);
+            CREATE INDEX IF NOT EXISTS idx_notes_is_invalidated ON notes(is_invalidated);
+            CREATE INDEX IF NOT EXISTS idx_notes_q_value ON notes(q_value);
+            CREATE INDEX IF NOT EXISTS idx_feedback_events_peer_id ON feedback_events(peer_id);
+            CREATE INDEX IF NOT EXISTS idx_feedback_events_session_id ON feedback_events(session_id);
+            CREATE INDEX IF NOT EXISTS idx_agent_topic_tracker_peer_id ON agent_topic_tracker(peer_id);
         """)
 
     # ── Peers ───────────────────────────────────────────────────────
@@ -413,6 +493,7 @@ class SQLiteStore:
         confidence: float = 0.8,
         is_buffered: bool = True,
         zvec_id: str | None = None,
+        correction_of: str | None = None,
     ) -> Note:
         """Create a new note."""
         note_id = generate_id()
@@ -421,8 +502,8 @@ class SQLiteStore:
                    id, peer_id, session_id, source_message_id, content,
                    context_description, keywords, tags, note_type, provenance,
                    durability, emotional_weight, importance, confidence,
-                   is_buffered, zvec_id
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   is_buffered, zvec_id, correction_of
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 note_id, peer_id, session_id, source_message_id, content,
                 context_description,
@@ -430,7 +511,7 @@ class SQLiteStore:
                 json.dumps(tags or []),
                 note_type, provenance, durability,
                 emotional_weight, importance, confidence,
-                int(is_buffered), zvec_id,
+                int(is_buffered), zvec_id, correction_of,
             ),
         )
         await self._db.commit()
@@ -456,7 +537,7 @@ class SQLiteStore:
         for key, value in kwargs.items():
             if key in ("keywords", "tags") and isinstance(value, list):
                 value = json.dumps(value)
-            elif key == "is_buffered" and isinstance(value, bool):
+            elif key in ("is_buffered", "is_invalidated") and isinstance(value, bool):
                 value = int(value)
             sets.append(f"{key} = ?")
             values.append(value)
@@ -943,6 +1024,233 @@ class SQLiteStore:
         )
         row = await cursor.fetchone()
         return row[0]
+
+    # ── Q-Values and Feedback ────────────────────────────────────
+
+    async def update_qvalue(self, note_id: str, q_value: float) -> None:
+        """Set the Q-value for a single note."""
+        await self._db.execute(
+            "UPDATE notes SET q_value = ?, updated_at = ? WHERE id = ?",
+            (q_value, _utcnow(), note_id),
+        )
+        await self._db.commit()
+
+    async def batch_update_qvalues(self, updates: dict[str, float]) -> None:
+        """Set Q-values for multiple notes in a single transaction."""
+        if not updates:
+            return
+        now = _utcnow()
+        await self._db.executemany(
+            "UPDATE notes SET q_value = ?, updated_at = ? WHERE id = ?",
+            [(q_value, now, note_id) for note_id, q_value in updates.items()],
+        )
+        await self._db.commit()
+
+    async def get_qvalues(
+        self, peer_id: str, limit: int = 100
+    ) -> dict[str, float]:
+        """Return {note_id: q_value} for a peer's most recent notes.
+
+        Ordered by created_at descending; dict insertion order preserves it.
+        """
+        cursor = await self._db.execute(
+            """SELECT id, q_value FROM notes
+               WHERE peer_id = ?
+               ORDER BY created_at DESC
+               LIMIT ?""",
+            (peer_id, limit),
+        )
+        rows = await cursor.fetchall()
+        return {row["id"]: row["q_value"] for row in rows}
+
+    async def get_notes_by_qvalue(
+        self, peer_id: str, limit: int = 10
+    ) -> list[Note]:
+        """Return a peer's notes sorted by q_value descending."""
+        cursor = await self._db.execute(
+            """SELECT * FROM notes
+               WHERE peer_id = ?
+               ORDER BY q_value DESC, created_at DESC
+               LIMIT ?""",
+            (peer_id, limit),
+        )
+        rows = await cursor.fetchall()
+        return [Note.from_row(dict(r)) for r in rows]
+
+    async def invalidate_note(
+        self, note_id: str, invalidated_by: str | None = None
+    ) -> Note | None:
+        """Mark a note invalidated, recording the note that replaced it.
+
+        The note is never deleted — it is excluded from retrieval instead.
+        """
+        await self._db.execute(
+            """UPDATE notes
+               SET is_invalidated = 1, invalidated_by = ?, updated_at = ?
+               WHERE id = ?""",
+            (invalidated_by, _utcnow(), note_id),
+        )
+        await self._db.commit()
+        return await self.get_note(note_id)
+
+    async def create_feedback_event(
+        self,
+        peer_id: str,
+        note_ids: list[str],
+        feedback_type: str,
+        session_id: str | None = None,
+        correction_text: str | None = None,
+    ) -> FeedbackEvent:
+        """Record a user feedback event over a set of surfaced notes."""
+        event_id = generate_id()
+        await self._db.execute(
+            """INSERT INTO feedback_events
+               (id, peer_id, session_id, note_ids, feedback_type, correction_text)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                event_id,
+                peer_id,
+                session_id,
+                json.dumps(note_ids or []),
+                feedback_type,
+                correction_text,
+            ),
+        )
+        await self._db.commit()
+        cursor = await self._db.execute(
+            "SELECT * FROM feedback_events WHERE id = ?", (event_id,)
+        )
+        row = await cursor.fetchone()
+        return FeedbackEvent.from_row(dict(row))
+
+    async def get_feedback_events(
+        self, peer_id: str, limit: int = 50
+    ) -> list[FeedbackEvent]:
+        """Return a peer's most recent feedback events, newest first."""
+        cursor = await self._db.execute(
+            """SELECT * FROM feedback_events
+               WHERE peer_id = ?
+               ORDER BY created_at DESC, rowid DESC
+               LIMIT ?""",
+            (peer_id, limit),
+        )
+        rows = await cursor.fetchall()
+        return [FeedbackEvent.from_row(dict(r)) for r in rows]
+
+    # ── Anti-Sycophancy ──────────────────────────────────────────
+
+    async def get_random_note(
+        self, peer_id: str, exclude_ids: list[str] | None = None
+    ) -> Note | None:
+        """Return one random live note for a peer, or None if there is none.
+
+        Invalidated notes are never eligible. `exclude_ids` drops notes the
+        caller already has — used by epsilon-greedy exploration to pick a memory
+        the query did not surface.
+        """
+        sql = "SELECT * FROM notes WHERE peer_id = ? AND is_invalidated = 0"
+        params: list[object] = [peer_id]
+        if exclude_ids:
+            placeholders = ", ".join("?" for _ in exclude_ids)
+            sql += f" AND id NOT IN ({placeholders})"
+            params.extend(exclude_ids)
+        sql += " ORDER BY RANDOM() LIMIT 1"
+
+        cursor = await self._db.execute(sql, params)
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return Note.from_row(dict(row))
+
+    async def create_agent_topic(
+        self,
+        peer_id: str,
+        topic_cluster: str,
+        consecutive_agent_sessions: int = 0,
+        last_organic_session_id: str | None = None,
+        last_seen_session_id: str | None = None,
+        flagged_for_decay: bool = False,
+    ) -> dict:
+        """Start tracking an agent-introduced topic, returning the new row."""
+        topic_id = generate_id()
+        await self._db.execute(
+            """INSERT INTO agent_topic_tracker (
+                   id, peer_id, topic_cluster, consecutive_agent_sessions,
+                   last_organic_session_id, last_seen_session_id, flagged_for_decay
+               ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                topic_id, peer_id, topic_cluster, consecutive_agent_sessions,
+                last_organic_session_id, last_seen_session_id, int(flagged_for_decay),
+            ),
+        )
+        await self._db.commit()
+        cursor = await self._db.execute(
+            "SELECT * FROM agent_topic_tracker WHERE id = ?", (topic_id,)
+        )
+        row = await cursor.fetchone()
+        return dict(row)
+
+    async def get_agent_topics(self, peer_id: str) -> list[dict]:
+        """Return every tracked topic for a peer, oldest first."""
+        cursor = await self._db.execute(
+            """SELECT * FROM agent_topic_tracker
+               WHERE peer_id = ?
+               ORDER BY created_at, rowid""",
+            (peer_id,),
+        )
+        rows = await cursor.fetchall()
+        return [dict(r) for r in rows]
+
+    async def get_flagged_agent_topics(self, peer_id: str) -> list[dict]:
+        """Return the peer's topics flagged for decay."""
+        cursor = await self._db.execute(
+            """SELECT * FROM agent_topic_tracker
+               WHERE peer_id = ? AND flagged_for_decay = 1
+               ORDER BY created_at, rowid""",
+            (peer_id,),
+        )
+        rows = await cursor.fetchall()
+        return [dict(r) for r in rows]
+
+    async def update_agent_topic(self, topic_id: str, **kwargs: object) -> dict | None:
+        """Update tracked-topic fields, refreshing updated_at.
+
+        Only columns in `_AGENT_TOPIC_COLUMNS` may be set; anything else raises,
+        so a typo can never build unexpected SQL.
+        """
+        if not kwargs:
+            return await self.get_agent_topic(topic_id)
+
+        unknown = set(kwargs) - _AGENT_TOPIC_COLUMNS
+        if unknown:
+            raise ValueError(
+                f"Cannot update unknown agent_topic_tracker column(s): {sorted(unknown)}"
+            )
+
+        sets = []
+        values: list[object] = []
+        for key, value in kwargs.items():
+            if key == "flagged_for_decay" and isinstance(value, bool):
+                value = int(value)
+            sets.append(f"{key} = ?")
+            values.append(value)
+
+        sets.append("updated_at = ?")
+        values.append(_utcnow())
+        values.append(topic_id)
+        await self._db.execute(
+            f"UPDATE agent_topic_tracker SET {', '.join(sets)} WHERE id = ?", values
+        )
+        await self._db.commit()
+        return await self.get_agent_topic(topic_id)
+
+    async def get_agent_topic(self, topic_id: str) -> dict | None:
+        """Get one tracked topic by ID."""
+        cursor = await self._db.execute(
+            "SELECT * FROM agent_topic_tracker WHERE id = ?", (topic_id,)
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row is not None else None
 
     async def get_permanent_notes(
         self, peer_id: str, limit: int = 50

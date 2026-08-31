@@ -82,7 +82,13 @@ class Deriver:
             "Authorization": f"Bearer {api_key}",
         }
 
-    async def _call_api(self, messages: list[dict], temperature: float) -> dict:
+    async def _call_api(
+        self,
+        messages: list[dict],
+        temperature: float,
+        max_retries: int = DERIVER_MAX_RETRIES,
+        retry_delays: list[float] = DERIVER_RETRY_DELAYS,
+    ) -> dict:
         """Send a chat completion request with retry logic. Returns parsed JSON content."""
         body = {
             "model": self._model,
@@ -92,7 +98,11 @@ class Deriver:
         }
         parse_failures = 0
 
-        for attempt in range(DERIVER_MAX_RETRIES):
+        def _delay(attempt: int) -> float:
+            """Backoff for the given 0-indexed attempt, clamped to the configured tail."""
+            return retry_delays[min(attempt, len(retry_delays) - 1)]
+
+        for attempt in range(max_retries):
             try:
                 response = await self._client.post(
                     f"{self._base_url}/chat/completions",
@@ -101,18 +111,18 @@ class Deriver:
                 )
             except httpx.HTTPError as exc:
                 logger.warning("HTTP error on attempt %d: %s", attempt + 1, exc)
-                if attempt < DERIVER_MAX_RETRIES - 1:
-                    await asyncio.sleep(DERIVER_RETRY_DELAYS[attempt])
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(_delay(attempt))
                     continue
-                raise DeriverAPIError(f"All {DERIVER_MAX_RETRIES} attempts failed") from exc
+                raise DeriverAPIError(f"All {max_retries} attempts failed") from exc
 
             status = response.status_code
             if status == 429 or status >= 500:
                 logger.warning("Retryable status %d on attempt %d", status, attempt + 1)
-                if attempt < DERIVER_MAX_RETRIES - 1:
-                    await asyncio.sleep(DERIVER_RETRY_DELAYS[attempt])
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(_delay(attempt))
                     continue
-                raise DeriverAPIError(f"API returned {status} after {DERIVER_MAX_RETRIES} attempts")
+                raise DeriverAPIError(f"API returned {status} after {max_retries} attempts")
 
             if 400 <= status < 500:
                 raise DeriverAPIError(f"API returned non-retryable status {status}")
@@ -128,12 +138,34 @@ class Deriver:
                     raise DeriverParseError(
                         f"Failed to parse API response {parse_failures} times"
                     ) from exc
-                if attempt < DERIVER_MAX_RETRIES - 1:
-                    await asyncio.sleep(DERIVER_RETRY_DELAYS[attempt])
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(_delay(attempt))
                     continue
                 raise DeriverParseError("Parse failed on final attempt") from exc
 
-        raise DeriverAPIError(f"All {DERIVER_MAX_RETRIES} attempts failed")
+        raise DeriverAPIError(f"All {max_retries} attempts failed")
+
+    async def call_json(
+        self,
+        messages: list[dict],
+        temperature: float,
+        max_retries: int = DERIVER_MAX_RETRIES,
+        retry_delays: list[float] = DERIVER_RETRY_DELAYS,
+    ) -> dict:
+        """Run a JSON-mode chat completion against the configured endpoint.
+
+        The public entry point for callers outside the write pipeline (the MemR3
+        reflect step) that need this client's request shape and retry behaviour
+        without standing up a second HTTP client. `max_retries` and
+        `retry_delays` let a caller impose its own retry budget.
+
+        Raises:
+            DeriverAPIError: On unrecoverable API errors or exhausted retries.
+            DeriverParseError: If the response content is not valid JSON.
+        """
+        return await self._call_api(
+            messages, temperature, max_retries=max_retries, retry_delays=retry_delays
+        )
 
     async def extract(self, user_message: str, preceding_turns: list[dict]) -> list[dict]:
         """Extract atomic fact notes from a user message.

@@ -98,7 +98,11 @@ class TestLinkExpansion:
         # FTS finds notes[0], Zvec finds nothing extra
         mock_zvec.search.return_value = [{"id": notes[0].id, "score": 0.8}]
 
-        retriever = Retriever(store, mock_zvec, mock_embedder)
+        # Exploration could swap a result for the unrelated third note; this
+        # test is about link expansion, so keep retrieval deterministic.
+        retriever = Retriever(
+            store, mock_zvec, mock_embedder, enable_antisycophancy=False
+        )
         results = await retriever.retrieve("dog training", peer.id, limit=10)
 
         result_ids = {r.note.id for r in results}
@@ -125,7 +129,11 @@ class TestLinkExpansion:
 
         mock_zvec.search.return_value = [{"id": notes[0].id, "score": 0.8}]
 
-        retriever = Retriever(store, mock_zvec, mock_embedder)
+        # Exploration could inject the 2-hop note at random; this test asserts
+        # it is absent, so keep retrieval deterministic.
+        retriever = Retriever(
+            store, mock_zvec, mock_embedder, enable_antisycophancy=False
+        )
         results = await retriever.retrieve("searchable", peer.id, limit=10)
 
         result_ids = {r.note.id for r in results}

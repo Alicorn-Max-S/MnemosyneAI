@@ -3,11 +3,13 @@
 import pytest
 
 from mnemosyne.config import (
+    AGENT_TOPIC_PENALTY,
     DECAY_HIGH_IMPORTANCE_FLOOR,
     INFERENCE_DISCOUNT,
     PROVENANCE_WEIGHTS,
 )
 from mnemosyne.retrieval.scorer import (
+    compute_agent_topic_penalty,
     compute_composite_score,
     compute_decay_strength,
     compute_inference_discount,
@@ -154,3 +156,61 @@ class TestComputeCompositeScore:
         assert compute_composite_score(0.5, 0.8, 0.0, 0.7, 0.6) == 0.0
         assert compute_composite_score(0.5, 0.8, 0.7, 0.0, 0.6) == 0.0
         assert compute_composite_score(0.5, 0.8, 0.7, 0.6, 0.0) == 0.0
+
+
+class TestComputeAgentTopicPenalty:
+    """Tests for the agent-introduced topic decay penalty."""
+
+    def test_flagged_note_penalized(self):
+        assert compute_agent_topic_penalty("n1", {"n1", "n2"}) == AGENT_TOPIC_PENALTY
+
+    def test_flagged_note_halves_score(self):
+        assert compute_agent_topic_penalty("n1", {"n1"}) == 0.5
+
+    def test_unflagged_note_unpenalized(self):
+        assert compute_agent_topic_penalty("n3", {"n1", "n2"}) == 1.0
+
+    def test_empty_flagged_set(self):
+        assert compute_agent_topic_penalty("n1", set()) == 1.0
+
+    def test_none_flagged_set(self):
+        assert compute_agent_topic_penalty("n1", None) == 1.0
+
+    def test_accepts_list(self):
+        assert compute_agent_topic_penalty("n1", ["n1"]) == AGENT_TOPIC_PENALTY
+
+
+class TestCompositeScoreQValueAndPenalty:
+    """Q-value is additive; the agent topic penalty is multiplicative."""
+
+    def test_q_boost_is_additive(self):
+        result = compute_composite_score(0.5, 1.0, 1.0, 1.0, 1.0, q_boost=0.2)
+        assert abs(result - 0.7) < 1e-9
+
+    def test_negative_q_boost_subtracts(self):
+        result = compute_composite_score(0.5, 1.0, 1.0, 1.0, 1.0, q_boost=-0.2)
+        assert abs(result - 0.3) < 1e-9
+
+    def test_q_boost_defaults_to_zero(self):
+        assert compute_composite_score(0.5, 0.9, 0.8, 0.7, 0.6) == (
+            compute_composite_score(0.5, 0.9, 0.8, 0.7, 0.6, q_boost=0.0)
+        )
+
+    def test_agent_topic_penalty_halves_base(self):
+        full = compute_composite_score(0.8, 0.9, 0.7, 0.6, 1.0)
+        penalized = compute_composite_score(
+            0.8, 0.9, 0.7, 0.6, 1.0, agent_topic_penalty=0.5
+        )
+        assert abs(penalized - full * 0.5) < 1e-9
+
+    def test_penalty_applies_before_q_boost(self):
+        """The boost is added after the multipliers, so it is not halved."""
+        result = compute_composite_score(
+            0.5, 1.0, 1.0, 1.0, 1.0, q_boost=0.2, agent_topic_penalty=0.5
+        )
+        assert abs(result - (0.25 + 0.2)) < 1e-9
+
+    def test_q_boost_survives_zero_base(self):
+        """A relevant memory zeroed by multipliers still keeps its Q signal."""
+        result = compute_composite_score(0.5, 0.0, 1.0, 1.0, 1.0, q_boost=0.2)
+        assert abs(result - 0.2) < 1e-9
