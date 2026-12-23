@@ -97,6 +97,7 @@ class Note(BaseModel):
     is_invalidated: bool = False
     invalidated_by: str | None = None
     correction_of: str | None = None
+    dreamed_at: str | None = None
     created_at: str
     updated_at: str
     zvec_id: str | None = None
@@ -171,6 +172,7 @@ class TaskItem(BaseModel):
     created_at: str
     started_at: str | None = None
     completed_at: str | None = None
+    next_attempt_at: str | None = None
 
     @classmethod
     def from_row(cls, row: dict) -> "TaskItem":

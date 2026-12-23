@@ -20,10 +20,13 @@ def create_qvalue_tracker(db) -> QValueTracker:
     return QValueTracker(db)
 
 
-def create_feedback_processor(db, qvalue_tracker, embedder, zvec) -> FeedbackProcessor:
+def create_feedback_processor(
+    db, qvalue_tracker, embedder, zvec, colbert_reranker=None
+) -> FeedbackProcessor:
     """Factory to create a FeedbackProcessor with all dependencies."""
     return FeedbackProcessor(
-        db=db, qvalue_tracker=qvalue_tracker, embedder=embedder, zvec=zvec
+        db=db, qvalue_tracker=qvalue_tracker, embedder=embedder, zvec=zvec,
+        colbert_reranker=colbert_reranker,
     )
 
 

@@ -1,5 +1,7 @@
 """Dreamer — background processing for Mnemosyne."""
 
+from mnemosyne.dreamer.backend import create_dreamer_backend
+from mnemosyne.dreamer.chat_client import ChatBatchClient
 from mnemosyne.dreamer.dedup import DedupProcessor, DedupResult
 from mnemosyne.dreamer.gemini_client import (
     GeminiBatchError,
@@ -17,6 +19,7 @@ from mnemosyne.dreamer.task_builder import (
 )
 
 __all__ = [
+    "ChatBatchClient",
     "CycleResult",
     "DedupProcessor",
     "DedupResult",
@@ -31,11 +34,12 @@ __all__ = [
     "build_pattern_requests",
     "build_profile_request",
     "create_dreamer",
+    "create_dreamer_backend",
 ]
 
 
 def create_dreamer(
-    db, embedder, zvec, gemini_client, deriver
+    db, embedder, zvec, gemini_client, deriver, colbert_reranker=None
 ) -> DreamerOrchestrator:
     """Factory to create a DreamerOrchestrator with all dependencies."""
     return DreamerOrchestrator(
@@ -44,4 +48,5 @@ def create_dreamer(
         zvec=zvec,
         gemini_client=gemini_client,
         deriver=deriver,
+        colbert_reranker=colbert_reranker,
     )

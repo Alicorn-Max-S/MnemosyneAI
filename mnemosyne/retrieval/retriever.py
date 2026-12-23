@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 
 from mnemosyne.config import (
     COLBERT_RERANK_CANDIDATES,
-    COLBERT_TOP_N,
     LINK_EXPANSION_DEPTH,
     LINK_EXPANSION_MAX,
     LINK_EXPANSION_TOP_SEEDS,
@@ -15,7 +14,8 @@ from mnemosyne.config import (
     RETRIEVAL_VECTOR_LIMIT,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
-from mnemosyne.models import RetrievalResult
+from mnemosyne.intelligence.tokens import store_note_tokens
+from mnemosyne.models import Note, RetrievalResult
 from mnemosyne.refinement.antisycophancy import (
     apply_epsilon_exploration,
     enforce_topic_diversity,
@@ -25,9 +25,13 @@ from mnemosyne.retrieval.scorer import (
     compute_agent_topic_penalty,
     compute_composite_score,
     compute_decay_strength,
+    compute_final_score,
+    compute_importance,
     compute_inference_discount,
     compute_provenance_weight,
     compute_surfacing_fatigue,
+    scale_by_max,
+    scale_colbert,
 )
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.zvec_store import ZvecStore
@@ -108,6 +112,28 @@ class Retriever:
         deduped_ids = mmr_dedup(sorted_ids, embeddings)
         deduped_set = set(deduped_ids)
         return [r for r in results if r.note.id in deduped_set]
+
+    async def _colbert_scores(self, query: str, notes: list[Note]) -> dict[str, float]:
+        """Return raw ColBERT scores for the notes that could be scored.
+
+        Notes without stored tokens are encoded first, once, so a note written
+        without them competes on equal terms. Returns an empty dict when
+        ColBERT is unavailable.
+        """
+        note_ids = [n.id for n in notes]
+        try:
+            stored = await self._db.get_note_ids_with_colbert_tokens(note_ids)
+            await store_note_tokens(
+                self._db, self._reranker, [n for n in notes if n.id not in stored]
+            )
+            reranked = await self._reranker.rerank(
+                query, note_ids, self._db, len(note_ids)
+            )
+        except Exception:
+            logger.warning("ColBERT reranking failed, falling back to MMR dedup")
+            return {}
+        # The reranker reports notes it could not score as 0.0.
+        return {nid: score for nid, score in reranked if score > 0.0}
 
     async def retrieve(
         self,
@@ -238,6 +264,7 @@ class Retriever:
         # 9. Composite score
         now = datetime.now(timezone.utc)
         results: list[RetrievalResult] = []
+        base_scores: dict[str, float] = {}  # composite without the Q-value boost
         for nid, note in notes_map.items():
             rrf = rrf_scores.get(nid, 0.0)
 
@@ -246,10 +273,15 @@ class Retriever:
             ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
             days_since_access = max((now - ts).total_seconds() / 86400.0, 0.0)
 
+            # Notes from before importance was set on write still hold 0.0, which
+            # would zero their composite; score them as a first-time mention.
+            importance = note.importance or compute_importance(note.emotional_weight)
             decay = compute_decay_strength(
-                note.importance, days_since_access, note.access_count, total_memories
+                importance, days_since_access, note.access_count, total_memories
             )
-            prov = compute_provenance_weight(note.provenance)
+            prov = compute_provenance_weight(
+                note.provenance, is_correction=note.correction_of is not None
+            )
             fatigue = compute_surfacing_fatigue(note.times_surfaced)
             inf_disc = compute_inference_discount(note.note_type)
             q_boost = q_boosts.get(nid, 0.0)
@@ -259,6 +291,7 @@ class Retriever:
                 q_boost=q_boost,
                 agent_topic_penalty=topic_penalty,
             )
+            base_scores[nid] = composite - q_boost
 
             results.append(
                 RetrievalResult(
@@ -277,56 +310,38 @@ class Retriever:
                 )
             )
 
-        # 10. Sort by composite score descending
-        results.sort(key=lambda r: r.score, reverse=True)
+        # 10. Order by composite without the Q-value boost. The boost lives on the
+        #     [0, 1] scale of the final score, so on raw fused ranks (~0.03) it
+        #     would alone decide which candidates get reranked.
+        results.sort(key=lambda r: base_scores[r.note.id], reverse=True)
 
         # 11. ColBERT reranking OR MMR dedup
+        colbert_scores: dict[str, float] = {}
         if self._reranker is not None:
-            try:
-                candidates_for_rerank = results[:COLBERT_RERANK_CANDIDATES]
-                candidate_ids = [r.note.id for r in candidates_for_rerank]
-                reranked = await self._reranker.rerank(
-                    query, candidate_ids, self._db, COLBERT_TOP_N
-                )
-                # Build lookup from rerank results
-                rerank_map = {nid: score for nid, score in reranked}
-                reranked_ids = [nid for nid, _ in reranked]
-
-                # If no candidate had pre-computed tokens (all scores 0.0),
-                # fall back to MMR dedup instead of using useless scores.
-                if not any(s > 0.0 for s in rerank_map.values()):
-                    logger.debug("No pre-computed ColBERT tokens, falling back to MMR")
-                    results = await self._mmr_dedup_results(results, vec_set)
-                else:
-                    result_map = {r.note.id: r for r in candidates_for_rerank}
-
-                    reranked_results: list[RetrievalResult] = []
-                    for nid in reranked_ids:
-                        r = result_map.get(nid)
-                        if r is not None:
-                            reranked_results.append(
-                                RetrievalResult(
-                                    note=r.note,
-                                    score=rerank_map[nid],
-                                    composite_score=r.composite_score,
-                                    rrf_score=r.rrf_score,
-                                    decay_strength=r.decay_strength,
-                                    provenance_weight=r.provenance_weight,
-                                    fatigue_factor=r.fatigue_factor,
-                                    inference_discount=r.inference_discount,
-                                    colbert_score=rerank_map[nid],
-                                    q_value_boost=r.q_value_boost,
-                                    agent_topic_penalty=r.agent_topic_penalty,
-                                    source=r.source,
-                                )
-                            )
-                    results = reranked_results
-            except Exception:
-                logger.warning("ColBERT reranking failed, falling back to MMR dedup")
-                results = await self._mmr_dedup_results(results, vec_set)
+            colbert_scores = await self._colbert_scores(
+                query, [r.note for r in results[:COLBERT_RERANK_CANDIDATES]]
+            )
+        if colbert_scores:
+            results = results[:COLBERT_RERANK_CANDIDATES]
         else:
-            # Phase 3 fallback — MMR dedup
             results = await self._mmr_dedup_results(results, vec_set)
+
+        # Final score: ColBERT relevance blended with the composite, plus the
+        # Q-value boost. A note ColBERT could not score keeps its composite.
+        scaled_base = scale_by_max({r.note.id: base_scores[r.note.id] for r in results})
+        scaled_colbert = scale_colbert(colbert_scores)
+        results = [
+            r.model_copy(update={
+                "score": compute_final_score(
+                    scaled_base[r.note.id],
+                    scaled_colbert.get(r.note.id),
+                    r.q_value_boost,
+                ),
+                "colbert_score": colbert_scores.get(r.note.id),
+            })
+            for r in results
+        ]
+        results.sort(key=lambda r: r.score, reverse=True)
 
         # 12. Anti-sycophancy — topic diversity cap, then epsilon exploration.
         #     Both are enhancements layered on top of a result set that is

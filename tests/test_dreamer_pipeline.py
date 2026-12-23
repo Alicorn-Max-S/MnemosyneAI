@@ -280,13 +280,17 @@ class TestDreamerPipeline:
             store, embedder, zvec, mock_gemini, MagicMock()
         )
 
+        mock_gemini.get_results.return_value = [
+            {"links": []}, {"patterns": []}, {"profile": {}},
+        ]
+
         # First cycle dedup-merges the similar notes and processes batch
         await orch.run_cycle(peer.id)
 
         # Reset mock to track second call
         mock_gemini.submit_batch.reset_mock()
 
-        # Second cycle — buffer cleared by dedup merge
+        # Second cycle — every note was deduplicated and dreamed about
         result2 = await orch.run_cycle(peer.id)
         assert result2.notes_deduped == 0
         mock_gemini.submit_batch.assert_not_called()

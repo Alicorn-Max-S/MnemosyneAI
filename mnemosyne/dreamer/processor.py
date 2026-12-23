@@ -1,38 +1,58 @@
-"""Processes Gemini batch results back into SQLite and Zvec stores."""
+"""Processes Dreamer batch results back into SQLite and Zvec stores."""
 
 import asyncio
-import json
 import logging
 import sqlite3
 
 from mnemosyne.config import (
     DEFAULT_CONFIDENCE_INFERENCE,
+    DEFAULT_EMOTIONAL_WEIGHT,
     DURABILITY_CONTEXTUAL,
     LINK_TYPES,
     NOTE_TYPE_INFERENCE,
     PROVENANCE_INFERRED,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
+from mnemosyne.intelligence.reranker import ColBERTReranker
+from mnemosyne.intelligence.tokens import store_note_tokens
+from mnemosyne.retrieval.scorer import compute_importance
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.zvec_store import ZvecStore
 
 logger = logging.getLogger(__name__)
 
 
+def _items(result: dict, key: str) -> list[dict]:
+    """Return the dict entries of a result list, ignoring anything malformed."""
+    value = result.get(key)
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
 class DreamerProcessor:
-    """Processes Gemini Batch API results into persistent stores.
+    """Processes Dreamer batch results into persistent stores.
 
     All methods are best-effort: individual failures are logged but never
     raised. Return values reflect partial success counts.
     """
 
     def __init__(
-        self, db: SQLiteStore, embedder: Embedder, zvec: ZvecStore
+        self,
+        db: SQLiteStore,
+        embedder: Embedder,
+        zvec: ZvecStore,
+        colbert_reranker: ColBERTReranker | None = None,
     ) -> None:
-        """Initialize with database, embedder, and vector store references."""
+        """Initialize with database, embedder, and vector store references.
+
+        With a `colbert_reranker`, inference notes are encoded for reranking as
+        they are written.
+        """
         self._db = db
         self._embedder = embedder
         self._zvec = zvec
+        self._reranker = colbert_reranker
 
     async def process_links(self, results: list[dict]) -> int:
         """Parse link generation results and create links in SQLite.
@@ -46,7 +66,7 @@ class DreamerProcessor:
         """
         count = 0
         for result in results:
-            links = result.get("links", [])
+            links = _items(result, "links")
             for link_data in links:
                 try:
                     source_id = link_data.get("source_id")
@@ -102,15 +122,21 @@ class DreamerProcessor:
         """
         count = 0
         for result in results:
-            patterns = result.get("patterns", [])
+            patterns = _items(result, "patterns")
             for pattern in patterns:
                 try:
                     content = pattern.get("content")
-                    if not content:
+                    if not isinstance(content, str) or not content.strip():
                         continue
 
-                    keywords = pattern.get("keywords", [])
-                    supporting_ids = pattern.get("supporting_note_ids", [])
+                    keywords = [
+                        k for k in pattern.get("keywords") or [] if isinstance(k, str)
+                    ]
+                    supporting_ids = [
+                        i for i in pattern.get("supporting_note_ids") or []
+                        if isinstance(i, str)
+                    ]
+                    sessions = await self._db.get_unique_sessions_for_notes(supporting_ids)
 
                     # Create inference note
                     note = await self._db.create_note(
@@ -120,6 +146,7 @@ class DreamerProcessor:
                         note_type=NOTE_TYPE_INFERENCE,
                         provenance=PROVENANCE_INFERRED,
                         durability=DURABILITY_CONTEXTUAL,
+                        importance=compute_importance(DEFAULT_EMOTIONAL_WEIGHT, sessions),
                         confidence=DEFAULT_CONFIDENCE_INFERENCE,
                         is_buffered=False,
                     )
@@ -131,6 +158,8 @@ class DreamerProcessor:
                     await asyncio.to_thread(
                         self._zvec.insert, note.id, embedding
                     )
+
+                    await store_note_tokens(self._db, self._reranker, [note])
 
                     # Create derived_from links to supporting notes
                     for supporting_id in supporting_ids:
@@ -150,7 +179,7 @@ class DreamerProcessor:
                 except Exception:
                     logger.warning(
                         "Failed to process pattern: %s",
-                        pattern.get("content", "<unknown>")[:80],
+                        str(pattern.get("content"))[:80],
                         exc_info=True,
                     )
 
@@ -169,7 +198,7 @@ class DreamerProcessor:
         """
         count = 0
         for result in results:
-            contradictions = result.get("contradictions", [])
+            contradictions = _items(result, "contradictions")
             for contradiction in contradictions:
                 try:
                     note_id_a = contradiction.get("note_id_a")

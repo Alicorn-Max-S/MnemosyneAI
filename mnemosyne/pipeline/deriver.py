@@ -1,8 +1,12 @@
-"""Deriver: LLM-powered atomic fact extraction and scoring via NousResearch API."""
+"""Deriver: LLM-powered atomic fact extraction and scoring.
+
+Works against any provider in ``mnemosyne.llm.providers``.
+"""
 
 import asyncio
 import json
 import logging
+import random
 
 import httpx
 
@@ -11,9 +15,14 @@ from mnemosyne.config import (
     DERIVER_MAX_RETRIES,
     DERIVER_RETRY_DELAYS,
     DERIVER_SCORE_TEMPERATURE,
+    LLM_REQUEST_TIMEOUT,
+    LLM_RETRY_AFTER_MAX,
+    LLM_RETRY_JITTER,
     NOUSRESEARCH_BASE_URL,
     NOUSRESEARCH_MODEL,
 )
+from mnemosyne.llm.providers import LLMProvider, provider_from_env
+from mnemosyne.utils.jsonparse import parse_json_object
 
 logger = logging.getLogger(__name__)
 
@@ -63,24 +72,100 @@ Return JSON: {"scored_notes": [{"text": "...", "emotional_weight": 0.5, \
 """
 
 
+def _retry_after(response: httpx.Response) -> float:
+    """Return the server's Retry-After in seconds, or 0.0 when absent or a date."""
+    try:
+        seconds = float(response.headers.get("retry-after", ""))
+    except ValueError:
+        return 0.0
+    return min(max(seconds, 0.0), LLM_RETRY_AFTER_MAX)
+
+
+def _parse_reply(response: httpx.Response) -> dict:
+    """Return the JSON object in a chat completion, raising ValueError if there is none."""
+    try:
+        choice = response.json()["choices"][0]
+        content = choice["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise ValueError(f"malformed chat completion: {exc!r}") from exc
+    if choice.get("finish_reason") == "length":
+        raise ValueError("reply was cut off at the output token limit")
+    return parse_json_object(content)
+
+
+def _note_list(result: dict, key: str) -> list[dict]:
+    """Return the notes under `key`, raising DeriverParseError if the shape is wrong.
+
+    A missing key or malformed entries mean the model did not answer the
+    question, which must not be mistaken for "this message holds no facts".
+    """
+    notes = result.get(key)
+    if not isinstance(notes, list):
+        raise DeriverParseError(f"API response has no {key!r} list")
+    valid = [
+        n for n in notes
+        if isinstance(n, dict) and isinstance(n.get("text"), str) and n["text"].strip()
+    ]
+    if notes and not valid:
+        raise DeriverParseError(f"API response has no usable entries in {key!r}")
+    if len(valid) < len(notes):
+        logger.warning("Dropped %d malformed entries from %r", len(notes) - len(valid), key)
+    return valid
+
+
 class Deriver:
-    """Calls NousResearch API to extract and score atomic facts from messages."""
+    """Extracts and scores atomic facts through a chat completions API."""
 
     def __init__(
         self,
         api_key: str,
         base_url: str = NOUSRESEARCH_BASE_URL,
         model: str = NOUSRESEARCH_MODEL,
+        auth_scheme: str = "Bearer",
+        json_mode: bool = True,
+        extra_body: dict[str, object] | None = None,
+        timeout: float = LLM_REQUEST_TIMEOUT,
     ) -> None:
-        """Initialize with API credentials and optional endpoint/model overrides."""
+        """Initialize with API credentials and optional endpoint/model overrides.
+
+        `auth_scheme` precedes the key in the Authorization header. `json_mode`
+        requests JSON output via response_format; turn it off for providers that
+        do not support it. `extra_body` adds top-level fields to every request.
+        """
         self._api_key = api_key
         self._base_url = base_url
         self._model = model
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(30.0))
+        self._json_mode = json_mode
+        self._extra_body = dict(extra_body or {})
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(timeout))
         self._headers = {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
+            "Authorization": f"{auth_scheme} {api_key}",
         }
+
+    @classmethod
+    def from_provider(
+        cls,
+        provider: LLMProvider | None = None,
+        api_key: str | None = None,
+        timeout: float = LLM_REQUEST_TIMEOUT,
+    ) -> "Deriver":
+        """Create a Deriver for a provider, by default the one chosen in the environment.
+
+        Raises:
+            LLMConfigError: If the provider is unknown or its API key is not set.
+        """
+        if provider is None:
+            provider = provider_from_env()
+        return cls(
+            api_key=api_key or provider.require_api_key(),
+            base_url=provider.base_url,
+            model=provider.model,
+            auth_scheme=provider.auth_scheme,
+            json_mode=provider.supports_json_mode,
+            extra_body=provider.extra_body,
+            timeout=timeout,
+        )
 
     async def _call_api(
         self,
@@ -94,13 +179,16 @@ class Deriver:
             "model": self._model,
             "messages": messages,
             "temperature": temperature,
-            "response_format": {"type": "json_object"},
+            **self._extra_body,
         }
+        if self._json_mode:
+            body["response_format"] = {"type": "json_object"}
         parse_failures = 0
 
-        def _delay(attempt: int) -> float:
-            """Backoff for the given 0-indexed attempt, clamped to the configured tail."""
-            return retry_delays[min(attempt, len(retry_delays) - 1)]
+        def _delay(attempt: int, minimum: float = 0.0) -> float:
+            """Jittered backoff for a 0-indexed attempt, clamped to the configured tail."""
+            base = max(retry_delays[min(attempt, len(retry_delays) - 1)], minimum)
+            return base * random.uniform(1.0, 1.0 + LLM_RETRY_JITTER)
 
         for attempt in range(max_retries):
             try:
@@ -117,10 +205,10 @@ class Deriver:
                 raise DeriverAPIError(f"All {max_retries} attempts failed") from exc
 
             status = response.status_code
-            if status == 429 or status >= 500:
+            if status in (408, 429) or status >= 500:
                 logger.warning("Retryable status %d on attempt %d", status, attempt + 1)
                 if attempt < max_retries - 1:
-                    await asyncio.sleep(_delay(attempt))
+                    await asyncio.sleep(_delay(attempt, _retry_after(response)))
                     continue
                 raise DeriverAPIError(f"API returned {status} after {max_retries} attempts")
 
@@ -129,9 +217,8 @@ class Deriver:
 
             # 2xx — parse the response
             try:
-                content_str = response.json()["choices"][0]["message"]["content"]
-                return json.loads(content_str)
-            except (json.JSONDecodeError, KeyError, IndexError) as exc:
+                return _parse_reply(response)
+            except ValueError as exc:
                 parse_failures += 1
                 logger.warning("Parse failure %d on attempt %d: %s", parse_failures, attempt + 1, exc)
                 if parse_failures >= 2:
@@ -175,27 +262,28 @@ class Deriver:
             preceding_turns: Recent conversation turns as [{"role": ..., "content": ...}].
 
         Returns:
-            List of note dicts with 'text' and 'is_confirmation' fields, or [] on failure.
-        """
-        try:
-            parts: list[str] = []
-            if preceding_turns:
-                conversation_lines = "\n".join(
-                    f"{t['role']}: {t['content']}" for t in preceding_turns
-                )
-                parts.append(f"<preceding_conversation>\n{conversation_lines}\n</preceding_conversation>")
-            parts.append(f"<user_message>\n{user_message}\n</user_message>")
-            user_content = "\n\n".join(parts)
+            List of note dicts with 'text' and 'is_confirmation' fields. Empty
+            only when the model reports that the message holds no facts.
 
-            messages = [
-                {"role": "system", "content": EXTRACT_SYSTEM_PROMPT},
-                {"role": "user", "content": user_content},
-            ]
-            result = await self._call_api(messages, DERIVER_EXTRACT_TEMPERATURE)
-            return result.get("notes", [])
-        except Exception:
-            logger.exception("Extract failed, returning empty list")
-            return []
+        Raises:
+            DeriverError: If the API call fails or its reply is unusable, so the
+                caller can retry instead of losing the message.
+        """
+        parts: list[str] = []
+        if preceding_turns:
+            conversation_lines = "\n".join(
+                f"{t['role']}: {t['content']}" for t in preceding_turns
+            )
+            parts.append(f"<preceding_conversation>\n{conversation_lines}\n</preceding_conversation>")
+        parts.append(f"<user_message>\n{user_message}\n</user_message>")
+        user_content = "\n\n".join(parts)
+
+        messages = [
+            {"role": "system", "content": EXTRACT_SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ]
+        result = await self._call_api(messages, DERIVER_EXTRACT_TEMPERATURE)
+        return _note_list(result, "notes")
 
     async def score(self, notes: list[dict]) -> list[dict]:
         """Score and tag a list of atomic fact notes.
@@ -204,21 +292,26 @@ class Deriver:
             notes: List of note dicts from extract().
 
         Returns:
-            List of scored note dicts with metadata fields, or [] on failure.
+            List of scored note dicts with metadata fields; empty only for empty input.
+
+        Raises:
+            DeriverError: If the API call fails or its reply is unusable,
+                including a reply that scores none of the given notes.
         """
         if not notes:
             return []
 
-        try:
-            messages = [
-                {"role": "system", "content": SCORE_SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps(notes)},
-            ]
-            result = await self._call_api(messages, DERIVER_SCORE_TEMPERATURE)
-            return result.get("scored_notes", [])
-        except Exception:
-            logger.exception("Score failed, returning empty list")
-            return []
+        messages = [
+            {"role": "system", "content": SCORE_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(notes)},
+        ]
+        result = await self._call_api(messages, DERIVER_SCORE_TEMPERATURE)
+        scored = _note_list(result, "scored_notes")
+        if not scored:
+            raise DeriverParseError(f"API scored none of the {len(notes)} extracted notes")
+        if len(scored) < len(notes):
+            logger.warning("Scoring returned %d of %d notes", len(scored), len(notes))
+        return scored
 
     async def close(self) -> None:
         """Close the underlying HTTP client."""

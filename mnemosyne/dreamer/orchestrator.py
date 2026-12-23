@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from mnemosyne.db.sqlite_store import SQLiteStore
+from mnemosyne.dreamer.chat_client import ChatBatchClient
 from mnemosyne.dreamer.dedup import DedupProcessor
 from mnemosyne.dreamer.gemini_client import GeminiClient, GeminiError
 from mnemosyne.dreamer.processor import DreamerProcessor
@@ -17,6 +18,7 @@ from mnemosyne.dreamer.task_builder import (
     build_profile_request,
 )
 from mnemosyne.graph.magma import MAGMAGraph
+from mnemosyne.intelligence.reranker import ColBERTReranker
 from mnemosyne.models import Note
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.zvec_store import ZvecStore
@@ -35,6 +37,9 @@ class CycleResult:
     patterns_found: int = 0
     contradictions_found: int = 0
     profile_updated: bool = False
+    # Batch requests that returned nothing usable, out of those sent.
+    requests_sent: int = 0
+    requests_failed: int = 0
 
 
 class DreamerOrchestrator:
@@ -45,8 +50,9 @@ class DreamerOrchestrator:
         db: SQLiteStore,
         embedder: Embedder,
         zvec: ZvecStore,
-        gemini_client: GeminiClient,
+        gemini_client: GeminiClient | ChatBatchClient,
         deriver: object,
+        colbert_reranker: ColBERTReranker | None = None,
     ) -> None:
         """Initialize with all required dependencies.
 
@@ -54,8 +60,9 @@ class DreamerOrchestrator:
             db: SQLite store for all CRUD operations.
             embedder: Embedding model for vectorization.
             zvec: Vector store for similarity search.
-            gemini_client: Gemini Batch API client.
+            gemini_client: Batch backend, the Gemini Batch API or a chat provider.
             deriver: Deriver API reference (reserved for future use).
+            colbert_reranker: Encodes new inference notes for reranking.
         """
         self._db = db
         self._embedder = embedder
@@ -63,7 +70,7 @@ class DreamerOrchestrator:
         self._gemini = gemini_client
         self._deriver = deriver
         self._dedup = DedupProcessor(db, embedder)
-        self._processor = DreamerProcessor(db, embedder, zvec)
+        self._processor = DreamerProcessor(db, embedder, zvec, colbert_reranker)
         self._graph = MAGMAGraph(db)
 
     async def run_cycle(self, peer_id: str) -> CycleResult:
@@ -72,8 +79,8 @@ class DreamerOrchestrator:
         Steps: dedup → find contradictions → build batch → submit →
         poll → process results → MAGMA update.
 
-        Returns a CycleResult with counts. On Gemini failure, returns
-        partial result with dedup counts only.
+        Returns a CycleResult with counts. If the batch fails, returns a partial
+        result with dedup counts only, and the next cycle sends its notes again.
         """
         result = CycleResult()
 
@@ -91,28 +98,21 @@ class DreamerOrchestrator:
             dedup_result.notes_merged,
         )
 
-        # Step 3: Re-fetch notes to find canonical survivors
-        if not pre_dedup_ids:
-            logger.info("No buffered notes for peer %s, returning early", peer_id)
+        # Step 3: Collect the notes to send. Dedup empties the buffer, so notes
+        # whose earlier batch failed are found by their missing dreamed_at.
+        pending = await self._db.get_canonical_notes(peer_id, undreamed_only=True)
+        if not pending:
+            logger.info("Nothing to dream about for peer %s, returning early", peer_id)
             return result
 
-        refetched = await self._db.get_notes_by_ids(pre_dedup_ids)
-        canonical_notes = [
-            n for n in refetched.values() if n.canonical_note_id is None
-        ]
-
-        if not canonical_notes:
-            logger.info("No canonical notes after dedup for peer %s", peer_id)
-            return result
-
-        # Steps 4-6: Gemini batch (wrapped for graceful failure)
+        # Steps 4-6: Batch (wrapped for graceful failure)
         try:
-            await self._run_batch(peer_id, canonical_notes, result)
-        except GeminiError:
+            await self._run_batch(peer_id, pending, result)
+            await self._db.mark_notes_dreamed([n.id for n in pending])
+        except GeminiError as exc:
             logger.warning(
-                "Gemini batch failed for peer %s, returning partial result",
-                peer_id,
-                exc_info=True,
+                "Dreamer batch failed for peer %s, will retry its %d notes next cycle: %s",
+                peer_id, len(pending), exc,
             )
         except Exception:
             logger.warning(
@@ -124,7 +124,10 @@ class DreamerOrchestrator:
         # Step 7: MAGMA entity graph update
         try:
             await self._graph.load(peer_id)
-            for note in canonical_notes:
+            newly_deduped = set(pre_dedup_ids)
+            for note in pending:
+                if note.id not in newly_deduped:
+                    continue  # its entities were added in an earlier cycle
                 entities = self._graph.extract_entities(note.content)
                 if entities:
                     await self._graph.add_note_entities(note, entities)
@@ -139,9 +142,18 @@ class DreamerOrchestrator:
     async def _run_batch(
         self, peer_id: str, notes: list[Note], result: CycleResult
     ) -> None:
-        """Build, submit, poll, and process a Gemini batch job."""
-        # Find contradiction candidates (cosine > 0.80)
-        candidate_pairs = await self._find_contradiction_candidates(notes)
+        """Build, submit, poll, and process a batch job.
+
+        Raises:
+            GeminiError: If the job fails or not one request returned a result.
+        """
+        # Find contradiction candidates (cosine > 0.80), also against notes that
+        # earlier cycles already processed
+        new_ids = {n.id for n in notes}
+        earlier = [
+            n for n in await self._db.get_canonical_notes(peer_id) if n.id not in new_ids
+        ]
+        candidate_pairs = await self._find_contradiction_candidates(notes, earlier)
 
         # Gather existing links for link generation
         existing_links = []
@@ -177,12 +189,28 @@ class DreamerOrchestrator:
         job = await self._gemini.poll_until_done(job_name)
         all_results = await self._gemini.get_results(job)
 
+        result.requests_sent = len(all_requests)
+        result.requests_failed = len(all_requests) - sum(
+            isinstance(r, dict) for r in all_results
+        )
+        if result.requests_failed == len(all_requests):
+            raise GeminiError(f"None of the {len(all_requests)} requests returned a result")
+        if result.requests_failed:
+            logger.warning(
+                "%d of %d Dreamer requests returned no usable result",
+                result.requests_failed, len(all_requests),
+            )
+
+        def _usable(results: list[dict | None]) -> list[dict]:
+            """Drop the slots of failed requests."""
+            return [r for r in results if isinstance(r, dict)]
+
         # Route results to processors by index boundaries
-        link_results = all_results[:n_link]
-        pattern_results = all_results[n_link : n_link + n_pattern]
-        contradiction_results = all_results[
+        link_results = _usable(all_results[:n_link])
+        pattern_results = _usable(all_results[n_link : n_link + n_pattern])
+        contradiction_results = _usable(all_results[
             n_link + n_pattern : n_link + n_pattern + n_contradiction
-        ]
+        ])
         profile_idx = n_link + n_pattern + n_contradiction
         profile_result = all_results[profile_idx] if profile_idx < len(all_results) else None
 
@@ -206,7 +234,7 @@ class DreamerOrchestrator:
         except Exception:
             logger.warning("Contradiction processing failed", exc_info=True)
 
-        if profile_result is not None:
+        if isinstance(profile_result, dict):
             try:
                 await self._processor.process_profile(profile_result, peer_id)
                 result.profile_updated = True
@@ -214,26 +242,30 @@ class DreamerOrchestrator:
                 logger.warning("Profile processing failed", exc_info=True)
 
     async def _find_contradiction_candidates(
-        self, notes: list[Note]
+        self, notes: list[Note], earlier: list[Note]
     ) -> list[tuple[Note, Note]]:
-        """Find note pairs with cosine similarity > 0.80 for contradiction detection."""
-        if len(notes) < 2:
+        """Find similar note pairs (cosine > 0.80) to check for contradictions.
+
+        Pairs each new note with the other new notes and with `earlier` ones.
+        """
+        pool = notes + earlier
+        if len(pool) < 2:
             return []
 
-        contents = [n.content for n in notes]
+        contents = [n.content for n in pool]
         embeddings = await asyncio.to_thread(
             self._embedder.embed_documents, contents
         )
         emb_matrix = np.array(embeddings)
 
         # Cosine similarity (embeddings are L2-normalized)
-        similarity = emb_matrix @ emb_matrix.T
+        similarity = emb_matrix[:len(notes)] @ emb_matrix.T
 
-        pairs: list[tuple[Note, Note]] = []
-        for i in range(len(notes)):
-            for j in range(i + 1, len(notes)):
-                if similarity[i, j] > _CONTRADICTION_COSINE_THRESHOLD:
-                    pairs.append((notes[i], notes[j]))
+        pairs = [
+            (pool[i], pool[j])
+            for i, j in np.argwhere(similarity > _CONTRADICTION_COSINE_THRESHOLD)
+            if i < j
+        ]
 
         logger.info("Found %d contradiction candidate pairs", len(pairs))
         return pairs

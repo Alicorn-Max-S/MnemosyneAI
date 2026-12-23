@@ -4,14 +4,61 @@ import asyncio
 import logging
 import time
 
-from mnemosyne.config import COLBERT_TOKEN_DIM
+from mnemosyne.config import (
+    DEFAULT_EMOTIONAL_WEIGHT,
+    DURABILITY_CONTEXTUAL,
+    DURABILITY_EPHEMERAL,
+    DURABILITY_PERMANENT,
+    PROVENANCE_ORGANIC,
+    PROVENANCE_WEIGHTS,
+)
 from mnemosyne.db.sqlite_store import SQLiteStore
+from mnemosyne.intelligence.tokens import store_note_tokens
 from mnemosyne.models import TaskItem
 from mnemosyne.pipeline.deriver import Deriver
+from mnemosyne.retrieval.scorer import compute_importance
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.zvec_store import ZvecStore
 
 logger = logging.getLogger(__name__)
+
+_DURABILITIES = frozenset(
+    {DURABILITY_PERMANENT, DURABILITY_CONTEXTUAL, DURABILITY_EPHEMERAL}
+)
+
+
+def _clean_metadata(note: dict) -> dict:
+    """Coerce LLM-written note metadata to storable values, defaulting bad ones.
+
+    Not every provider enforces a reply schema, and one mistyped field must not
+    fail the write halfway through a message's notes.
+    """
+    try:
+        weight = min(max(float(note.get("emotional_weight")), 0.0), 1.0)
+    except (TypeError, ValueError):
+        weight = DEFAULT_EMOTIONAL_WEIGHT
+    if weight != weight:  # NaN
+        weight = DEFAULT_EMOTIONAL_WEIGHT
+
+    def _strings(value: object) -> list[str]:
+        """Return the string items of a list, or an empty list for anything else."""
+        return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+    provenance = note.get("provenance")
+    durability = note.get("durability")
+    context = note.get("context_description")
+    return {
+        "provenance": provenance
+        if isinstance(provenance, str) and provenance in PROVENANCE_WEIGHTS
+        else PROVENANCE_ORGANIC,
+        "durability": durability
+        if isinstance(durability, str) and durability in _DURABILITIES
+        else DURABILITY_CONTEXTUAL,
+        "emotional_weight": weight,
+        "keywords": _strings(note.get("keywords")),
+        "tags": _strings(note.get("tags")),
+        "context_description": context if isinstance(context, str) else None,
+    }
 
 
 async def handle_derive(
@@ -31,6 +78,10 @@ async def handle_derive(
     If a linker is provided, generates semantic links for each new note.
     If colbert_reranker is provided, pre-computes token embeddings for ColBERT.
     If magma_graph is provided, extracts entities for the MAGMA graph.
+
+    Raises:
+        DeriverError: If extraction or scoring fails. Nothing has been stored at
+            that point, so the worker can safely retry the task.
     """
     payload = task.payload
     message_id = payload["message_id"]
@@ -54,12 +105,6 @@ async def handle_derive(
     # Score extracted notes
     scored_notes = await deriver.score(notes)
     t_score = time.monotonic()
-    if not scored_notes:
-        logger.info(
-            "Task %s: scoring returned 0 notes (extract=%.3fs, score=%.3fs)",
-            task.id, t_extract - t0, t_score - t_extract,
-        )
-        return
 
     # Batch-embed all texts at once (faster per-text than individual calls)
     texts = [note["text"] for note in scored_notes]
@@ -70,19 +115,16 @@ async def handle_derive(
     note_objs: list[tuple] = []
     created = 0
     for note, embedding in zip(scored_notes, embeddings):
+        metadata = _clean_metadata(note)
         note_obj = await db.create_note(
             peer_id,
             content=note["text"],
             session_id=session_id,
             source_message_id=message_id,
             note_type="observation",
-            provenance=note.get("provenance", "organic"),
-            durability=note.get("durability", "contextual"),
-            emotional_weight=note.get("emotional_weight", 0.5),
-            keywords=note.get("keywords", []),
-            tags=note.get("tags", []),
-            context_description=note.get("context_description"),
+            importance=compute_importance(metadata["emotional_weight"]),
             is_buffered=True,
+            **metadata,
         )
         zvec_items.append((note_obj.id, embedding))
         note_objs.append((note_obj, embedding))
@@ -109,20 +151,7 @@ async def handle_derive(
                 logger.warning("Link generation failed for note %s", note_obj.id)
 
     # Pre-compute ColBERT token embeddings
-    if colbert_reranker is not None:
-        try:
-            texts = [note_obj.content for note_obj, _ in note_objs]
-            token_blobs = await asyncio.to_thread(
-                colbert_reranker.encode_documents, texts
-            )
-            for (note_obj, _), blob in zip(note_objs, token_blobs):
-                num_tokens = len(blob) // (4 * COLBERT_TOKEN_DIM)
-                await db.store_colbert_tokens(note_obj.id, blob, num_tokens)
-        except Exception:
-            logger.warning(
-                "ColBERT token pre-computation failed for %d notes",
-                len(note_objs),
-            )
+    await store_note_tokens(db, colbert_reranker, [note_obj for note_obj, _ in note_objs])
 
     # Extract entities for MAGMA graph
     if magma_graph is not None:

@@ -30,14 +30,46 @@ DEFAULT_CONFIDENCE_INFERENCE = 0.6
 DEFAULT_CONFIDENCE_USER_SET = 1.0
 DEFAULT_EMOTIONAL_WEIGHT = 0.5
 
-# Deriver API (Phase 2)
+# LLM providers — all OpenAI-compatible chat completions endpoints
+PROVIDER_NOUSRESEARCH = "nousresearch"
+PROVIDER_INWORLD = "inworld"
+PROVIDER_TINKER = "tinker"
+PROVIDER_GEMINI = "gemini"            # Dreamer only: the one provider with a batch API
+LLM_DEFAULT_PROVIDER = PROVIDER_NOUSRESEARCH
+LLM_PROVIDER_ENV = "MNEMOSYNE_LLM_PROVIDER"
+LLM_MODEL_ENV = "MNEMOSYNE_LLM_MODEL"
+LLM_REASONING_EFFORT_ENV = "MNEMOSYNE_LLM_REASONING_EFFORT"
+DREAMER_PROVIDER_ENV = "MNEMOSYNE_DREAMER_PROVIDER"
+DREAMER_MODEL_ENV = "MNEMOSYNE_DREAMER_MODEL"
+
 NOUSRESEARCH_BASE_URL = "https://inference-api.nousresearch.com/v1"
 NOUSRESEARCH_MODEL = "deepseek/deepseek-v3.2"
+NOUSRESEARCH_MAX_CONCURRENCY = 4
+
+INWORLD_BASE_URL = "https://api.inworld.ai/v1"
+INWORLD_MODEL = "inworld/models/deepseek-v3.2"
+INWORLD_MAX_CONCURRENCY = 2           # the free tier's limit; paid tiers allow more
+
+TINKER_BASE_URL = "https://serving.thinkingmachines.dev/prod/oai/api/v1"
+TINKER_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1214:peft:262144:serving"
+TINKER_MAX_CONCURRENCY = 4
+TINKER_REASONING_EFFORT = "none"      # extraction needs no reasoning; default is "high"
+
+# Deriver API (Phase 2)
+LLM_REQUEST_TIMEOUT = 30.0
+LLM_RETRY_AFTER_MAX = 60.0            # cap on a server-requested Retry-After, seconds
+LLM_RETRY_JITTER = 0.25               # up to this fraction is added to each delay
 DERIVER_EXTRACT_TEMPERATURE = 0.1
 DERIVER_SCORE_TEMPERATURE = 0.1
 DERIVER_MAX_RETRIES = 3
 DERIVER_RETRY_DELAYS = [1.0, 2.0, 4.0]
 WORKER_POLL_INTERVAL = 2.0
+
+# Task retries: the wait before each re-attempt of a failed derive task. Together
+# with DERIVE_MAX_ATTEMPTS this rides out roughly seven hours of provider outage
+# before a task is parked as dead_letter, from where it can still be requeued.
+DERIVE_MAX_ATTEMPTS = 6
+TASK_RETRY_DELAYS = [30.0, 120.0, 600.0, 3600.0, 21600.0]
 
 # Phase 3: Retrieval scoring
 DECAY_LAMBDA_BASE = 0.1
@@ -55,6 +87,11 @@ PROVENANCE_WEIGHTS = {
     "inferred": 0.3,
 }
 
+# A correction is stored as user_confirmed but is the user's own statement, not
+# agreement with the agent, so it is not discounted. Fused rank scores are so
+# close together that 0.8 would push a top-ranked correction down ~15 places.
+CORRECTION_PROVENANCE_WEIGHT = 1.0
+
 SURFACING_FATIGUE_RATE = 0.1
 
 INFERENCE_DISCOUNT = 0.7            # inferences weighted lower than observations
@@ -71,6 +108,13 @@ RETRIEVAL_FINAL_LIMIT = 10
 COLBERT_MODEL = "answerdotai/answerai-colbert-small-v1"
 COLBERT_RERANK_CANDIDATES = 30
 COLBERT_TOP_N = 10
+COLBERT_LOAD_RETRY_SECONDS = 300.0    # wait before retrying a model that failed to load
+# Share of the final score taken by ColBERT relevance; the rest is the composite
+# score (rank fusion x decay x provenance x fatigue x ...), both scaled to [0, 1].
+COLBERT_BLEND_WEIGHT = 0.7
+# Smallest ColBERT spread, as a fraction of the best score, stretched to the full
+# [0, 1] range. Keeps near-ties near-tied so that feedback can still reorder them.
+COLBERT_MIN_SPREAD = 0.1
 
 # A-MEM link generation
 LINK_SIMILARITY_THRESHOLD = 0.75
@@ -99,7 +143,14 @@ COLBERT_TOKEN_DIM = 96
 DEDUP_COSINE_THRESHOLD = 0.85
 DEDUP_MIN_CLUSTER_SIZE = 2
 
-# Dreamer — Gemini Batch API
+# Importance = emotional weight and cross-session frequency
+IMPORTANCE_EMOTIONAL_WEIGHT = 0.6
+IMPORTANCE_FREQUENCY_WEIGHT = 0.4
+IMPORTANCE_FREQUENCY_RATE = 0.15
+
+# Dreamer — Gemini Batch API, or concurrent chat requests on another provider
+DREAMER_REQUEST_TIMEOUT = 300.0       # chat providers only; Dreamer prompts are long
+DREAMER_POLL_MAX_ERRORS = 5           # consecutive failed polls before giving up
 GEMINI_MODEL = "gemini-3-flash-preview"
 DREAMER_TEMPERATURE = 0.3
 DREAMER_POLL_INTERVAL = 30.0

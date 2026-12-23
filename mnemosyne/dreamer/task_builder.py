@@ -1,4 +1,4 @@
-"""Builds Gemini Batch API request payloads from post-dedup notes."""
+"""Builds Dreamer batch request payloads from post-dedup notes."""
 
 import json
 import logging
@@ -32,12 +32,14 @@ def _build_request(user_text: str, system_prompt: str, temperature: float) -> di
         temperature: Generation temperature.
 
     Returns:
-        A request dict in the format expected by GeminiClient.submit_batch.
+        A request dict in the google-genai SDK's inline request format, where
+        everything but the contents belongs under ``config``. ChatBatchClient
+        accepts the same format.
     """
     return {
         "contents": [{"parts": [{"text": user_text}], "role": "user"}],
-        "system_instruction": {"parts": [{"text": system_prompt}]},
-        "generation_config": {
+        "config": {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
             "temperature": temperature,
             "response_mime_type": "application/json",
         },

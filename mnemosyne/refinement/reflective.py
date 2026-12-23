@@ -1,7 +1,7 @@
 """MemR3 reflective retrieval — a retrieve/reflect/answer loop for complex queries.
 
 Simple queries pass straight through the standard pipeline. Complex ones enter a
-bounded loop that gathers evidence, asks DeepSeek V3.2 what is still missing, and
+bounded loop that gathers evidence, asks the LLM what is still missing, and
 re-queries against the gaps. Every step is best-effort: an LLM failure breaks the
 loop and returns whatever evidence was gathered, never an error.
 """
@@ -80,7 +80,7 @@ class ReflectiveRetriever:
     ) -> None:
         """Initialize with the retriever, router, reflect client, and embedder.
 
-        `deriver_client` is the existing Deriver (DeepSeek V3.2 via NousResearch);
+        `deriver_client` is the existing Deriver (whichever LLM provider is configured);
         with None, complex queries still gather evidence but cannot reflect, so
         the loop stops after its first pass.
         """

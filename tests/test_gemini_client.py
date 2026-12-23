@@ -4,6 +4,7 @@ import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from google.genai import types
 
 from mnemosyne.config import (
     DREAMER_CONTRADICTION_TEMPERATURE,
@@ -88,17 +89,13 @@ def _mock_job(name: str = "batches/123", state: str = "JOB_STATE_SUCCEEDED") -> 
     return job
 
 
-def _mock_response(text: str) -> MagicMock:
-    """Create a mock inline response with text content."""
-    resp = MagicMock()
-    part = MagicMock()
-    part.text = text
-    content = MagicMock()
-    content.parts = [part]
-    candidate = MagicMock()
-    candidate.content = content
-    resp.candidates = [candidate]
-    return resp
+def _mock_response(text: str) -> types.InlinedResponse:
+    """Create an inlined batch response, in the SDK's own types, with text content."""
+    return types.InlinedResponse(
+        response=types.GenerateContentResponse(
+            candidates=[types.Candidate(content=types.Content(parts=[types.Part(text=text)]))]
+        )
+    )
 
 
 @pytest.fixture
@@ -204,7 +201,7 @@ class TestGeminiClientResults:
         assert results[0] == {"links": []}
         assert results[1] == {"patterns": [{"content": "test"}]}
 
-    async def test_get_results_skips_unparseable(self, gemini_client):
+    async def test_get_results_keeps_slot_of_unparseable(self, gemini_client):
         client, _ = gemini_client
         job = MagicMock()
         job.dest.inlined_responses = [
@@ -215,9 +212,7 @@ class TestGeminiClientResults:
 
         results = await client.get_results(job)
 
-        assert len(results) == 2
-        assert results[0] == {"valid": True}
-        assert results[1] == {"also_valid": True}
+        assert results == [{"valid": True}, None, {"also_valid": True}]
 
     async def test_get_results_empty_responses(self, gemini_client):
         client, _ = gemini_client
@@ -296,19 +291,16 @@ class TestPrompts:
 
 
 def _assert_request_structure(req: dict, expected_temp: float) -> None:
-    """Verify a request dict has the correct top-level structure."""
-    assert "contents" in req
-    assert "system_instruction" in req
-    assert "generation_config" in req
+    """Verify the SDK accepts a request dict and that it carries the right settings."""
+    parsed = types.InlinedRequest.model_validate(req)
 
-    assert len(req["contents"]) == 1
-    assert req["contents"][0]["role"] == "user"
-    assert "text" in req["contents"][0]["parts"][0]
+    assert len(parsed.contents) == 1
+    assert parsed.contents[0].role == "user"
+    assert parsed.contents[0].parts[0].text
 
-    assert "text" in req["system_instruction"]["parts"][0]
-
-    assert req["generation_config"]["temperature"] == expected_temp
-    assert req["generation_config"]["response_mime_type"] == "application/json"
+    assert parsed.config.system_instruction.parts[0].text
+    assert parsed.config.temperature == expected_temp
+    assert parsed.config.response_mime_type == "application/json"
 
 
 class TestBuildLinkRequests:

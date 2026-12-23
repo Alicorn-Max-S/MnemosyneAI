@@ -1,17 +1,20 @@
 """Gemini Batch API wrapper for Dreamer background processing."""
 
 import asyncio
-import json
 import logging
 import time
 
+import httpx
 from google import genai
+from google.genai import errors as genai_errors
 
 from mnemosyne.config import (
     DREAMER_MAX_POLL_TIME,
     DREAMER_POLL_INTERVAL,
+    DREAMER_POLL_MAX_ERRORS,
     GEMINI_MODEL,
 )
+from mnemosyne.utils.jsonparse import parse_json_object
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,7 @@ class GeminiBatchError(GeminiError):
 
 _TERMINAL_STATES = {
     "JOB_STATE_SUCCEEDED",
+    "JOB_STATE_PARTIALLY_SUCCEEDED",
     "JOB_STATE_FAILED",
     "JOB_STATE_CANCELLED",
     "JOB_STATE_EXPIRED",
@@ -42,15 +46,49 @@ _FAILURE_STATES = {
 }
 
 
+_SDK_ERRORS = (genai_errors.APIError, httpx.HTTPError)
+
+
+def _is_transient(exc: Exception) -> bool:
+    """Return whether an SDK error is worth retrying (network, 429, or 5xx)."""
+    if isinstance(exc, genai_errors.APIError):
+        return exc.code == 429 or exc.code >= 500
+    return True
+
+
+def _response_text(item: object) -> str:
+    """Return the answer text of one inlined batch response.
+
+    The SDK wraps each answer: ``item.response`` is a GenerateContentResponse
+    and ``item.error`` is set instead when that request failed.
+
+    Raises:
+        ValueError: If the request failed or its response holds no text.
+    """
+    if item.error is not None:
+        raise ValueError(f"request failed: {item.error}")
+    candidates = item.response.candidates if item.response is not None else None
+    if not candidates:
+        raise ValueError("response has no candidates")
+    content = candidates[0].content
+    parts = (content.parts if content is not None else None) or []
+    text = "".join(p.text for p in parts if p.text and not p.thought)
+    if not text:
+        raise ValueError(f"response has no text ({candidates[0].finish_reason})")
+    return text
+
+
 class GeminiClient:
     """Thin async wrapper around the google-genai SDK for batch operations."""
 
-    def __init__(self, api_key: str | None = None) -> None:
+    def __init__(self, api_key: str | None = None, model: str = GEMINI_MODEL) -> None:
         """Initialize the Gemini client.
 
         Args:
             api_key: Gemini API key. If None, the SDK reads from GEMINI_API_KEY env var.
+            model: Gemini model that runs the batches.
         """
+        self._model = model
         if api_key is not None:
             self._client = genai.Client(api_key=api_key)
         else:
@@ -66,13 +104,19 @@ class GeminiClient:
 
         Returns:
             The batch job name string.
+
+        Raises:
+            GeminiError: If the batch cannot be submitted.
         """
-        job = await asyncio.to_thread(
-            self._client.batches.create,
-            model=GEMINI_MODEL,
-            src=requests,
-            config={"display_name": display_name},
-        )
+        try:
+            job = await asyncio.to_thread(
+                self._client.batches.create,
+                model=self._model,
+                src=requests,
+                config={"display_name": display_name},
+            )
+        except _SDK_ERRORS as exc:
+            raise GeminiError(f"Batch submission failed: {exc}") from exc
         logger.info("Submitted batch '%s' with %d requests: %s", display_name, len(requests), job.name)
         return job.name
 
@@ -95,17 +139,28 @@ class GeminiClient:
         Raises:
             GeminiTimeoutError: If max_time is exceeded.
             GeminiBatchError: If the job ends in a failure state.
+            GeminiError: If the job's state cannot be read.
         """
         start = time.monotonic()
         state = None
+        poll_errors = 0
 
         while True:
-            job = await asyncio.to_thread(self._client.batches.get, name=job_name)
-            state = job.state.name if hasattr(job.state, "name") else str(job.state)
-            logger.debug("Batch %s state: %s", job_name, state)
-
-            if state in _TERMINAL_STATES:
-                break
+            # A batch can run for hours, so a passing network or server error
+            # must not abandon a job that is already paid for.
+            try:
+                job = await asyncio.to_thread(self._client.batches.get, name=job_name)
+            except _SDK_ERRORS as exc:
+                poll_errors += 1
+                if not _is_transient(exc) or poll_errors >= DREAMER_POLL_MAX_ERRORS:
+                    raise GeminiError(f"Polling batch {job_name} failed: {exc}") from exc
+                logger.warning("Poll %d of batch %s failed: %s", poll_errors, job_name, exc)
+            else:
+                poll_errors = 0
+                state = job.state.name if hasattr(job.state, "name") else str(job.state)
+                logger.debug("Batch %s state: %s", job_name, state)
+                if state in _TERMINAL_STATES:
+                    break
 
             elapsed = time.monotonic() - start
             if elapsed >= max_time:
@@ -118,33 +173,36 @@ class GeminiClient:
         if state in _FAILURE_STATES:
             raise GeminiBatchError(f"Batch {job_name} ended in state: {state}")
 
-        logger.info("Batch %s completed successfully", job_name)
+        logger.info("Batch %s finished in state %s", job_name, state)
         return job
 
-    async def get_results(self, job: object) -> list[dict]:
+    async def get_results(self, job: object) -> list[dict | None]:
         """Extract and parse results from a completed batch job.
 
         Args:
             job: A completed batch job object from poll_until_done.
 
         Returns:
-            List of parsed JSON dicts from each response.
+            One entry per request, in request order: the parsed JSON object, or
+            None where that request failed or its reply was unusable. Callers
+            match results to requests by position, so failures keep their slot.
         """
-        results: list[dict] = []
         responses = getattr(getattr(job, "dest", None), "inlined_responses", None)
 
         if not responses:
             logger.warning("No inlined responses found in batch job")
-            return results
+            return []
 
-        for idx, response in enumerate(responses):
+        results: list[dict | None] = []
+        for idx, item in enumerate(responses):
             try:
-                text = response.candidates[0].content.parts[0].text
-                parsed = json.loads(text)
-                results.append(parsed)
-            except (json.JSONDecodeError, AttributeError, IndexError, TypeError) as exc:
-                logger.warning("Failed to parse response %d: %s", idx, exc)
-                continue
+                results.append(parse_json_object(_response_text(item)))
+            except ValueError as exc:
+                logger.warning("No usable result for batch request %d: %s", idx, exc)
+                results.append(None)
 
-        logger.info("Parsed %d/%d batch responses", len(results), len(responses))
+        logger.info(
+            "Parsed %d/%d batch responses",
+            sum(r is not None for r in results), len(responses),
+        )
         return results
