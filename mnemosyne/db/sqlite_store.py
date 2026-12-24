@@ -839,6 +839,25 @@ class SQLiteStore:
             return None
         return TaskItem.from_row(dict(row))
 
+    async def get_message_outcome(self, message_id: str) -> tuple[str | None, list[Note]]:
+        """Return the status of a message's derive task and the notes it produced.
+
+        Status is None if no task was ever queued for the message.
+        """
+        cursor = await self._db.execute(
+            """SELECT status FROM task_queue
+               WHERE json_extract(payload, '$.message_id') = ?
+               ORDER BY created_at DESC LIMIT 1""",
+            (message_id,),
+        )
+        row = await cursor.fetchone()
+        cursor = await self._db.execute(
+            "SELECT * FROM notes WHERE source_message_id = ? ORDER BY created_at",
+            (message_id,),
+        )
+        notes = [Note.from_row(dict(r)) for r in await cursor.fetchall()]
+        return (row["status"] if row else None), notes
+
     # ── FTS5 Search ─────────────────────────────────────────────────
 
     async def fts_search(

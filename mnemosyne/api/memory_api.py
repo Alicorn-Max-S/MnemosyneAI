@@ -6,6 +6,7 @@ import os
 import re
 
 from mnemosyne.config import (
+    COLBERT_TOKEN_DIM,
     DEFAULT_DATA_DIR,
     FEEDBACK_HISTORY_LIMIT,
     FEEDBACK_SIGNAL_NEGATIVE,
@@ -17,12 +18,14 @@ from mnemosyne.config import (
     FEEDBACK_TYPE_THUMBS_UP,
     RRF_K,
     SQLITE_DB_NAME,
+    TASK_DERIVE,
+    TASK_DERIVE_VERBATIM,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.dreamer import CycleResult, create_dreamer
 from mnemosyne.dreamer.gemini_client import GeminiClient
 from mnemosyne.graph import MAGMAGraph, create_magma_graph
-from mnemosyne.intelligence import create_reranker
+from mnemosyne.intelligence import create_linker, create_reranker
 from mnemosyne.models import (
     FeedbackEvent,
     Message,
@@ -32,7 +35,10 @@ from mnemosyne.models import (
     RetrievalResult,
     Session,
 )
-from mnemosyne.pipeline.deriver import Deriver
+from mnemosyne.pipeline.deriver import Deriver, VerbatimDeriver
+from mnemosyne.pipeline.handlers import handle_derive
+from mnemosyne.pipeline.intake import ingest_message
+from mnemosyne.pipeline.worker import Worker
 from mnemosyne.refinement import (
     create_agent_topic_tracker,
     create_feedback_processor,
@@ -188,6 +194,95 @@ class MemoryAPI:
     async def get_note(self, note_id: str) -> Note | None:
         """Get a note by ID."""
         return await self._sqlite.get_note(note_id)
+
+    async def list_peers(self) -> list[Peer]:
+        """List every known peer."""
+        return await self._sqlite.list_peers()
+
+    async def list_notes(self, peer_id: str, limit: int | None = None) -> list[Note]:
+        """List a peer's notes, newest first, including invalidated ones."""
+        return await self._sqlite.list_notes(peer_id, limit=limit)
+
+    # ── Write pipeline ─────────────────────────────────────────────
+
+    @property
+    def can_extract(self) -> bool:
+        """Whether LLM fact extraction is available (NOUSRESEARCH_API_KEY set)."""
+        return self._deriver is not None
+
+    async def submit_message(
+        self, session_id: str, peer_id: str, content: str, verbatim: bool = False
+    ) -> str:
+        """Store a user message and queue it for the worker; returns its message ID.
+
+        With `verbatim` the message becomes one note as written. Otherwise the
+        LLM splits it into atomic facts.
+
+        Raises:
+            RuntimeError: If extraction is requested without an API key.
+        """
+        if verbatim:
+            message = await self._sqlite.add_message(session_id, peer_id, "user", content)
+            await self._sqlite.enqueue_task(
+                TASK_DERIVE_VERBATIM,
+                payload={
+                    "message_id": message.id,
+                    "session_id": session_id,
+                    "peer_id": peer_id,
+                    "content": content,
+                    "preceding_turns": [],
+                },
+            )
+            return message.id
+        if not self.can_extract:
+            raise RuntimeError("Extraction not available (NOUSRESEARCH_API_KEY not set)")
+        return await ingest_message(session_id, peer_id, "user", content, self._sqlite)
+
+    async def get_message_outcome(self, message_id: str) -> tuple[str | None, list[Note]]:
+        """Return a submitted message's task status and the notes made from it."""
+        return await self._sqlite.get_message_outcome(message_id)
+
+    def create_worker(self) -> Worker:
+        """Create the background worker that turns submitted messages into notes.
+
+        Both task types run the same handler, so verbatim notes also get links,
+        ColBERT tokens, and graph entities.
+        """
+        linker = create_linker(self._sqlite, self._zvec, self._embedder)
+
+        def _handler(deriver: Deriver | VerbatimDeriver):
+            async def _handle(task):
+                await handle_derive(
+                    task, self._sqlite, deriver, self._embedder, self._zvec,
+                    linker=linker,
+                    colbert_reranker=self._colbert_reranker,
+                    magma_graph=self._magma_graph,
+                )
+            return _handle
+
+        handlers = {TASK_DERIVE_VERBATIM: _handler(VerbatimDeriver())}
+        if self._deriver is not None:
+            handlers[TASK_DERIVE] = _handler(self._deriver)
+        return Worker(self._sqlite, handlers)
+
+    async def index_colbert_tokens(self, note: Note) -> bool:
+        """Pre-compute ColBERT tokens for one note; returns False if unavailable.
+
+        The reranker scores a note without tokens as 0.0, below every note that
+        has them. Notes created outside the worker (corrections) need this call
+        to rank fairly next to notes the worker made.
+        """
+        try:
+            blob = await asyncio.to_thread(
+                self._colbert_reranker.encode_document, note.content
+            )
+            await self._sqlite.store_colbert_tokens(
+                note.id, blob, len(blob) // (4 * COLBERT_TOKEN_DIM)
+            )
+            return True
+        except Exception:
+            logger.warning("ColBERT token indexing failed for note %s", note.id)
+            return False
 
     # ── Core coordination ──────────────────────────────────────────
 

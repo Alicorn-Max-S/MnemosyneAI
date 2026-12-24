@@ -223,3 +223,15 @@ class Deriver:
     async def close(self) -> None:
         """Close the underlying HTTP client."""
         await self._client.aclose()
+
+
+class VerbatimDeriver:
+    """Drop-in for Deriver that keeps a message as one note, without any LLM call."""
+
+    async def extract(self, user_message: str, preceding_turns: list[dict]) -> list[dict]:
+        """Return the whole message as a single note."""
+        return [{"text": user_message, "is_confirmation": False}]
+
+    async def score(self, notes: list[dict]) -> list[dict]:
+        """Pass notes through; the handler fills in default metadata."""
+        return [{"text": note["text"]} for note in notes]

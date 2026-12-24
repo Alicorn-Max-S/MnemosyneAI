@@ -1,0 +1,41 @@
+name: mnemosyne-web
+
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: mnemosyne-web
+    restart: unless-stopped
+    environment:
+      MNEMOSYNE_TOKEN: ${MNEMOSYNE_TOKEN:?run deploy/install.sh}
+      NOUSRESEARCH_API_KEY: ${NOUSRESEARCH_API_KEY:-}
+    volumes:
+      - data:/data
+    # Leave room for whatever else the server runs.
+    mem_limit: 6g
+    cpus: 3
+    stop_grace_period: 60s
+
+  # Used when ports 80 and 443 are free: HTTPS on the server's own hostname.
+  caddy:
+    image: caddy:2-alpine
+    profiles: [https]
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${SITE:-localhost} --to app:8000
+    ports: ["80:80", "443:443"]
+    volumes:
+      - caddy:/data
+    depends_on: [app]
+
+  # Used otherwise: a temporary HTTPS address from Cloudflare, no open ports.
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    profiles: [tunnel]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --url http://app:8000
+    depends_on: [app]
+
+volumes:
+  data:
+  caddy:

@@ -1,0 +1,5 @@
+*
+!pyproject.toml
+!mnemosyne
+!deploy/constraints.txt
+**/__pycache__

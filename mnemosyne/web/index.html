@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Mnemosyne</title>
+<style>
+:root {
+  --bg: #f5f3ee; --card: #fffefb; --ink: #23211c; --soft: #6b665b;
+  --line: #ddd8cc; --accent: #2f5d50; --on-accent: #ffffff; --bad: #9c3a2b;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #171815; --card: #21231f; --ink: #ecebe4; --soft: #a5a398;
+    --line: #373a33; --accent: #8cc7b3; --on-accent: #12211c; --bad: #ef9a8a;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 17px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  padding-bottom: calc(76px + env(safe-area-inset-bottom));
+}
+main { max-width: 640px; margin: 0 auto; padding: calc(20px + env(safe-area-inset-top)) 16px 0; }
+h1 { font: 600 26px/1.2 Georgia, "Times New Roman", serif; margin: 0 0 16px; }
+textarea, input[type=text], input[type=password] {
+  width: 100%; font: inherit; color: inherit; background: var(--card);
+  border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+}
+textarea { min-height: 110px; resize: vertical; display: block; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button {
+  font: inherit; min-height: 44px; padding: 8px 16px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--card); color: var(--ink); cursor: pointer;
+}
+button.main { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; width: 100%; margin-top: 12px; }
+button:disabled { opacity: .55; }
+label.check { display: flex; gap: 10px; align-items: center; min-height: 44px; margin-top: 8px; color: var(--soft); }
+label.check input { width: 20px; height: 20px; accent-color: var(--accent); }
+.msg { margin: 14px 0; color: var(--soft); }
+.msg.bad { color: var(--bad); }
+.note { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin: 12px 0; overflow-wrap: anywhere; }
+.note.old > p { text-decoration: line-through; color: var(--soft); }
+.note p { margin: 0; white-space: pre-wrap; }
+.meta { font-size: 14px; color: var(--soft); margin-top: 6px; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.row button { flex: 1 1 auto; }
+details { margin-top: 10px; font-size: 14px; color: var(--soft); }
+summary { min-height: 32px; display: flex; align-items: center; cursor: pointer; }
+dl { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; margin: 4px 0 0; font-variant-numeric: tabular-nums; }
+dd { margin: 0; color: var(--ink); }
+nav {
+  position: fixed; inset: auto 0 0 0; display: flex; background: var(--card);
+  border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom);
+}
+nav button { flex: 1; border: 0; border-radius: 0; min-height: 60px; background: none; color: var(--soft); border-top: 3px solid transparent; }
+nav button[aria-current=page] { color: var(--accent); border-top-color: var(--accent); font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+  <section id="login" hidden>
+    <h1>Mnemosyne</h1>
+    <form>
+      <label for="token">Access token</label>
+      <input type="password" id="token" autocomplete="current-password">
+      <button class="main">Open</button>
+    </form>
+    <div class="msg" role="status"></div>
+  </section>
+
+  <section id="remember" hidden>
+    <h1>Tell it something</h1>
+    <form>
+      <textarea id="text" maxlength="4000" aria-label="Something to remember" placeholder="My sister Ana moved to Denver last week"></textarea>
+      <label class="check" id="verbatim-row" hidden><input type="checkbox" id="verbatim"> Save word for word, without splitting into facts</label>
+      <button class="main">Remember</button>
+    </form>
+    <div class="msg" role="status"></div>
+    <div class="list"></div>
+  </section>
+
+  <section id="recall" hidden>
+    <h1>Ask your memory</h1>
+    <form>
+      <input type="text" id="query" maxlength="4000" enterkeyhint="search" aria-label="Question" placeholder="Where does Ana live?">
+      <button class="main">Recall</button>
+    </form>
+    <div class="msg" role="status"></div>
+    <div class="list"></div>
+  </section>
+
+  <section id="notes" hidden>
+    <h1>Everything stored</h1>
+    <div class="msg" role="status"></div>
+    <div class="list"></div>
+  </section>
+</main>
+
+<nav hidden>
+  <button data-tab="remember">Remember</button>
+  <button data-tab="recall">Recall</button>
+  <button data-tab="notes">Memories</button>
+</nav>
+
+<script>
+"use strict";
+const $ = (sel, root = document) => root.querySelector(sel);
+const KEY = "mnemosyne-token";
+
+// The install link carries the token after '#', which browsers never send to the server.
+const fromLink = new URLSearchParams(location.hash.slice(1)).get("token");
+if (fromLink) {
+  localStorage.setItem(KEY, fromLink);
+  history.replaceState(null, "", location.pathname);
+}
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+function say(tab, text, bad = false) {
+  const box = $(`#${tab} .msg`);
+  box.textContent = text;
+  box.classList.toggle("bad", bad);
+}
+
+async function call(path, body) {
+  let res;
+  try {
+    res = await fetch("/api" + path, {
+      method: body ? "POST" : "GET",
+      headers: { "Authorization": "Bearer " + (localStorage.getItem(KEY) || ""), "Content-Type": "application/json" },
+      body: body && JSON.stringify(body),
+    });
+  } catch {
+    throw new Error("Can't reach the server. Check your connection and try again.");
+  }
+  if (res.status === 401) {
+    show("login");
+    throw new Error("That token wasn't accepted.");
+  }
+  if (!res.ok) {
+    const detail = await res.json().then(j => j.detail, () => null);
+    throw new Error(typeof detail === "string" ? detail : `The server returned an error (${res.status}).`);
+  }
+  return res.json();
+}
+
+function show(tab) {
+  for (const s of document.querySelectorAll("main > section")) s.hidden = s.id !== tab;
+  $("nav").hidden = tab === "login";
+  for (const b of document.querySelectorAll("nav button")) {
+    if (b.dataset.tab === tab) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  }
+  if (tab === "notes") loadNotes();
+}
+
+const SCORE_LABELS = {
+  score: "Final score", colbert_score: "ColBERT match", composite_score: "Composite before rerank",
+  rrf_score: "Keyword + vector rank", decay_strength: "Freshness", provenance_weight: "Provenance",
+  fatigue_factor: "Repeat-surfacing fatigue", inference_discount: "Inference discount",
+  q_value_boost: "Learned from feedback", agent_topic_penalty: "Agent-topic penalty",
+};
+
+function noteCard(note, hit) {
+  const when = new Date(note.created_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+  const bits = [when, note.provenance.replaceAll("_", " "), note.durability];
+  if (hit) bits.push("found by " + hit.source);
+  if (note.is_invalidated) bits.push("corrected");
+  const card = el("article", { className: "note" + (note.is_invalidated ? " old" : "") },
+    el("p", { textContent: note.content }),
+    el("div", { className: "meta", textContent: bits.join(" · ") }));
+  if (!hit) return card;
+
+  const list = el("dl");
+  for (const [k, label] of Object.entries(SCORE_LABELS)) {
+    const v = hit.scores[k];
+    if (v !== null && v !== undefined) list.append(el("dt", { textContent: label }), el("dd", { textContent: v.toFixed(3) }));
+  }
+  const status = el("div", { className: "meta", role: "status" });
+  const row = el("div", { className: "row" });
+
+  const send = async (body, done) => {
+    for (const b of row.children) b.disabled = true;
+    try {
+      const updated = await call("/feedback", { note_id: note.id, ...body });
+      status.textContent = done(updated);
+      return true;
+    } catch (e) {
+      status.textContent = e.message;
+      return false;
+    } finally {
+      for (const b of row.children) b.disabled = false;
+    }
+  };
+  const learned = n => `Noted. Learned value is now ${n.q_value.toFixed(2)}.`;
+  const useful = el("button", { textContent: "Useful", onclick: () => send({ kind: "thumbs_up" }, learned) });
+  const not = el("button", { textContent: "Not useful", onclick: () => send({ kind: "thumbs_down" }, learned) });
+  const fix = el("button", { textContent: "Correct it" });
+  fix.onclick = () => {
+    const box = el("textarea", { value: note.content, maxLength: 4000, ariaLabel: "Corrected memory" });
+    const save = el("button", { className: "main", textContent: "Save correction" });
+    save.onclick = async () => {
+      if (!box.value.trim()) return;
+      save.disabled = true;
+      if (await send({ kind: "correction", correction: box.value }, () => "Corrected. The old version is kept but no longer recalled.")) {
+        $("p", card).textContent = box.value.trim();
+        editor.remove();
+        row.remove();
+      }
+      save.disabled = false;
+    };
+    const editor = el("div", { className: "row" }, box, save);
+    row.after(editor);
+    fix.remove();
+    box.focus();
+  };
+  row.append(useful, not, fix);
+  card.append(el("details", {}, el("summary", { textContent: "Why this ranked here" }), list), row, status);
+  return card;
+}
+
+function onSubmit(tab, handler) {
+  $(`#${tab} form`).addEventListener("submit", async e => {
+    e.preventDefault();
+    const button = $("button.main", e.target);
+    button.disabled = true;
+    try { await handler(); } catch (err) { say($("#login").hidden ? tab : "login", err.message, true); }
+    button.disabled = false;
+  });
+}
+
+onSubmit("remember", async () => {
+  const text = $("#text").value.trim();
+  if (!text) return;
+  $("#remember .list").replaceChildren();
+  say("remember", "Working on it…");
+  const { message_id } = await call("/remember", { text, verbatim: $("#verbatim").checked });
+  $("#text").value = "";
+  for (let i = 0; i < 180; i++) {
+    const out = await call("/remember/" + message_id);
+    if (out.status === "completed") {
+      const n = out.notes.length;
+      say("remember", n ? (n === 1 ? "Saved as 1 memory." : `Saved as ${n} memories.`)
+        : "No facts came out of that. If there was one, the model call may have failed; try saving it word for word.", !n);
+      if (!n) $("#text").value ||= text;
+      $("#remember .list").replaceChildren(...out.notes.map(x => noteCard(x)));
+      return;
+    }
+    if (out.status === "dead_letter") {
+      $("#text").value ||= text;
+      throw new Error("Saving failed after several tries. Your text is back in the box.");
+    }
+    await new Promise(r => setTimeout(r, 700));
+  }
+  say("remember", "Still processing. It will show up under Memories.");
+});
+
+onSubmit("recall", async () => {
+  const query = $("#query").value.trim();
+  if (!query) return;
+  $("#query").blur();
+  $("#recall .list").replaceChildren();
+  say("recall", "Searching…");
+  const out = await call("/recall", { query });
+  const n = out.results.length;
+  const how = out.is_complex ? `complex question, ${out.iterations} ${out.iterations === 1 ? "pass" : "passes"}` : "simple question";
+  say("recall", n ? `${n} ${n === 1 ? "memory" : "memories"} in ${(out.latency_ms / 1000).toFixed(1)} s (${how})`
+    : "Nothing found. Save a few memories first, then ask about them.");
+  $("#recall .list").replaceChildren(...out.results.map(r => noteCard(r.note, r)));
+});
+
+async function loadNotes() {
+  say("notes", "Loading…");
+  try {
+    const all = await call("/notes");
+    say("notes", all.length ? (all.length === 100 ? "Showing the newest 100." : `${all.length} stored.`) : "Nothing yet. Add your first memory under Remember.");
+    $("#notes .list").replaceChildren(...all.map(n => noteCard(n)));
+  } catch (e) { say("notes", e.message, true); }
+}
+
+async function open() {
+  const status = await call("/status");
+  $("#verbatim-row").hidden = !status.can_extract;
+  say("login", "");
+  show("remember");
+}
+
+onSubmit("login", async () => {
+  localStorage.setItem(KEY, $("#token").value.trim());
+  await open();
+});
+for (const b of document.querySelectorAll("nav button")) b.onclick = () => show(b.dataset.tab);
+
+if (localStorage.getItem(KEY)) open().catch(e => { show("login"); say("login", e.message, true); });
+else show("login");
+</script>
+</body>
+</html>

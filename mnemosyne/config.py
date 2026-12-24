@@ -38,6 +38,8 @@ DERIVER_SCORE_TEMPERATURE = 0.1
 DERIVER_MAX_RETRIES = 3
 DERIVER_RETRY_DELAYS = [1.0, 2.0, 4.0]
 WORKER_POLL_INTERVAL = 2.0
+TASK_DERIVE = "derive"                      # LLM splits the message into facts
+TASK_DERIVE_VERBATIM = "derive_verbatim"    # message stored as one note, no LLM
 
 # Phase 3: Retrieval scoring
 DECAY_LAMBDA_BASE = 0.1
@@ -184,3 +186,12 @@ ANTISYC_EPSILON = 0.1
 ANTISYC_AGENT_TOPIC_DECAY_SESSIONS = 3
 ANTISYC_CLUSTER_SIMILARITY = 0.75
 AGENT_TOPIC_PENALTY = 0.5             # multiplier applied to notes on flagged topics
+
+# --- Web app ---
+
+WEB_PEER_NAME = "me"                  # the single peer the web app reads and writes
+WEB_WORKER_POLL_INTERVAL = 0.5        # snappier than the default; someone is watching
+WEB_MAX_TEXT_CHARS = 4000
+WEB_NOTES_LIMIT = 100
+WEB_MIN_TOKEN_CHARS = 16
+WEB_SHUTDOWN_GRACE_SECONDS = 45.0     # must stay under stop_grace_period in deploy/compose.yaml
