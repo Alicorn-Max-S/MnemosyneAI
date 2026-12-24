@@ -194,4 +194,5 @@ WEB_WORKER_POLL_INTERVAL = 0.5        # snappier than the default; someone is wa
 WEB_MAX_TEXT_CHARS = 4000
 WEB_NOTES_LIMIT = 100
 WEB_MIN_TOKEN_CHARS = 16
+WEB_TOKEN_FILE = "access_token"       # in the data dir; used when MNEMOSYNE_TOKEN is unset
 WEB_SHUTDOWN_GRACE_SECONDS = 45.0     # must stay under stop_grace_period in deploy/compose.yaml

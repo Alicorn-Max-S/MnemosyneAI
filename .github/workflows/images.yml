@@ -1,0 +1,61 @@
+name: Images
+
+on:
+  push:
+    branches: [main, claude/ecstatic-darwin-zvfxtw]
+    paths: [mnemosyne/**, deploy/**, pyproject.toml, .dockerignore, .github/workflows/images.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mnemosyne:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      IMAGE: ghcr.io/alicorn-max-s/mnemosyneai
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          docker build --progress plain -t "$IMAGE" -f deploy/Dockerfile \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" . 2>&1 | tee build.log
+      - name: Start it and use it with the real models
+        run: |
+          docker run -d --name app --memory 6g -p 8000:8000 "$IMAGE"
+          for _ in $(seq 60); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' app)" = healthy ] && break
+            sleep 3
+          done
+          python3 deploy/smoke_test.py http://127.0.0.1:8000 "$(docker exec app cat /data/access_token)" 2>&1 | tee smoke.log
+
+          echo "::notice title=Smoke test::$(python3 -c 'print(open("smoke.log").read().strip().replace("%", "%25").replace("\n", "%0A"))')%0A$(grep -o 'embedder backend: .*' build.log | tail -1)%0Amemory $(docker stats --no-stream --format '{{.MemUsage}}' app)%0Asize $(docker image inspect -f '{{.Size}}' "$IMAGE")"
+      - name: Explain a failure
+        if: failure()
+        run: |
+          { tail -n 25 build.log; tail -n 25 smoke.log; docker logs --tail 40 app 2>&1; } 2>/dev/null | cut -c1-300 \
+            | python3 -c 'import sys; print("::error title=Failure log::" + sys.stdin.read()[-6000:].replace("%", "%25").replace("\r", "").replace("\n", "%0A"))'
+      - name: Publish
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag "$IMAGE" "$IMAGE:sha-${GITHUB_SHA::7}"
+          docker push -q --all-tags "$IMAGE"
+
+  server-shell:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      IMAGE: ghcr.io/alicorn-max-s/server-shell
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          docker build -t "$IMAGE" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" deploy/server
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag "$IMAGE" "$IMAGE:sha-${GITHUB_SHA::7}"
+          docker push -q --all-tags "$IMAGE"

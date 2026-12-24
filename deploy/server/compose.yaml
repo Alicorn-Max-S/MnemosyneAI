@@ -1,0 +1,55 @@
+# Shared base for a server that runs several projects: HTTPS routing, and a
+# connector that lets Claude run commands on the host.
+#
+# A project joins by using the external network "web" and these labels:
+#   traefik.enable=true
+#   traefik.http.routers.NAME.rule=Host(`name.example.com`)
+#   traefik.http.services.NAME.loadbalancer.server.port=8000
+services:
+  traefik:
+    image: traefik:v3.8
+    restart: unless-stopped
+    command:
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=web
+      - --entrypoints.http.address=:80
+      - --entrypoints.http.http.redirections.entrypoint.to=https
+      - --entrypoints.https.address=:443
+      - --entrypoints.https.asdefault=true
+      - --entrypoints.https.http.tls.certresolver=le
+      - --entrypoints.https.transport.respondingtimeouts.readtimeout=300s
+      - --certificatesresolvers.le.acme.tlschallenge=true
+      - --certificatesresolvers.le.acme.storage=/acme/acme.json
+    ports: ["80:80", "443:443"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - acme:/acme
+    networks: [web, shell]
+
+  # Full root on the host. Guarded by the key in /root/server-shell/key, and
+  # reachable only from the addresses Anthropic's connectors call from:
+  # https://platform.claude.com/docs/en/api/ip-addresses
+  shell:
+    image: ghcr.io/alicorn-max-s/server-shell:latest
+    container_name: server-shell
+    restart: unless-stopped
+    privileged: true
+    pid: host
+    volumes: ["/root/server-shell:/key"]
+    networks: [shell]
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=shell
+      - traefik.http.routers.shell.rule=Host(`${SHELL_HOST}`) && Path(`/mcp`)
+      - traefik.http.routers.shell.middlewares=anthropic-only
+      - traefik.http.middlewares.anthropic-only.ipallowlist.sourcerange=${SHELL_ALLOW:-160.79.104.0/21,153.61.208.0/20}
+      - traefik.http.services.shell.loadbalancer.server.port=8000
+
+volumes:
+  acme:
+
+networks:
+  web:
+    name: web
+  shell:
+    name: shell

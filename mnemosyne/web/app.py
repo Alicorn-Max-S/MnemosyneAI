@@ -22,6 +22,7 @@ from mnemosyne.config import (
     WEB_NOTES_LIMIT,
     WEB_PEER_NAME,
     WEB_SHUTDOWN_GRACE_SECONDS,
+    WEB_TOKEN_FILE,
     WEB_WORKER_POLL_INTERVAL,
 )
 from mnemosyne.models import Note
@@ -75,6 +76,17 @@ async def _run_worker(worker) -> None:
             await asyncio.sleep(1.0)
 
 
+def _stored_token(data_dir: str) -> str:
+    """Return the token kept in the data dir, creating it on first use."""
+    path = Path(data_dir) / WEB_TOKEN_FILE
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(mode=0o600)
+        path.write_text(secrets.token_urlsafe(24))
+        logger.info("Generated an access token in %s", path)
+    return path.read_text().strip()
+
+
 def create_app(
     token: str | None = None,
     data_dir: str | None = None,
@@ -82,17 +94,19 @@ def create_app(
 ) -> FastAPI:
     """Build the app. Token and data dir default to MNEMOSYNE_TOKEN / MNEMOSYNE_DATA_DIR.
 
+    With no token given, one is generated once and kept in the data dir. The app
+    holds personal memories, so it never runs unprotected.
+
     Raises:
-        RuntimeError: If the token is missing or too short. The app holds
-            personal memories, so it never starts unprotected.
+        RuntimeError: If the token is too short to be safe.
     """
-    token = token or os.environ.get("MNEMOSYNE_TOKEN", "")
+    data_dir = data_dir or os.environ.get("MNEMOSYNE_DATA_DIR", DEFAULT_DATA_DIR)
+    token = token or os.environ.get("MNEMOSYNE_TOKEN") or _stored_token(data_dir)
     if len(token) < WEB_MIN_TOKEN_CHARS:
         raise RuntimeError(
-            f"MNEMOSYNE_TOKEN must be set to at least {WEB_MIN_TOKEN_CHARS} characters"
+            f"The access token must have at least {WEB_MIN_TOKEN_CHARS} characters"
         )
     expected = f"Bearer {token}".encode()
-    data_dir = data_dir or os.environ.get("MNEMOSYNE_DATA_DIR", DEFAULT_DATA_DIR)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

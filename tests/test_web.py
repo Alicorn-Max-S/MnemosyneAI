@@ -104,10 +104,19 @@ def _recall(client: TestClient, query: str) -> list[dict]:
     return res.json()["results"]
 
 
-@pytest.mark.parametrize("token", [None, "short"])
-def test_refuses_to_start_without_a_real_token(token, tmp_path):
-    with pytest.raises(RuntimeError, match="MNEMOSYNE_TOKEN"):
-        create_app(token=token, data_dir=str(tmp_path))
+def test_refuses_a_short_token(tmp_path):
+    with pytest.raises(RuntimeError, match="at least"):
+        create_app(token="short", data_dir=str(tmp_path))
+
+
+def test_generates_a_private_token_once(tmp_path):
+    create_app(data_dir=str(tmp_path / "data"))
+    path = tmp_path / "data" / "access_token"
+    token = path.read_text()
+    assert len(token) >= 32
+    assert path.stat().st_mode & 0o077 == 0
+    create_app(data_dir=str(tmp_path / "data"))
+    assert path.read_text() == token
 
 
 def test_every_api_route_needs_the_token(make_client):
