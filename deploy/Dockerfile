@@ -8,7 +8,7 @@ WORKDIR /app
 COPY deploy/constraints.txt deploy/
 # CPU build of torch first; the default PyPI build pulls in several GB of CUDA.
 RUN pip install --no-cache-dir -c deploy/constraints.txt \
-    --index-url https://download.pytorch.org/whl/cpu torch
+    --extra-index-url https://download.pytorch.org/whl/cpu torch==2.11.0+cpu
 
 COPY pyproject.toml ./
 COPY mnemosyne mnemosyne
