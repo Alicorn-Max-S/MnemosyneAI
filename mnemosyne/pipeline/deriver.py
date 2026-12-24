@@ -15,6 +15,7 @@ from mnemosyne.config import (
     DERIVER_MAX_RETRIES,
     DERIVER_RETRY_DELAYS,
     DERIVER_SCORE_TEMPERATURE,
+    LLM_ERROR_DETAIL_CHARS,
     LLM_REQUEST_TIMEOUT,
     LLM_RETRY_AFTER_MAX,
     LLM_RETRY_JITTER,
@@ -32,7 +33,15 @@ class DeriverError(Exception):
 
 
 class DeriverAPIError(DeriverError):
-    """Raised on unrecoverable API errors (non-retryable status codes, exhausted retries)."""
+    """Raised on unrecoverable API errors (non-retryable status codes, exhausted retries).
+
+    `status` is the HTTP status of the last reply, or None if there was none.
+    """
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        """Keep the HTTP status next to the message."""
+        super().__init__(message)
+        self.status = status
 
 
 class DeriverParseError(DeriverError):
@@ -91,6 +100,19 @@ def _parse_reply(response: httpx.Response) -> dict:
     if choice.get("finish_reason") == "length":
         raise ValueError("reply was cut off at the output token limit")
     return parse_json_object(content)
+
+
+def _error_detail(response: httpx.Response, api_key: str) -> str:
+    """Return the provider's own explanation of an error as ": text", or ""."""
+    try:
+        error = response.json()
+        error = error.get("error", error)
+        text = error.get("message") if isinstance(error, dict) else error
+    except (ValueError, AttributeError):
+        return ""
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    return ": " + text.strip().replace(api_key, "[key]")[:LLM_ERROR_DETAIL_CHARS]
 
 
 def _note_list(result: dict, key: str) -> list[dict]:
@@ -210,10 +232,18 @@ class Deriver:
                 if attempt < max_retries - 1:
                     await asyncio.sleep(_delay(attempt, _retry_after(response)))
                     continue
-                raise DeriverAPIError(f"API returned {status} after {max_retries} attempts")
+                raise DeriverAPIError(
+                    f"API returned {status} after {max_retries} attempts"
+                    + _error_detail(response, self._api_key),
+                    status,
+                )
 
             if 400 <= status < 500:
-                raise DeriverAPIError(f"API returned non-retryable status {status}")
+                raise DeriverAPIError(
+                    f"API returned non-retryable status {status}"
+                    + _error_detail(response, self._api_key),
+                    status,
+                )
 
             # 2xx — parse the response
             try:
@@ -316,6 +346,23 @@ class Deriver:
     async def close(self) -> None:
         """Close the underlying HTTP client."""
         await self._client.aclose()
+
+
+class SplitDeriver:
+    """Drop-in for Deriver that extracts with one model and scores with another."""
+
+    def __init__(self, extractor: Deriver, scorer: Deriver) -> None:
+        """Initialize with the two clients. The caller keeps ownership of both."""
+        self._extractor = extractor
+        self._scorer = scorer
+
+    async def extract(self, user_message: str, preceding_turns: list[dict]) -> list[dict]:
+        """Extract atomic facts; see Deriver.extract."""
+        return await self._extractor.extract(user_message, preceding_turns)
+
+    async def score(self, notes: list[dict]) -> list[dict]:
+        """Score and tag facts; see Deriver.score."""
+        return await self._scorer.score(notes)
 
 
 class VerbatimDeriver:

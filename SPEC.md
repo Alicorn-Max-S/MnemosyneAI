@@ -25,7 +25,9 @@ mnemosyne/
 │   ├── api/
 │   │   └── memory_api.py       # Public API coordinating all stores
 │   ├── llm/
-│   │   └── providers.py        # LLM provider presets and selection (Inworld, Tinker, NousResearch)
+│   │   ├── providers.py        # LLM provider presets and selection (Inworld, Tinker, NousResearch)
+│   │   ├── settings.py         # Saved API keys and the model per job
+│   │   └── catalog.py          # Lists a provider's models, tries one out
 │   ├── pipeline/               # Write path
 │   │   ├── __init__.py         # create_worker() factory
 │   │   ├── intake.py           # Fast-path message ingestion (<5ms)
@@ -909,6 +911,11 @@ export MNEMOSYNE_DREAMER_PROVIDER="gemini"    # Optional: gemini | inworld | tin
 export MNEMOSYNE_DREAMER_MODEL="..."     # Optional: another model for the Dreamer
 ```
 
+The web app ignores these variables, except that a provider's key may still come from
+its variable. It keeps keys and one model per job in `llm_settings.json` in the data dir
+(mode 0600), edited in the Settings tab and passed on with `MemoryAPI.configure_llms()`.
+The models it picks by itself are `LLM_JOB_MODELS` in `config.py`.
+
 Inworld and Tinker have no batch API for LLM calls. Without `GEMINI_API_KEY` the
 Dreamer sends its requests to the chosen LLM provider one by one, a few at a time.
 
@@ -937,6 +944,7 @@ All use `tmp_path`. All API calls mocked.
 - **test_intake.py**: user enqueues, assistant doesn't, preceding context, FTS5 findable.
 - **test_deriver.py**: extraction, confirmation, empty, scorer fields, retry on 429, garbage JSON raises.
 - **test_task_retry.py**: failed LLM calls keep the message, retry delays, dead-letter requeue.
+- **test_web.py**, **test_web_settings.py**: the web app over real stores; keys, model per job, and the daily Dreamer run against a local fake provider.
 - **test_llm_providers.py**: provider selection, request format per provider, Dreamer backend choice.
 - **test_write_pipeline.py**: full round trip ingest→derive→notes in SQLite+Zvec+FTS5.
 

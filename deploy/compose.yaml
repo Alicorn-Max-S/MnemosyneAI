@@ -6,12 +6,6 @@ services:
     image: ghcr.io/alicorn-max-s/mnemosyneai:latest
     container_name: mnemosyne
     restart: unless-stopped
-    environment:
-      # inworld or tinker; without the chosen one's key, text is saved word for word.
-      MNEMOSYNE_LLM_PROVIDER: ${MNEMOSYNE_LLM_PROVIDER:-inworld}
-      MNEMOSYNE_LLM_MODEL: ${MNEMOSYNE_LLM_MODEL:-}
-      INWORLD_API_KEY: ${INWORLD_API_KEY:-}
-      TINKER_API_KEY: ${TINKER_API_KEY:-}
     volumes: ["data:/data"]
     networks: [web]
     mem_limit: 6g

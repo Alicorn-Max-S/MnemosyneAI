@@ -15,7 +15,7 @@ Hostinger VPS: 4 vCPU, 16GB RAM, Ubuntu 24.04, Docker. CPU-only — no GPU.
 - `mnemosyne/vectors/` — Zvec store + embedding model wrapper
 - `mnemosyne/api/` — high-level MemoryAPI coordinating SQLite + Zvec
 - `mnemosyne/models.py` — Pydantic data models
-- `mnemosyne/llm/` — LLM provider presets (Inworld, Tinker, NousResearch), chosen with `MNEMOSYNE_LLM_PROVIDER`; see SPEC.md "Environment Variables"
+- `mnemosyne/llm/` — LLM provider presets (Inworld, Tinker, NousResearch), chosen with `MNEMOSYNE_LLM_PROVIDER`, plus the per-job models and keys behind the web app's Settings tab; see SPEC.md "Environment Variables"
 - `mnemosyne/config.py` — all constants and configuration
 - `mnemosyne/intelligence/` — ColBERT reranker, A-MEM linker, static profiler
 - `mnemosyne/refinement/` — MemRL Q-values, user feedback, memory correction, adaptive routing, MemR3 reflective loop, anti-sycophancy guards

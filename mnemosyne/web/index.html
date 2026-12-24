@@ -25,7 +25,7 @@ body {
 }
 main { max-width: 640px; margin: 0 auto; padding: calc(20px + env(safe-area-inset-top)) 16px 0; }
 h1 { font: 600 26px/1.2 Georgia, "Times New Roman", serif; margin: 0 0 16px; }
-textarea, input[type=text], input[type=password] {
+textarea, select, input[type=text], input[type=password] {
   width: 100%; font: inherit; color: inherit; background: var(--card);
   border: 1px solid var(--line); border-radius: 10px; padding: 12px;
 }
@@ -44,6 +44,10 @@ label.check input { width: 20px; height: 20px; accent-color: var(--accent); }
 .note { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin: 12px 0; overflow-wrap: anywhere; }
 .note.old > p { text-decoration: line-through; color: var(--soft); }
 .note p { margin: 0; white-space: pre-wrap; }
+h2 { font: 600 20px/1.3 Georgia, "Times New Roman", serif; margin: 28px 0 4px; }
+.note label { font-weight: 600; display: block; margin-bottom: 8px; }
+.note label.check { font-weight: 400; display: flex; margin: 8px 0 0; }
+select { min-height: 44px; }
 .meta { font-size: 14px; color: var(--soft); margin-top: 6px; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .row button { flex: 1 1 auto; }
@@ -55,7 +59,7 @@ nav {
   position: fixed; inset: auto 0 0 0; display: flex; background: var(--card);
   border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom);
 }
-nav button { flex: 1; border: 0; border-radius: 0; min-height: 60px; background: none; color: var(--soft); border-top: 3px solid transparent; }
+nav button { flex: 1 1 auto; padding: 8px 4px; font-size: 16px; border: 0; border-radius: 0; min-height: 60px; background: none; color: var(--soft); border-top: 3px solid transparent; }
 nav button[aria-current=page] { color: var(--accent); border-top-color: var(--accent); font-weight: 600; }
 </style>
 </head>
@@ -97,12 +101,31 @@ nav button[aria-current=page] { color: var(--accent); border-top-color: var(--ac
     <div class="msg" role="status"></div>
     <div class="list"></div>
   </section>
+
+  <section id="settings" hidden>
+    <h1>Settings</h1>
+    <div class="msg" role="status"></div>
+    <h2>API keys</h2>
+    <div class="meta">Stored only on your server, and never shown again. One key is enough.</div>
+    <div id="keys"></div>
+    <h2>Models</h2>
+    <div class="meta">Prices are dollars per million tokens, in / out. A new pick is tried out before it is used.</div>
+    <div id="jobs"></div>
+    <h2>Daily tidy-up</h2>
+    <div class="note">
+      <p>Merges duplicates, links related memories, spots contradictions and updates your profile.</p>
+      <label class="check"><input type="checkbox" id="nightly"> Run once a day</label>
+      <div class="row"><button id="dream">Run it now</button></div>
+      <div class="meta" id="dream-status" role="status"></div>
+    </div>
+  </section>
 </main>
 
 <nav hidden>
   <button data-tab="remember">Remember</button>
   <button data-tab="recall">Recall</button>
   <button data-tab="notes">Memories</button>
+  <button data-tab="settings">Settings</button>
 </nav>
 
 <script>
@@ -158,6 +181,7 @@ function show(tab) {
     if (b.dataset.tab === tab) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
   }
   if (tab === "notes") loadNotes();
+  if (tab === "settings") loadSettings();
 }
 
 const SCORE_LABELS = {
@@ -288,11 +312,153 @@ async function loadNotes() {
   } catch (e) { say("notes", e.message, true); }
 }
 
+const PROVIDERS = {
+  inworld: { name: "Inworld", where: "platform.inworld.ai, under API keys. Copy the Base64 one." },
+  tinker: { name: "Tinker", where: "the Tinker console, under API keys." },
+};
+const JOBS = {
+  extract: ["Splitting messages into facts", "Runs on everything you save. Mistakes here stay in memory."],
+  score: ["Rating and tagging facts", "Runs on everything you save. Simple work, so a small model does fine."],
+  reflect: ["Working through hard questions", "Runs while you wait, when a question needs several memories."],
+  dream: ["Daily tidy-up", "Runs in the background and thinks before it answers."],
+};
+let models = {}, settings, dreamTimer;
+const shortName = id => id.split(":")[0].split("/").pop();
+
+// Sends one settings change and redraws from the server's answer.
+async function change(path, body, doing, done) {
+  const controls = document.querySelectorAll("#settings :is(button, select, input)");
+  for (const c of controls) c.disabled = true;
+  say("settings", doing);
+  $("#settings h1").scrollIntoView();
+  try {
+    drawSettings(await call(path, body));
+    say("settings", done);
+    return true;
+  } catch (e) {
+    say($("#login").hidden ? "settings" : "login", e.message, true);
+    return false;
+  } finally {
+    for (const c of controls) c.disabled = false;
+    if (settings.dream.running) $("#dream").disabled = true;
+  }
+}
+
+function keyCard(id, isSet) {
+  const { name, where } = PROVIDERS[id];
+  const input = el("input", { type: "password", id: "key-" + id, autocomplete: "off", placeholder: isSet ? "Paste a new key to replace it" : "Paste your key" });
+  const row = el("div", { className: "row" }, el("button", { textContent: isSet ? "Replace" : "Save key" }));
+  const form = el("form", {},
+    el("label", { htmlFor: input.id, textContent: `${name}: ${isSet ? "key saved" : "no key yet"}` }), input, row);
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (!input.value.trim()) return;
+    if (await change("/settings/key", { provider: id, key: input.value }, `Trying your ${name} key…`, `Your ${name} key works and is in use.`)) await refreshModels();
+  };
+  if (isSet) {
+    row.append(el("button", { type: "button", textContent: "Remove", onclick: async () => {
+      if (!confirm(`Remove your ${name} key from this server?`)) return;
+      if (await change("/settings/key", { provider: id, key: null }, "Removing it…", `Your ${name} key was removed.`)) await refreshModels();
+    } }));
+  } else form.append(el("div", { className: "meta", textContent: `Get one from ${where}` }));
+  return el("div", { className: "note" }, form);
+}
+
+function jobCard(id, { choice, using }, keys) {
+  const [title, about] = JOBS[id];
+  const current = choice ? `${choice.provider}|${choice.model}` : "";
+  const select = el("select", { id: "job-" + id },
+    el("option", { value: "", textContent: "Recommended" }));
+  for (const [p, { name }] of Object.entries(PROVIDERS)) {
+    if (!keys[p]) continue;
+    const list = [...(models[p] || [])];
+    if (choice && choice.provider === p && !list.some(m => m.id === choice.model)) list.unshift({ id: choice.model });
+    if (list.length) select.append(el("optgroup", { label: name }, ...list.map(m => el("option", {
+      value: `${p}|${m.id}`,
+      textContent: shortName(m.id) + (m.input != null && m.output != null ? ` ($${m.input} / $${m.output})` : ""),
+    }))));
+  }
+  select.value = current;
+  select.onchange = async () => {
+    const [provider, model] = select.value.split("|");
+    const name = provider ? shortName(model) : "the recommended model";
+    const ok = await change("/settings/job", { job: id, provider: provider || null, model: model || null },
+      `Trying ${name}…`, `${title}: now using ${name}.`);
+    if (!ok) select.value = current;
+  };
+  const now = using ? `Using ${shortName(using.model)} on ${PROVIDERS[using.provider].name}.` : "Off until you add a key.";
+  return el("div", { className: "note" }, el("label", { htmlFor: select.id, textContent: title }), select,
+    el("div", { className: "meta", textContent: `${about} ${now}` }));
+}
+
+function dreamText({ running, last }) {
+  if (running) return "Running now. This can take a few minutes, and you can leave this page.";
+  if (!last) return "It hasn't run yet.";
+  const when = new Date(last.finished_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+  if (last.error) return `${when}: failed. ${last.error}`;
+  if (last.requests_sent && last.requests_failed === last.requests_sent) return `${when}: every model call failed. The next run tries again.`;
+  if (!last.requests_sent && !last.notes_deduped) return `${when}: nothing new to tidy.`;
+  const failed = last.requests_failed ? ` ${last.requests_failed} of ${last.requests_sent} model calls failed.` : "";
+  return `${when}: duplicates merged ${last.notes_deduped}, links ${last.links_created}, patterns ${last.patterns_found}, contradictions ${last.contradictions_found}.${failed}`;
+}
+
+function drawDream(dream) {
+  $("#dream-status").textContent = dreamText(dream);
+  $("#dream").disabled = dream.running;
+  clearTimeout(dreamTimer);
+  if (dream.running) dreamTimer = setTimeout(async () => {
+    if ($("#settings").hidden) return;
+    try { settings = await call("/settings"); drawDream(settings.dream); }
+    catch (e) { say("settings", e.message, true); }
+  }, 3000);
+}
+
+function drawJobs() {
+  $("#jobs").replaceChildren(...Object.keys(JOBS).map(j => jobCard(j, settings.jobs[j], settings.keys)));
+}
+
+function drawSettings(s) {
+  settings = s;
+  const hasKey = Object.values(s.keys).some(Boolean);
+  $("#keys").replaceChildren(...Object.keys(PROVIDERS).map(p => keyCard(p, s.keys[p])));
+  drawJobs();
+  $("#nightly").checked = s.nightly;
+  $("#dream").hidden = !hasKey;
+  $("#verbatim-row").hidden = !hasKey;
+  drawDream(s.dream);
+}
+
+// Redraws only the model cards, so that a key being pasted is not wiped.
+async function refreshModels() {
+  models = await call("/settings/models");
+  drawJobs();
+  const failed = Object.keys(models).filter(p => !models[p]).map(p => PROVIDERS[p].name);
+  if (failed.length) say("settings", `Couldn't load the model list from ${failed.join(" and ")}. The current models keep working.`, true);
+}
+
+async function loadSettings() {
+  say("settings", "");
+  try {
+    drawSettings(await call("/settings"));
+    await refreshModels();
+  } catch (e) { say("settings", e.message, true); }
+}
+
+$("#nightly").onchange = async e => {
+  const on = e.target.checked;
+  if (!await change("/settings/nightly", { on }, "Saving…", on ? "It will run once a day." : "It will only run when you start it.")) e.target.checked = !on;
+};
+$("#dream").onclick = async () => {
+  try { settings = await call("/dream", {}); drawDream(settings.dream); }
+  catch (e) { say("settings", e.message, true); }
+};
+
 async function open() {
   const status = await call("/status");
   $("#verbatim-row").hidden = !status.can_extract;
   say("login", "");
   show("remember");
+  if (!status.can_extract) say("remember", "Saving word for word for now. Add an API key under Settings to have messages split into facts.");
 }
 
 onSubmit("login", async () => {

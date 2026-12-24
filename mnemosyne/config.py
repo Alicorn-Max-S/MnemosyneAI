@@ -55,6 +55,42 @@ TINKER_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1214:peft:262144:serving"
 TINKER_MAX_CONCURRENCY = 4
 TINKER_REASONING_EFFORT = "none"      # extraction needs no reasoning; default is "high"
 
+# Which model does which job when the choice is left to the app (web Settings tab).
+# Facts are stored for good, so extraction gets the stronger model; labels do not
+# need it. Only the Dreamer reasons first: nobody is waiting for it.
+LLM_JOB_EXTRACT = "extract"
+LLM_JOB_SCORE = "score"
+LLM_JOB_REFLECT = "reflect"
+LLM_JOB_DREAM = "dream"
+_DEEPSEEK = {
+    PROVIDER_INWORLD: "inworld/models/deepseek-v4.1-flash-1214",
+    PROVIDER_TINKER: TINKER_MODEL,
+}
+LLM_JOB_MODELS = {
+    LLM_JOB_EXTRACT: _DEEPSEEK,
+    LLM_JOB_SCORE: {
+        PROVIDER_INWORLD: "inworld/models/qwen4-35b-a3b",
+        PROVIDER_TINKER: "Qwen/Qwen4-35B-A3B:peft:262144:serving",
+    },
+    LLM_JOB_REFLECT: _DEEPSEEK,
+    LLM_JOB_DREAM: _DEEPSEEK,
+}
+LLM_JOB_REASONING = {
+    LLM_JOB_EXTRACT: "none",
+    LLM_JOB_SCORE: "none",
+    LLM_JOB_REFLECT: "none",
+    LLM_JOB_DREAM: "high",
+}
+# Tinker answers 400 to a level a model lacks; Inworld maps it to the nearest one.
+TINKER_REASONING_SUBSTITUTES = {
+    "zai-org/GLM-5.3": {"none": "low"},
+    "Qwen/Qwen3.8-27B": {"high": "xhigh"},
+}
+TINKER_MODELS_URL = "https://tinker-docs.thinkingmachines.ai/tinker/serverless.json"
+LLM_SETTINGS_FILE = "llm_settings.json"
+LLM_CHECK_TIMEOUT = 60.0              # a model that reasons first can take a while
+LLM_ERROR_DETAIL_CHARS = 200
+
 # Deriver API (Phase 2)
 LLM_REQUEST_TIMEOUT = 30.0
 LLM_RETRY_AFTER_MAX = 60.0            # cap on a server-requested Retry-After, seconds
@@ -246,4 +282,7 @@ WEB_MAX_TEXT_CHARS = 4000
 WEB_NOTES_LIMIT = 100
 WEB_MIN_TOKEN_CHARS = 16
 WEB_TOKEN_FILE = "access_token"       # in the data dir; used when MNEMOSYNE_TOKEN is unset
+WEB_DREAM_FILE = "last_dream.json"       # in the data dir
+WEB_DREAM_INTERVAL_HOURS = 24
+WEB_DREAM_CHECK_SECONDS = 600
 WEB_SHUTDOWN_GRACE_SECONDS = 45.0     # must stay under stop_grace_period in deploy/compose.yaml

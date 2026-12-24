@@ -137,6 +137,9 @@ def test_every_api_route_needs_the_token(make_client):
         routes = [
             ("GET", "/api/status"), ("GET", "/api/notes"), ("GET", "/api/remember/x"),
             ("POST", "/api/remember"), ("POST", "/api/recall"), ("POST", "/api/feedback"),
+            ("GET", "/api/settings"), ("GET", "/api/settings/models"),
+            ("POST", "/api/settings/key"), ("POST", "/api/settings/job"),
+            ("POST", "/api/settings/nightly"), ("POST", "/api/dream"),
         ]
         for bad in ("", "Bearer wrong", f"Bearer {TOKEN}x", "Bearer é".encode()):
             for method, path in routes:

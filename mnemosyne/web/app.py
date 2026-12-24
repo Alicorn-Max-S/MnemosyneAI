@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
 
+import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -17,6 +18,10 @@ from mnemosyne.api.memory_api import MemoryAPI
 from mnemosyne.config import (
     DEFAULT_DATA_DIR,
     FEEDBACK_TYPE_CORRECTION,
+    LLM_JOB_MODELS,
+    LLM_JOB_SCORE,
+    LLM_SETTINGS_FILE,
+    WEB_DREAM_FILE,
     WEB_MAX_TEXT_CHARS,
     WEB_MIN_TOKEN_CHARS,
     WEB_NOTES_LIMIT,
@@ -25,8 +30,13 @@ from mnemosyne.config import (
     WEB_TOKEN_FILE,
     WEB_WORKER_POLL_INTERVAL,
 )
+from mnemosyne.llm import CHOOSABLE_PROVIDERS, JobChoice, LLMSettings
+from mnemosyne.llm.catalog import check_model, list_models
+from mnemosyne.llm.settings import provider_for_job
 from mnemosyne.models import Note
+from mnemosyne.pipeline.deriver import DeriverAPIError, DeriverError
 from mnemosyne.vectors.embedder import Embedder
+from mnemosyne.web.dreams import DreamRunner
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +63,39 @@ class FeedbackRequest(BaseModel):
     note_id: str
     kind: Literal["thumbs_up", "thumbs_down", "correction"]
     correction: str | None = Field(default=None, max_length=WEB_MAX_TEXT_CHARS)
+
+
+class KeyRequest(BaseModel):
+    """A provider's API key to save, or None to remove the saved one."""
+
+    provider: Literal["inworld", "tinker"]
+    key: str | None = Field(default=None, max_length=1000, repr=False)
+
+
+class JobRequest(BaseModel):
+    """The model to use for one job, or no provider and model to pick automatically."""
+
+    job: Literal["extract", "score", "reflect", "dream"]
+    provider: Literal["inworld", "tinker"] | None = None
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class NightlyRequest(BaseModel):
+    """Whether the Dreamer runs by itself once a day."""
+
+    on: bool
+
+
+def _clean_key(pasted: str) -> str:
+    """Return a pasted key without the auth word some dashboards copy along.
+
+    Raises:
+        HTTPException: If what is left cannot be a key.
+    """
+    key = pasted.strip().removeprefix("Basic ").removeprefix("Bearer ").strip()
+    if not key or not key.isascii() or not key.isprintable() or " " in key:
+        raise HTTPException(422, "That doesn't look like an API key. Copy the whole key and paste it again.")
+    return key
 
 
 def _note_json(note: Note) -> dict:
@@ -107,24 +150,33 @@ def create_app(
             f"The access token must have at least {WEB_MIN_TOKEN_CHARS} characters"
         )
     expected = f"Bearer {token}".encode()
+    settings_path = Path(data_dir) / LLM_SETTINGS_FILE
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        api = MemoryAPI(data_dir=data_dir, embedder=embedder)
+        settings = LLMSettings.load(settings_path)
+        api = MemoryAPI(data_dir=data_dir, embedder=embedder, llm_settings=settings)
         await api.initialize()
         peer = next(
             (p for p in await api.list_peers() if p.name == WEB_PEER_NAME), None
         ) or await api.create_peer(WEB_PEER_NAME)
         session = await api.start_session(peer.id)
         app.state.api, app.state.peer_id, app.state.session_id = api, peer.id, session.id
+        app.state.settings = settings
+        dreams = app.state.dreams = DreamRunner(
+            api, peer.id, Path(data_dir) / WEB_DREAM_FILE
+        )
 
         # A restart usually follows a fix such as a new API key: retry what failed.
         await api.requeue_failed_messages()
         worker = api.create_worker()
         task = asyncio.create_task(_run_worker(worker))
+        daily = asyncio.create_task(dreams.run_daily(lambda: app.state.settings.nightly))
         try:
             yield
         finally:
+            daily.cancel()
+            await dreams.stop()
             # Let the task in hand finish: a claimed task is never re-queued.
             worker.stop()
             with suppress(TimeoutError):
@@ -243,6 +295,114 @@ def create_app(
         if isinstance(result, Note):
             return _note_json(result)
         return _note_json(await state.api.get_note(body.note_id))
+
+    def settings_json(state) -> dict:
+        """Describe the settings without the keys themselves."""
+        settings: LLMSettings = state.settings
+        jobs = {}
+        for job in LLM_JOB_MODELS:
+            choice, resolved = settings.jobs.get(job), settings.resolve(job)
+            jobs[job] = {
+                "choice": choice and choice.model_dump(),
+                "using": resolved and {
+                    "provider": resolved[0].name, "model": resolved[0].model,
+                },
+            }
+        return {
+            "keys": {name: settings.key_for(name) is not None for name in CHOOSABLE_PROVIDERS},
+            "jobs": jobs,
+            "nightly": settings.nightly,
+            "dream": {"running": state.dreams.running, "last": state.dreams.last},
+        }
+
+    async def apply(state, settings: LLMSettings) -> dict:
+        """Save new settings, switch to them, and retry what failed under the old ones."""
+        settings.save(settings_path)
+        state.settings = settings
+        state.api.configure_llms(settings)
+        await state.api.requeue_failed_messages()
+        return settings_json(state)
+
+    async def try_model(job: str, provider_name: str, key: str, model: str | None = None) -> None:
+        """Make one small real call, or answer 422 with the reason it failed."""
+        try:
+            await check_model(provider_for_job(job, provider_name, model), key)
+        except DeriverAPIError as exc:
+            if exc.status in (401, 403):
+                raise HTTPException(422, f"{provider_name.title()} didn't accept that key. ({exc})")
+            raise HTTPException(422, f"Nothing was changed, because a test call failed. {exc}")
+        except DeriverError:
+            raise HTTPException(
+                422, "Nothing was changed: the model answered, but not in the format Mnemosyne needs."
+            )
+
+    @router.get("/settings")
+    async def get_settings(request: Request) -> dict:
+        """Return which keys are set, the model per job, and the Dreamer's last run."""
+        return settings_json(request.app.state)
+
+    @router.post("/settings/key")
+    async def set_key(request: Request, body: KeyRequest) -> dict:
+        """Try a provider's API key and save it, or remove the saved one."""
+        key = None if body.key is None else _clean_key(body.key)
+        if key:
+            await try_model(LLM_JOB_SCORE, body.provider, key)
+        settings = request.app.state.settings.model_copy(deep=True)
+        if key:
+            settings.keys[body.provider] = key
+        else:
+            settings.keys.pop(body.provider, None)
+        return await apply(request.app.state, settings)
+
+    @router.post("/settings/job")
+    async def set_job(request: Request, body: JobRequest) -> dict:
+        """Try a model for one job and switch to it, or go back to the automatic pick."""
+        state = request.app.state
+        if body.provider and body.model:
+            key = state.settings.key_for(body.provider)
+            if key is None:
+                raise HTTPException(422, f"Add your {body.provider.title()} key first")
+            await try_model(body.job, body.provider, key, body.model)
+        settings = state.settings.model_copy(deep=True)
+        if body.provider and body.model:
+            settings.jobs[body.job] = JobChoice(provider=body.provider, model=body.model)
+        else:
+            settings.jobs.pop(body.job, None)
+        return await apply(state, settings)
+
+    @router.post("/settings/nightly")
+    async def set_nightly(request: Request, body: NightlyRequest) -> dict:
+        """Turn the daily Dreamer run on or off."""
+        state = request.app.state
+        state.settings = state.settings.model_copy(update={"nightly": body.on})
+        state.settings.save(settings_path)
+        return settings_json(state)
+
+    @router.get("/settings/models")
+    async def models(request: Request) -> dict:
+        """List the models of every provider that has a key; None if a list failed."""
+        settings = request.app.state.settings
+
+        async def fetch(name: str, key: str) -> tuple[str, list[dict] | None]:
+            """Fetch one provider's list."""
+            try:
+                return name, await list_models(provider_for_job(LLM_JOB_SCORE, name), key)
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning("Could not list the models of %s: %s", name, exc)
+                return name, None
+
+        return dict(await asyncio.gather(*(
+            fetch(name, key) for name in CHOOSABLE_PROVIDERS if (key := settings.key_for(name))
+        )))
+
+    @router.post("/dream", status_code=202)
+    async def dream(request: Request) -> dict:
+        """Start a Dreamer run now."""
+        state = request.app.state
+        if not state.api.can_dream:
+            raise HTTPException(422, "Add an API key first")
+        state.dreams.start()
+        return settings_json(state)
 
     app.include_router(router)
     return app

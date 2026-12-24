@@ -7,6 +7,7 @@ import re
 
 from mnemosyne.config import (
     DEFAULT_DATA_DIR,
+    DREAMER_REQUEST_TIMEOUT,
     FEEDBACK_HISTORY_LIMIT,
     FEEDBACK_SIGNAL_NEGATIVE,
     FEEDBACK_SIGNAL_POSITIVE,
@@ -15,6 +16,11 @@ from mnemosyne.config import (
     FEEDBACK_TYPE_IMPLICIT_POSITIVE,
     FEEDBACK_TYPE_THUMBS_DOWN,
     FEEDBACK_TYPE_THUMBS_UP,
+    LLM_JOB_DREAM,
+    LLM_JOB_EXTRACT,
+    LLM_JOB_REFLECT,
+    LLM_JOB_SCORE,
+    LLM_REQUEST_TIMEOUT,
     RRF_K,
     SQLITE_DB_NAME,
     TASK_DERIVE,
@@ -25,13 +31,14 @@ from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.dreamer import (
     ChatBatchClient,
     CycleResult,
+    GeminiClient,
     create_dreamer,
     create_dreamer_backend,
 )
 from mnemosyne.graph import MAGMAGraph, create_magma_graph
 from mnemosyne.intelligence import create_linker, create_reranker
 from mnemosyne.intelligence.tokens import store_note_tokens
-from mnemosyne.llm import provider_from_env
+from mnemosyne.llm import LLMSettings, provider_from_env
 from mnemosyne.models import (
     FeedbackEvent,
     Message,
@@ -42,10 +49,10 @@ from mnemosyne.models import (
     Session,
     TaskItem,
 )
-from mnemosyne.pipeline.deriver import Deriver, VerbatimDeriver
+from mnemosyne.pipeline.deriver import Deriver, SplitDeriver, VerbatimDeriver
 from mnemosyne.pipeline.handlers import handle_derive
 from mnemosyne.pipeline.intake import ingest_message
-from mnemosyne.pipeline.worker import Worker
+from mnemosyne.pipeline.worker import HandlerFn, Worker
 from mnemosyne.refinement import (
     create_agent_topic_tracker,
     create_feedback_processor,
@@ -70,16 +77,23 @@ class MemoryAPI:
         embedder: Embedder | None = None,
         llm_provider: str | None = None,
         llm_model: str | None = None,
+        llm_settings: LLMSettings | None = None,
     ) -> None:
         """Store configuration; call initialize() before use.
 
         `llm_provider` is "inworld", "tinker", or "nousresearch", and
         `llm_model` a model ID on that provider. They default to the
         MNEMOSYNE_LLM_PROVIDER and MNEMOSYNE_LLM_MODEL environment variables.
+
+        `llm_settings` replaces all of these with a key per provider and a model
+        per job, which configure_llms() can change later.
         """
         self.data_dir = data_dir
         self._llm_provider = llm_provider
         self._llm_model = llm_model
+        self._llm_settings = llm_settings
+        self._llm_clients: list[Deriver | ChatBatchClient] = []
+        self._workers: list[Worker] = []
         self._sqlite: SQLiteStore | None = None
         self._zvec: ZvecStore | None = None
         self._embedder: Embedder | None = embedder
@@ -91,7 +105,7 @@ class MemoryAPI:
         self._qvalue_tracker = None
         self._feedback = None
         self._agent_topics = None
-        self._deriver: Deriver | None = None
+        self._deriver: Deriver | SplitDeriver | None = None
         self._router = None
         self._reflective = None
 
@@ -138,47 +152,90 @@ class MemoryAPI:
             agent_topic_tracker=self._agent_topics,
         )
 
-        # Reflect client for MemR3 (optional — requires the provider's API key).
-        # Without it complex queries still route, but cannot reflect.
-        if llm_provider.api_key():
+        # Adaptive routing; the MemR3 loop behind it needs an LLM client
+        self._router = create_router(self._embedder)
+
+        # LLM clients (optional). Without a key complex queries still route, but
+        # cannot reflect, and there is no fact extraction and no Dreamer.
+        if self._llm_settings is not None:
+            self.configure_llms(self._llm_settings)
+        elif llm_provider.api_key():
             self._deriver = Deriver.from_provider(llm_provider)
+            self._llm_clients.append(self._deriver)
             logger.info(
                 "LLM client uses %s (%s)", llm_provider.name, llm_provider.model
             )
+            self._connect(self._deriver, create_dreamer_backend(llm_provider))
         else:
             logger.warning(
                 "%s is not set, so %s cannot be used for reflective retrieval",
                 llm_provider.api_key_env, llm_provider.name,
             )
+            self._connect(None, create_dreamer_backend(llm_provider))
 
-        # Adaptive routing + MemR3 reflective loop
-        self._router = create_router(self._embedder)
+        logger.info("MemoryAPI initialized at %s", self.data_dir)
+
+    def configure_llms(self, settings: LLMSettings) -> None:
+        """Switch to other API keys or models, also for workers already running.
+
+        Work in progress finishes on the client it started with.
+        """
+        self._llm_settings = settings
+
+        def _client(job: str, timeout: float = LLM_REQUEST_TIMEOUT) -> Deriver | None:
+            """Create the client for one job, or None if no provider has a key."""
+            resolved = settings.resolve(job)
+            if resolved is None:
+                return None
+            provider, key = resolved
+            logger.info("LLM job %s uses %s (%s)", job, provider.name, provider.model)
+            client = Deriver.from_provider(provider, api_key=key, timeout=timeout)
+            self._llm_clients.append(client)
+            return client
+
+        extractor, scorer = _client(LLM_JOB_EXTRACT), _client(LLM_JOB_SCORE)
+        self._deriver = SplitDeriver(extractor, scorer) if extractor and scorer else None
+        dream = _client(LLM_JOB_DREAM, DREAMER_REQUEST_TIMEOUT)
+        self._connect(
+            _client(LLM_JOB_REFLECT),
+            dream and ChatBatchClient(
+                dream, max_concurrency=settings.resolve(LLM_JOB_DREAM)[0].max_concurrency
+            ),
+        )
+        for worker in self._workers:
+            worker.handler_map = self._task_handlers()
+
+    def _connect(
+        self,
+        reflect_client: Deriver | None,
+        dreamer_backend: GeminiClient | ChatBatchClient | None,
+    ) -> None:
+        """Build the parts that hold an LLM client: the MemR3 loop and the Dreamer."""
         self._reflective = create_reflective_retriever(
             self._retriever,
             router=self._router,
-            deriver_client=self._deriver,
+            deriver_client=reflect_client,
             embedder=self._embedder,
         )
-
-        # Dreamer (optional — requires a Gemini key or the LLM provider's key)
-        self._dreamer_backend = create_dreamer_backend(llm_provider)
-        if self._dreamer_backend is not None:
+        self._dreamer_backend = dreamer_backend
+        self._dreamer = None
+        if dreamer_backend is not None:
+            if isinstance(dreamer_backend, ChatBatchClient):
+                self._llm_clients.append(dreamer_backend)
             self._dreamer = create_dreamer(
                 self._sqlite, self._embedder, self._zvec,
-                self._dreamer_backend, deriver=None,
+                dreamer_backend, deriver=None,
                 colbert_reranker=self._colbert_reranker,
             )
-
-        logger.info("MemoryAPI initialized at %s", self.data_dir)
 
     async def close(self) -> None:
         """Shut down the SQLite connection and release references."""
         if self._sqlite:
             await self._sqlite.close()
-        if self._deriver:
-            await self._deriver.close()
-        if isinstance(self._dreamer_backend, ChatBatchClient):
-            await self._dreamer_backend.close()
+        for client in self._llm_clients:
+            await client.close()
+        self._llm_clients = []
+        self._workers = []
         self._deriver = None
         self._dreamer_backend = None
         self._router = None
@@ -278,14 +335,20 @@ class MemoryAPI:
         return await self._sqlite.get_message_outcome(message_id)
 
     def create_worker(self) -> Worker:
-        """Create the background worker that turns submitted messages into notes.
+        """Create the background worker that turns submitted messages into notes."""
+        worker = Worker(self._sqlite, self._task_handlers(), retry_delays=TASK_RETRY_DELAYS)
+        self._workers.append(worker)
+        return worker
+
+    def _task_handlers(self) -> dict[str, HandlerFn]:
+        """Return a handler per task type that can run with the current LLM clients.
 
         Both task types run the same handler, so verbatim notes also get links,
         ColBERT tokens, and graph entities.
         """
         linker = create_linker(self._sqlite, self._zvec, self._embedder)
 
-        def _handler(deriver: Deriver | VerbatimDeriver):
+        def _handler(deriver: Deriver | SplitDeriver | VerbatimDeriver) -> HandlerFn:
             async def _handle(task):
                 await handle_derive(
                     task, self._sqlite, deriver, self._embedder, self._zvec,
@@ -298,7 +361,7 @@ class MemoryAPI:
         handlers = {TASK_DERIVE_VERBATIM: _handler(VerbatimDeriver())}
         if self._deriver is not None:
             handlers[TASK_DERIVE] = _handler(self._deriver)
-        return Worker(self._sqlite, handlers, retry_delays=TASK_RETRY_DELAYS)
+        return handlers
 
     # ── Core coordination ──────────────────────────────────────────
 
@@ -378,6 +441,11 @@ class MemoryAPI:
         return await self._reflective.retrieve(query, peer_id, limit=limit)
 
     # ── Dreamer (Phase 5) ──────────────────────────────────────────
+
+    @property
+    def can_dream(self) -> bool:
+        """Whether the Dreamer has a provider to run on."""
+        return self._dreamer is not None
 
     async def run_dreamer_cycle(self, peer_id: str) -> CycleResult:
         """Run a Dreamer background processing cycle for a peer.

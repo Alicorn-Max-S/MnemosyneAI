@@ -7,10 +7,14 @@ from mnemosyne.llm.providers import (
     get_provider,
     provider_from_env,
 )
+from mnemosyne.llm.settings import CHOOSABLE_PROVIDERS, JobChoice, LLMSettings
 
 __all__ = [
+    "CHOOSABLE_PROVIDERS",
+    "JobChoice",
     "LLMConfigError",
     "LLMProvider",
+    "LLMSettings",
     "PROVIDERS",
     "get_provider",
     "provider_from_env",
