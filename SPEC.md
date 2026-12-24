@@ -24,10 +24,12 @@ mnemosyne/
 │   │   └── embedder.py         # nomic-embed-text-v1.5 (ONNX preferred, PyTorch fallback)
 │   ├── api/
 │   │   └── memory_api.py       # Public API coordinating all stores
+│   ├── llm/
+│   │   └── providers.py        # LLM provider presets and selection (Inworld, Tinker, NousResearch)
 │   ├── pipeline/               # Write path
 │   │   ├── __init__.py         # create_worker() factory
 │   │   ├── intake.py           # Fast-path message ingestion (<5ms)
-│   │   ├── deriver.py          # Extractor + Scorer (DeepSeek V3.2 via NousResearch)
+│   │   ├── deriver.py          # Extractor + Scorer (any provider in llm/)
 │   │   ├── handlers.py         # handle_derive: extract → score → embed → store
 │   │   └── worker.py           # Queue polling loop + dispatch
 │   ├── retrieval/              # Read path
@@ -43,7 +45,9 @@ mnemosyne/
 │   ├── dreamer/                # Background processing
 │   │   ├── __init__.py         # create_dreamer() factory
 │   │   ├── dedup.py            # Batch dedup: cosine clustering + union-find merge
+│   │   ├── backend.py          # Picks Gemini batch or a chat provider
 │   │   ├── gemini_client.py    # Gemini Batch API wrapper (google-genai SDK)
+│   │   ├── chat_client.py      # Same interface over a provider without a batch API
 │   │   ├── prompts.py          # System prompts for all Dreamer tasks
 │   │   ├── task_builder.py     # Builds batch request payloads from buffered notes
 │   │   ├── processor.py        # Processes batch results back into stores
@@ -376,9 +380,9 @@ Already implemented. See source files for details.
 ## Write Pipeline
 
 1. **intake.py**: `ingest_message()` writes to SQLite + enqueues "derive" task for user messages. Assistant messages stored but not derived. < 5ms.
-2. **deriver.py**: `Deriver.extract()` → atomic facts from user message. `Deriver.score()` → tags each note with emotional_weight, provenance, durability, keywords, tags, context_description. Both call DeepSeek V3.2 via NousResearch (httpx, not openai SDK). Retry 3x with 1/2/4s backoff.
+2. **deriver.py**: `Deriver.extract()` → atomic facts from user message. `Deriver.score()` → tags each note with emotional_weight, provenance, durability, keywords, tags, context_description. Both call the configured LLM provider (httpx, not openai SDK). Retry 3x with 1/2/4s backoff plus jitter, honouring `Retry-After`. A failed or unusable reply raises `DeriverError`; only an explicit empty `notes` list means "no facts".
 3. **handlers.py**: `handle_derive()` wires extract → score → embed → store (SQLite + Zvec). Also pre-computes ColBERT token embeddings and stores them, and extracts entities for MAGMA.
-4. **worker.py**: polls task queue, dispatches to handlers, manages retries/dead-letter.
+4. **worker.py**: polls task queue, dispatches to handlers, manages retries/dead-letter. A failed derive task waits `TASK_RETRY_DELAYS` between its `DERIVE_MAX_ATTEMPTS` (6, about 7 hours in all), then becomes `dead_letter`. `MemoryAPI.requeue_failed_messages()` puts those back in the queue.
 
 **Critical rules**: Agent responses are read for context but NEVER extracted from. User confirmations get `provenance: "user_confirmed"`. Notes stored with `is_buffered=1` for the Dreamer.
 
@@ -422,7 +426,9 @@ Query
 All functions are stateless, no I/O.
 
 - `compute_decay_strength(importance, days_since_access, access_count, total_memories)` — Ebbinghaus decay with importance-weighted lambda, access boost, ramp from 100–1000 memories, floor of 0.3 for high importance.
-- `compute_provenance_weight(provenance)` — Lookup from `PROVENANCE_WEIGHTS`.
+- `compute_provenance_weight(provenance, is_correction=False)` — Lookup from `PROVENANCE_WEIGHTS`; corrections get `CORRECTION_PROVENANCE_WEIGHT` (1.0).
+- `compute_importance(emotional_weight, unique_sessions=1)` — `0.6 × emotional_weight + 0.4 × (1 - e^(-0.15 × sessions))`. Set when a note is written and refreshed by dedup, so it is never 0.
+- `compute_final_score(composite, colbert=None, q_boost=0.0)` — `0.7 × colbert + 0.3 × composite + q_boost`, both scaled to [0, 1] within the pool. Without ColBERT: `composite + q_boost`.
 - `compute_surfacing_fatigue(times_surfaced)` — `1 / (1 + 0.1 * times_surfaced)`
 - `compute_inference_discount(note_type)` — "inference" → 0.7, else → 1.0.
 - `compute_agent_topic_penalty(note_id, flagged_ids)` — 0.5 if the note is in `flagged_ids` (halves its score), 1.0 otherwise.
@@ -435,9 +441,9 @@ All functions are stateless, no I/O.
 
 ### retriever.py — Orchestrator
 
-Steps: parallel search → hydrate → exclude invalidated → RRF → score (with Q-value boost and agent topic penalty) → ColBERT rerank (query encode + pre-computed MaxSim) → MMR dedup → topic diversity cap → epsilon exploration → truncate → record access → return.
+Steps: parallel search → hydrate → exclude invalidated → RRF → score (with Q-value boost and agent topic penalty) → ColBERT scores (query encode + pre-computed MaxSim) → blend with composite, add Q-value boost, re-sort → MMR dedup → topic diversity cap → epsilon exploration → truncate → record access → return.
 
-**Error handling**: Zvec fails → FTS-only. FTS fails → vector-only. ColBERT fails → skip reranking (no pre-computed tokens for a note → rank it at end). Anti-sycophancy fails → skip (log warning, return results without anti-sycophancy). Both search backends fail → empty list.
+**Error handling**: Zvec fails → FTS-only. FTS fails → vector-only. ColBERT fails → skip reranking (notes without pre-computed tokens get them at retrieval). Anti-sycophancy fails → skip (log warning, return results without anti-sycophancy). Both search backends fail → empty list.
 
 ---
 
@@ -484,13 +490,13 @@ Pairwise cosine similarity
 Cluster notes where cosine > 0.85 (union-find, NOT NetworkX)
   ↓
 For each cluster:
-  - Pick highest-importance note as canonical
+  - Pick the canonical: a user correction, else the note kept by an earlier run, else the most important
   - Sum evidence_count across cluster
   - Count unique_sessions_mentioned (one per session max)
   - Set canonical_note_id on merged notes
   - Set is_buffered=0 on all cluster members
   ↓
-Compute importance for each canonical note:
+Compute importance for every note, with or without a duplicate, and clear is_buffered:
   importance = emotional_weight × 0.6 + frequency_score × 0.4
   frequency_score = 1 - e^(-0.15 × unique_sessions_mentioned)
 ```
@@ -500,7 +506,8 @@ Compute importance for each canonical note:
 **`DedupProcessor.run(peer_id) → DedupResult`**
 - Fetch buffered notes → embed → cluster → merge → compute importance → return stats.
 - `DedupResult` is a dataclass: `notes_processed: int`, `clusters_found: int`, `notes_merged: int`.
-- If 0 or 1 buffered notes → return immediately (nothing to dedup).
+- Buffered notes are also compared with canonical notes from earlier runs.
+- No buffered notes → return immediately. A single one is still scored and unbuffered.
 
 **Union-find implementation**: simple in-module `_UnionFind` class with `find()` and `union()`. Avoids NetworkX dependency for this fast path.
 
@@ -515,15 +522,17 @@ from google.genai import types
 client = genai.Client()  # Uses GEMINI_API_KEY env var
 ```
 
-**`GeminiClient.__init__(api_key=None)`** — creates `genai.Client`. If api_key is None, reads from `GEMINI_API_KEY` env var.
+**`GeminiClient.__init__(api_key=None, model=GEMINI_MODEL)`** — creates `genai.Client`. If api_key is None, reads from `GEMINI_API_KEY` env var.
 
 **`GeminiClient.submit_batch(requests, display_name) → str`** — submits inline batch requests, returns job name. Uses `client.batches.create(model=GEMINI_MODEL, src=requests, config={"display_name": display_name})`.
 
 **`GeminiClient.poll_until_done(job_name, poll_interval, max_time) → BatchJob`** — polls `client.batches.get()` until terminal state. Returns the job object.
 
-**`GeminiClient.get_results(job) → list[dict]`** — extracts results from completed job. Handles both inline responses and file-based results.
+**`GeminiClient.get_results(job) → list[dict | None]`** — one entry per request, in order; `None` where a request failed or its reply was not JSON.
 
-**Job states**: `JOB_STATE_SUCCEEDED`, `JOB_STATE_FAILED`, `JOB_STATE_CANCELLED`, `JOB_STATE_EXPIRED`.
+**`ChatBatchClient`** (chat_client.py) has the same methods for providers without a batch API. It sends the requests concurrently, at standard price, up to the provider's `max_concurrency`.
+
+**Job states**: `JOB_STATE_SUCCEEDED`, `JOB_STATE_PARTIALLY_SUCCEEDED`, `JOB_STATE_FAILED`, `JOB_STATE_CANCELLED`, `JOB_STATE_EXPIRED`.
 
 ### Dreamer Prompts (prompts.py)
 
@@ -553,8 +562,11 @@ Each function returns request dicts in the format expected by `GeminiClient.subm
 ```python
 {
     "contents": [{"parts": [{"text": prompt}], "role": "user"}],
-    "system_instruction": {"parts": [{"text": system_prompt}]},
-    "generation_config": {"temperature": temp, "response_mime_type": "application/json"},
+    "config": {
+        "system_instruction": {"parts": [{"text": system_prompt}]},
+        "temperature": temp,
+        "response_mime_type": "application/json",
+    },
 }
 ```
 
@@ -583,8 +595,8 @@ Coordinates a full Dreamer cycle.
 **`DreamerOrchestrator.run_cycle(peer_id) → CycleResult`**
 
 Steps:
-1. **Dedup**: `DedupProcessor.run(peer_id)`. If 0 notes after dedup → return early.
-2. **Find contradiction candidates**: pairwise cosine among buffered notes where similarity > 0.80.
+1. **Dedup**: `DedupProcessor.run(peer_id)`. If no note is waiting to be dreamed about (`dreamed_at IS NULL`) → return early.
+2. **Find contradiction candidates**: cosine > 0.80 between new notes, and between new and earlier ones.
 3. **Build batch requests**: link generation, pattern detection, contradiction detection, profile update.
 4. **Submit batch**: `gemini_client.submit_batch()`.
 5. **Poll**: `gemini_client.poll_until_done()`.
@@ -594,7 +606,7 @@ Steps:
 
 `CycleResult` dataclass: `notes_deduped`, `links_created`, `patterns_found`, `contradictions_found`, `profile_updated: bool`.
 
-If the Gemini batch job fails or times out, log the error and return a partial result (dedup still completes).
+If the Gemini batch job fails or times out, log the error and return a partial result (dedup still completes). The notes keep `dreamed_at` NULL, so the next cycle retries them.
 
 ---
 
@@ -648,11 +660,11 @@ Where `α = QVALUE_LEARNING_RATE` (0.1). Returns the new Q-value. Writes to SQLi
 
 **`QValueTracker.get_qvalue_boost(note_id, peer_id) → float`** — returns the Q-value contribution for composite scoring. Normalizes via z-score, then scales: `boost = normalized_q × QVALUE_WEIGHT_IN_COMPOSITE`. Clamped to [-0.3, 0.3] to prevent Q-values from dominating.
 
-**Integration into retriever.py**: After computing composite_score (decay × provenance × fatigue × inference_discount), add Q-value boost:
+**Integration into retriever.py**: The boost is added after the ColBERT blend, so neither ColBERT nor the tiny RRF scale can drown it:
 ```python
 composite = rrf × decay × provenance × fatigue × inference_discount × agent_topic_penalty
 qboost = qvalue_tracker.get_qvalue_boost(note.id, peer_id)
-final_score = composite + qboost  # additive, not multiplicative
+final_score = 0.7 × scaled_colbert + 0.3 × scaled_composite + qboost
 ```
 
 ### User Feedback Ingestion (refinement/feedback.py)
@@ -670,7 +682,7 @@ Processes explicit and implicit feedback signals, routing them to Q-value update
 **`FeedbackProcessor.record_correction(peer_id, session_id, note_id, correction_text) → Note`** — the memory correction flow:
 1. Set `is_invalidated=1` on the contradicted note, drop its confidence to `FEEDBACK_CORRECTION_CONFIDENCE` (0.3).
 2. Create a replacement note with `provenance="user_confirmed"`, `confidence=1.0`, `correction_of=note_id`.
-3. Embed the replacement and store in Zvec.
+3. Embed the replacement, store in Zvec, and store its ColBERT tokens. It keeps at least the old note's importance.
 4. Apply `QVALUE_NEGATIVE_REWARD` to the invalidated note.
 5. Return the new replacement note.
 
@@ -885,8 +897,27 @@ class FeedbackEvent(BaseModel):
 ## Environment Variables
 
 ```bash
-export NOUSRESEARCH_API_KEY="your-key"   # Required for Deriver and MemR3 reflect step
-export GEMINI_API_KEY="your-key"         # Required for Dreamer
+export MNEMOSYNE_LLM_PROVIDER="inworld"  # inworld | tinker | nousresearch (default)
+export INWORLD_API_KEY="your-key"        # The key of the chosen provider:
+export TINKER_API_KEY="your-key"         #   required for the Deriver and MemR3 reflect step
+export NOUSRESEARCH_API_KEY="your-key"
+export MNEMOSYNE_LLM_MODEL="..."         # Optional: another model on that provider
+export MNEMOSYNE_LLM_REASONING_EFFORT="none"  # Optional: sent as reasoning_effort
+
+export GEMINI_API_KEY="your-key"         # Optional: runs the Dreamer on Gemini's half-price Batch API
+export MNEMOSYNE_DREAMER_PROVIDER="gemini"    # Optional: gemini | inworld | tinker | nousresearch
+export MNEMOSYNE_DREAMER_MODEL="..."     # Optional: another model for the Dreamer
+```
+
+Inworld and Tinker have no batch API for LLM calls. Without `GEMINI_API_KEY` the
+Dreamer sends its requests to the chosen LLM provider one by one, a few at a time.
+
+`MemoryAPI(llm_provider=..., llm_model=...)` overrides the first two. For the write
+pipeline, pass `Deriver.from_provider()` to `create_worker()`; it reads the same variables.
+
+```bash
+# Live check against the chosen provider
+python3 scripts/test_live_pipeline.py
 ```
 
 ---
@@ -904,13 +935,16 @@ All use `tmp_path`. All API calls mocked.
 ### Write Pipeline
 - **test_worker.py**: run_once, empty queue, exception handling, dead-letter.
 - **test_intake.py**: user enqueues, assistant doesn't, preceding context, FTS5 findable.
-- **test_deriver.py**: extraction, confirmation, empty, scorer fields, retry on 429, garbage JSON.
+- **test_deriver.py**: extraction, confirmation, empty, scorer fields, retry on 429, garbage JSON raises.
+- **test_task_retry.py**: failed LLM calls keep the message, retry delays, dead-letter requeue.
+- **test_llm_providers.py**: provider selection, request format per provider, Dreamer backend choice.
 - **test_write_pipeline.py**: full round trip ingest→derive→notes in SQLite+Zvec+FTS5.
 
 ### Retrieval
 - **test_scorer.py**: decay disabled < 100, ramps 100–1000, high-importance floor, provenance weights, fatigue decreasing, composite multiplies, Q-value boost additive, agent topic penalty halves score.
 - **test_fusion.py**: RRF overlapping > non-overlapping, MMR drops > 0.90, order preserved, missing embeddings auto-accepted.
 - **test_retriever.py**: basic retrieval, source="both", peer isolation, access tracking, empty results, fallbacks, MMR dedup, provenance/decay ordering, limit respected, invalidated notes excluded.
+- **test_ranking_regressions.py**: corrections, feedback, and importance reach the ranking, with and without ColBERT.
 - **test_retrieval_pipeline.py**: end-to-end write-then-read, multiple sessions, surfacing fatigue, mixed provenance.
 
 ### Intelligence Layer
@@ -921,6 +955,7 @@ All use `tmp_path`. All API calls mocked.
 ### Background Processes
 - **test_dedup.py**: clusters similar notes, merges canonical, sums evidence_count, computes importance, handles single notes, handles no buffered notes, union-find correctness.
 - **test_gemini_client.py**: submit_batch returns job name, poll_until_done handles states (success/fail/expired), get_results parses inline and file responses. All calls mocked.
+- **test_dreamer_regressions.py**: full cycle through the real google-genai SDK against a local HTTP server, partial failures, retries across cycles.
 - **test_dreamer_orchestrator.py**: full cycle mock (dedup → submit → poll → process), handles empty buffer, handles batch failure gracefully, partial results on timeout.
 - **test_magma.py**: extract_entities finds capitalized names, add_note_entities persists to SQLite, get_related_entities returns connected nodes, get_communities returns groups, empty graph returns empty lists.
 - **test_dreamer_pipeline.py**: end-to-end with mocked Gemini — buffer notes → dedup → dream → verify links/patterns/profile created. Entity mentions stored. Contradictions create links.

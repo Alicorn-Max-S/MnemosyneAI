@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from mnemosyne.pipeline.deriver import Deriver
+from mnemosyne.pipeline.deriver import Deriver, DeriverParseError
 
 
 def make_chat_response(content_dict: dict, status_code: int = 200) -> httpx.Response:
@@ -149,16 +149,15 @@ async def test_retry_on_429(deriver: Deriver) -> None:
 
 
 @pytest.mark.asyncio
-async def test_garbage_json_returns_empty(deriver: Deriver) -> None:
-    """Invalid JSON content -> returns [], no crash."""
+async def test_garbage_json_raises(deriver: Deriver) -> None:
+    """Invalid JSON content -> raises, so the worker can retry the message."""
     garbage_body = {"choices": [{"message": {"content": "not valid json {{"}}]}
     garbage_response = httpx.Response(200, json=garbage_body)
     deriver._client.post = AsyncMock(return_value=garbage_response)
 
     with patch("mnemosyne.pipeline.deriver.asyncio.sleep", new_callable=AsyncMock):
-        result = await deriver.extract("some message", [])
-
-    assert result == []
+        with pytest.raises(DeriverParseError):
+            await deriver.extract("some message", [])
 
 
 @pytest.mark.asyncio

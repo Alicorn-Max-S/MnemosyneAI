@@ -11,6 +11,9 @@ from collections.abc import Container
 
 from mnemosyne.config import (
     AGENT_TOPIC_PENALTY,
+    COLBERT_BLEND_WEIGHT,
+    COLBERT_MIN_SPREAD,
+    CORRECTION_PROVENANCE_WEIGHT,
     DECAY_ACCESS_BOOST,
     DECAY_HIGH_IMPORTANCE_FLOOR,
     DECAY_HIGH_IMPORTANCE_THRESHOLD,
@@ -18,12 +21,28 @@ from mnemosyne.config import (
     DECAY_LAMBDA_BASE,
     DECAY_MEMORY_THRESHOLD,
     DECAY_RAMP_MAX,
+    IMPORTANCE_EMOTIONAL_WEIGHT,
+    IMPORTANCE_FREQUENCY_RATE,
+    IMPORTANCE_FREQUENCY_WEIGHT,
     INFERENCE_DISCOUNT,
     PROVENANCE_WEIGHTS,
     SURFACING_FATIGUE_RATE,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def compute_importance(emotional_weight: float, unique_sessions: int = 1) -> float:
+    """Compute importance from emotional weight and cross-session frequency.
+
+    A note always counts as mentioned at least once, so the result is above
+    zero even for a neutral note that has no session attached.
+    """
+    frequency = 1 - exp(-IMPORTANCE_FREQUENCY_RATE * max(unique_sessions, 1))
+    return (
+        emotional_weight * IMPORTANCE_EMOTIONAL_WEIGHT
+        + frequency * IMPORTANCE_FREQUENCY_WEIGHT
+    )
 
 
 def compute_decay_strength(
@@ -56,11 +75,14 @@ def compute_decay_strength(
     return max(strength, 0.0)
 
 
-def compute_provenance_weight(provenance: str) -> float:
+def compute_provenance_weight(provenance: str, is_correction: bool = False) -> float:
     """Return scoring weight for a given provenance type.
 
+    Corrections typed by the user carry full weight whatever their provenance.
     Unknown provenance values return 0.5 as a defensive default.
     """
+    if is_correction:
+        return CORRECTION_PROVENANCE_WEIGHT
     return PROVENANCE_WEIGHTS.get(provenance, 0.5)
 
 
@@ -120,3 +142,46 @@ def compute_composite_score(
         * agent_topic_penalty
     )
     return base + q_boost
+
+
+def scale_by_max(values: dict[str, float]) -> dict[str, float]:
+    """Scale non-negative scores so the best is 1.0, keeping their proportions."""
+    top = max(values.values(), default=0.0)
+    if top <= 0.0:
+        return {key: 0.0 for key in values}
+    return {key: value / top for key, value in values.items()}
+
+
+def scale_colbert(values: dict[str, float]) -> dict[str, float]:
+    """Stretch ColBERT scores onto [0, 1], with the best candidate at 1.0.
+
+    MaxSim scores of related texts sit in a narrow band far from zero, so the
+    differences between candidates carry the information rather than the raw
+    values. When the whole band is narrower than COLBERT_MIN_SPREAD the
+    candidates are near-ties and are kept close together instead of being
+    pulled apart to the ends of the range.
+    """
+    if not values:
+        return {}
+    low, high = min(values.values()), max(values.values())
+    spread = max(high - low, abs(high) * COLBERT_MIN_SPREAD)
+    if spread <= 0.0:
+        return {key: 1.0 for key in values}
+    return {key: 1.0 - (high - value) / spread for key, value in values.items()}
+
+
+def compute_final_score(
+    composite: float, colbert: float | None = None, q_boost: float = 0.0
+) -> float:
+    """Combine scaled composite and ColBERT scores with the learned Q-value boost.
+
+    Both scores are expected on [0, 1], the scale the boost and its clamp are
+    designed for. Without a ColBERT score the composite stands alone.
+    """
+    if colbert is None:
+        return composite + q_boost
+    return (
+        COLBERT_BLEND_WEIGHT * colbert
+        + (1 - COLBERT_BLEND_WEIGHT) * composite
+        + q_boost
+    )

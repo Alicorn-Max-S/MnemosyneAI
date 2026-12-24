@@ -16,10 +16,21 @@ HandlerFn = Callable[[TaskItem], object]  # async (TaskItem) -> None
 class Worker:
     """Polls the task queue and dispatches tasks to registered handlers."""
 
-    def __init__(self, db: SQLiteStore, handler_map: dict[str, HandlerFn]) -> None:
-        """Initialize with a SQLiteStore and a map of task_type -> async handler."""
+    def __init__(
+        self,
+        db: SQLiteStore,
+        handler_map: dict[str, HandlerFn],
+        retry_delays: list[float] | None = None,
+    ) -> None:
+        """Initialize with a SQLiteStore and a map of task_type -> async handler.
+
+        `retry_delays` is the wait in seconds after the first, second, ... failed
+        attempt, the last value repeating. Without it failed tasks are retried
+        immediately.
+        """
         self.db = db
         self.handler_map = handler_map
+        self._retry_delays = list(retry_delays or [])
         self._running = False
 
     async def run(self, poll_interval: float = WORKER_POLL_INTERVAL) -> None:
@@ -44,6 +55,12 @@ class Worker:
                 return True
         return False
 
+    def _retry_delay(self, attempts: int) -> float:
+        """Return the wait after the given number of attempts has been used."""
+        if not self._retry_delays:
+            return 0.0
+        return self._retry_delays[min(max(attempts, 1), len(self._retry_delays)) - 1]
+
     async def _dispatch(self, task: TaskItem) -> None:
         """Look up handler for task type, call it, and complete or fail the task."""
         handler = self.handler_map.get(task.task_type)
@@ -57,5 +74,18 @@ class Worker:
             await self.db.complete_task(task.id)
             logger.info("Task %s (%s) completed", task.id, task.task_type)
         except Exception as exc:
-            logger.warning("Task %s (%s) failed: %s", task.id, task.task_type, exc)
-            await self.db.fail_task(task.id, str(exc))
+            logger.warning(
+                "Task %s (%s) failed on attempt %d of %d: %s",
+                task.id, task.task_type, task.attempts, task.max_attempts, exc,
+            )
+            failed = await self.db.fail_task(
+                task.id,
+                str(exc) or type(exc).__name__,
+                retry_delay=self._retry_delay(task.attempts),
+            )
+            if failed is not None and failed.status == "dead_letter":
+                logger.error(
+                    "Task %s (%s) is out of attempts and parked as dead_letter; "
+                    "requeue it once the cause is fixed",
+                    task.id, task.task_type,
+                )

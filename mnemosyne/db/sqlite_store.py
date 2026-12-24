@@ -2,7 +2,7 @@
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import aiosqlite
 
@@ -27,6 +27,10 @@ _ADDED_COLUMNS: dict[str, dict[str, str]] = {
         "is_invalidated": "is_invalidated INTEGER NOT NULL DEFAULT 0",
         "invalidated_by": "invalidated_by TEXT",
         "correction_of": "correction_of TEXT",
+        "dreamed_at": "dreamed_at TEXT",
+    },
+    "task_queue": {
+        "next_attempt_at": "next_attempt_at TEXT",
     },
 }
 
@@ -42,14 +46,15 @@ _AGENT_TOPIC_COLUMNS = frozenset({
 })
 
 
-def _utcnow() -> str:
-    """Return current UTC timestamp as ISO-8601 string with microsecond precision.
+def _utcnow(offset_seconds: float = 0.0) -> str:
+    """Return the current UTC time, optionally offset, as an ISO-8601 string.
 
     SQLite DEFAULT columns use strftime('%f') which only has millisecond
     precision.  This helper provides microsecond precision so that UPDATE
     timestamps are always distinguishable from the INSERT defaults.
     """
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    moment = datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 class SQLiteStore:
@@ -160,6 +165,7 @@ class SQLiteStore:
                 is_invalidated INTEGER NOT NULL DEFAULT 0,
                 invalidated_by TEXT,
                 correction_of TEXT,
+                dreamed_at TEXT,
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 zvec_id TEXT
@@ -187,7 +193,8 @@ class SQLiteStore:
                 error TEXT,
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 started_at TEXT,
-                completed_at TEXT
+                completed_at TEXT,
+                next_attempt_at TEXT
             );
 
             CREATE TABLE IF NOT EXISTS peer_profiles (
@@ -583,13 +590,48 @@ class SQLiteStore:
         return [Note.from_row(dict(r)) for r in rows]
 
     async def get_buffered_notes(self, peer_id: str) -> list[Note]:
-        """Get all buffered notes for a peer."""
+        """Get all live buffered notes for a peer, excluding invalidated ones."""
         cursor = await self._db.execute(
-            "SELECT * FROM notes WHERE peer_id = ? AND is_buffered = 1 ORDER BY created_at",
+            """SELECT * FROM notes
+               WHERE peer_id = ? AND is_buffered = 1 AND is_invalidated = 0
+               ORDER BY created_at""",
             (peer_id,),
         )
         rows = await cursor.fetchall()
         return [Note.from_row(dict(r)) for r in rows]
+
+    async def get_canonical_notes(
+        self, peer_id: str, undreamed_only: bool = False
+    ) -> list[Note]:
+        """Get the live, deduplicated observations of a peer, oldest first.
+
+        Leaves out buffered notes, merged duplicates, invalidated notes, and the
+        inferences the Dreamer wrote itself. With `undreamed_only`, returns just
+        those the Dreamer has yet to process: a note stays among them until
+        mark_notes_dreamed() is called for it, so a failed batch is retried.
+        """
+        cursor = await self._db.execute(
+            """SELECT * FROM notes
+               WHERE peer_id = ?
+                 AND is_buffered = 0
+                 AND is_invalidated = 0
+                 AND canonical_note_id IS NULL
+                 AND note_type != 'inference'
+                 AND (? = 0 OR dreamed_at IS NULL)
+               ORDER BY created_at""",
+            (peer_id, int(undreamed_only)),
+        )
+        rows = await cursor.fetchall()
+        return [Note.from_row(dict(r)) for r in rows]
+
+    async def mark_notes_dreamed(self, note_ids: list[str]) -> None:
+        """Record that the Dreamer has processed the given notes."""
+        now = _utcnow()
+        await self._db.executemany(
+            "UPDATE notes SET dreamed_at = ? WHERE id = ?",
+            [(now, note_id) for note_id in note_ids],
+        )
+        await self._db.commit()
 
     async def fts_search_ranked(
         self, query: str, peer_id: str, limit: int = 30
@@ -770,7 +812,11 @@ class SQLiteStore:
         return TaskItem.from_row(dict(row))
 
     async def dequeue_task(self, task_type: str) -> TaskItem | None:
-        """Atomically claim the highest-priority pending task of the given type."""
+        """Atomically claim the highest-priority pending task of the given type.
+
+        Tasks waiting out a retry delay are skipped until the delay has passed.
+        """
+        now = _utcnow()
         cursor = await self._db.execute(
             """UPDATE task_queue
                SET status = 'processing',
@@ -779,11 +825,12 @@ class SQLiteStore:
                WHERE id = (
                    SELECT id FROM task_queue
                    WHERE task_type = ? AND status = 'pending'
+                     AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
                    ORDER BY priority DESC, created_at ASC
                    LIMIT 1
                )
                RETURNING *""",
-            (_utcnow(), task_type),
+            (now, task_type, now),
         )
         row = await cursor.fetchone()
         await self._db.commit()
@@ -809,8 +856,13 @@ class SQLiteStore:
             return None
         return TaskItem.from_row(dict(row))
 
-    async def fail_task(self, task_id: str, error: str) -> TaskItem | None:
-        """Fail a task: retry if attempts < max_attempts, otherwise dead_letter."""
+    async def fail_task(
+        self, task_id: str, error: str, retry_delay: float = 0.0
+    ) -> TaskItem | None:
+        """Fail a task: retry if attempts < max_attempts, otherwise dead_letter.
+
+        A retryable task becomes available again after `retry_delay` seconds.
+        """
         now = _utcnow()
         await self._db.execute(
             """UPDATE task_queue
@@ -826,9 +878,13 @@ class SQLiteStore:
                    completed_at = CASE
                        WHEN attempts >= max_attempts THEN ?
                        ELSE NULL
+                   END,
+                   next_attempt_at = CASE
+                       WHEN attempts >= max_attempts THEN NULL
+                       ELSE ?
                    END
                WHERE id = ?""",
-            (error, now, task_id),
+            (error, now, _utcnow(retry_delay), task_id),
         )
         await self._db.commit()
         cursor = await self._db.execute(
@@ -839,13 +895,15 @@ class SQLiteStore:
             return None
         return TaskItem.from_row(dict(row))
 
-    async def get_message_outcome(self, message_id: str) -> tuple[str | None, list[Note]]:
-        """Return the status of a message's derive task and the notes it produced.
+    async def get_message_outcome(
+        self, message_id: str
+    ) -> tuple[TaskItem | None, list[Note]]:
+        """Return a message's derive task and the notes it produced.
 
-        Status is None if no task was ever queued for the message.
+        The task is None if none was ever queued for the message.
         """
         cursor = await self._db.execute(
-            """SELECT status FROM task_queue
+            """SELECT * FROM task_queue
                WHERE json_extract(payload, '$.message_id') = ?
                ORDER BY created_at DESC LIMIT 1""",
             (message_id,),
@@ -856,7 +914,31 @@ class SQLiteStore:
             (message_id,),
         )
         notes = [Note.from_row(dict(r)) for r in await cursor.fetchall()]
-        return (row["status"] if row else None), notes
+        return (TaskItem.from_row(dict(row)) if row else None), notes
+
+    async def list_dead_letter_tasks(self, task_type: str | None = None) -> list[TaskItem]:
+        """List tasks that used up their attempts, oldest first."""
+        cursor = await self._db.execute(
+            """SELECT * FROM task_queue
+               WHERE status = 'dead_letter' AND (? IS NULL OR task_type = ?)
+               ORDER BY created_at""",
+            (task_type, task_type),
+        )
+        rows = await cursor.fetchall()
+        return [TaskItem.from_row(dict(r)) for r in rows]
+
+    async def requeue_dead_letter_tasks(self, task_type: str | None = None) -> int:
+        """Give dead-lettered tasks a fresh set of attempts. Returns how many."""
+        cursor = await self._db.execute(
+            """UPDATE task_queue
+               SET status = 'pending', attempts = 0, started_at = NULL,
+                   completed_at = NULL, next_attempt_at = NULL
+               WHERE status = 'dead_letter' AND (? IS NULL OR task_type = ?)""",
+            (task_type, task_type),
+        )
+        await self._db.commit()
+        logger.info("Requeued %d dead-lettered tasks", cursor.rowcount)
+        return cursor.rowcount
 
     # ── FTS5 Search ─────────────────────────────────────────────────
 
@@ -991,6 +1073,17 @@ class SQLiteStore:
         rows = await cursor.fetchall()
         return {row["note_id"]: row["token_embeddings"] for row in rows}
 
+    async def get_note_ids_with_colbert_tokens(self, note_ids: list[str]) -> set[str]:
+        """Return which of the given notes have stored ColBERT tokens."""
+        if not note_ids:
+            return set()
+        placeholders = ", ".join("?" for _ in note_ids)
+        cursor = await self._db.execute(
+            f"SELECT note_id FROM colbert_tokens WHERE note_id IN ({placeholders})",
+            note_ids,
+        )
+        return {row["note_id"] for row in await cursor.fetchall()}
+
     # ── Batch Dedup Support ──────────────────────────────────────
 
     async def merge_notes(
@@ -998,8 +1091,9 @@ class SQLiteStore:
     ) -> None:
         """Merge notes into a canonical note in a single transaction.
 
-        Sets canonical_note_id on merged notes, sums evidence_count onto
-        the canonical, and clears is_buffered on all involved notes.
+        Sets canonical_note_id on merged notes and on the duplicates they had
+        absorbed earlier, sums evidence_count onto the canonical, and clears
+        is_buffered on all involved notes.
         """
         if not merged_ids:
             return
@@ -1017,6 +1111,12 @@ class SQLiteStore:
         await self._db.execute(
             f"UPDATE notes SET canonical_note_id = ?, is_buffered = 0, updated_at = ? WHERE id IN ({placeholders})",
             [canonical_id, _utcnow(), *merged_ids],
+        )
+
+        # Duplicates of the merged notes now belong to the canonical too
+        await self._db.execute(
+            f"UPDATE notes SET canonical_note_id = ? WHERE canonical_note_id IN ({placeholders})",
+            [canonical_id, *merged_ids],
         )
 
         # Add merged evidence to canonical and unbuffer it
@@ -1040,6 +1140,16 @@ class SQLiteStore:
             f"""SELECT COUNT(DISTINCT session_id) FROM notes
                 WHERE id IN ({placeholders}) AND session_id IS NOT NULL""",
             note_ids,
+        )
+        row = await cursor.fetchone()
+        return row[0]
+
+    async def count_cluster_sessions(self, canonical_id: str) -> int:
+        """Count distinct sessions across a canonical note and its duplicates."""
+        cursor = await self._db.execute(
+            """SELECT COUNT(DISTINCT session_id) FROM notes
+               WHERE (id = ? OR canonical_note_id = ?) AND session_id IS NOT NULL""",
+            (canonical_id, canonical_id),
         )
         row = await cursor.fetchone()
         return row[0]

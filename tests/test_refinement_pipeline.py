@@ -285,7 +285,8 @@ class TestCorrectionFlow:
         assert surfaced.note.provenance == FEEDBACK_REPLACEMENT_PROVENANCE
         assert surfaced.note.provenance == "user_confirmed"
         assert surfaced.note.correction_of == _stale_id(corrected)
-        assert surfaced.provenance_weight == pytest.approx(0.8)
+        # The user's own words, so not discounted like agreement with the agent
+        assert surfaced.provenance_weight == pytest.approx(1.0)
 
     @pytest.mark.asyncio
     async def test_correction_is_the_only_surviving_answer(

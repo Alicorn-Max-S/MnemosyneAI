@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Live end-to-end pipeline test using real DeepSeek v3.2 via NousResearch API.
+"""Live end-to-end pipeline test against the configured LLM provider.
 
 Exercises: Embedder (ONNX) -> add_note -> Deriver (extract + score) -> Retriever.
 
 Usage:
     python3 scripts/test_live_pipeline.py
 
-Requires NOUSRESEARCH_API_KEY in .env or environment.
+Pick the provider with MNEMOSYNE_LLM_PROVIDER (inworld, tinker, or nousresearch)
+and set its key (INWORLD_API_KEY, TINKER_API_KEY, or NOUSRESEARCH_API_KEY), in
+.env or the environment.
 """
 
 import asyncio
@@ -25,6 +27,7 @@ if os.path.isfile(_env_path):
                 os.environ.setdefault(key.strip(), value.strip())
 
 from mnemosyne.api.memory_api import MemoryAPI
+from mnemosyne.llm import provider_from_env
 from mnemosyne.pipeline.deriver import Deriver
 from mnemosyne.vectors.embedder import Embedder
 
@@ -44,9 +47,9 @@ def status(label: str, ok: bool, detail: str = "") -> None:
 
 
 async def main() -> None:
-    api_key = os.environ.get("NOUSRESEARCH_API_KEY", "")
-    if not api_key:
-        print("ERROR: NOUSRESEARCH_API_KEY not set. Add it to .env or export it.")
+    provider = provider_from_env()
+    if not provider.api_key():
+        print(f"ERROR: {provider.api_key_env} not set. Add it to .env or export it.")
         sys.exit(1)
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -75,8 +78,8 @@ async def main() -> None:
         status("3 notes added (2 organic + 1 inference)", True)
 
         # ── 3. Deriver: extract + score ──────────────────────────
-        print("\n== Deriver (DeepSeek v3.2) ==")
-        deriver = Deriver(api_key=api_key)
+        print(f"\n== Deriver ({provider.name}) ==")
+        deriver = Deriver.from_provider(provider)
         status("Deriver created", True, f"model={deriver._model}")
 
         test_message = "I just got back from a camping trip in Yosemite with my family. We saw bears!"

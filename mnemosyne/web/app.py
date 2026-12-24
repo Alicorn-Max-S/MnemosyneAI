@@ -118,6 +118,8 @@ def create_app(
         session = await api.start_session(peer.id)
         app.state.api, app.state.peer_id, app.state.session_id = api, peer.id, session.id
 
+        # A restart usually follows a fix such as a new API key: retry what failed.
+        await api.requeue_failed_messages()
         worker = api.create_worker()
         task = asyncio.create_task(_run_worker(worker))
         try:
@@ -188,10 +190,14 @@ def create_app(
     @router.get("/remember/{message_id}")
     async def remember_outcome(request: Request, message_id: str) -> dict:
         """Report how far a queued message has got, and the notes it became."""
-        status, notes = await request.app.state.api.get_message_outcome(message_id)
-        if status is None:
+        task, notes = await request.app.state.api.get_message_outcome(message_id)
+        if task is None:
             raise HTTPException(404, "No such message")
-        return {"status": status, "notes": [_note_json(n) for n in notes]}
+        return {
+            "status": task.status,
+            "error": task.error,
+            "notes": [_note_json(n) for n in notes],
+        }
 
     @router.get("/notes")
     async def notes(request: Request) -> list[dict]:
@@ -235,7 +241,6 @@ def create_app(
             correction_text=correction or None,
         )
         if isinstance(result, Note):
-            await state.api.index_colbert_tokens(result)
             return _note_json(result)
         return _note_json(await state.api.get_note(body.note_id))
 

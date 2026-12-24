@@ -6,7 +6,6 @@ import os
 import re
 
 from mnemosyne.config import (
-    COLBERT_TOKEN_DIM,
     DEFAULT_DATA_DIR,
     FEEDBACK_HISTORY_LIMIT,
     FEEDBACK_SIGNAL_NEGATIVE,
@@ -20,12 +19,19 @@ from mnemosyne.config import (
     SQLITE_DB_NAME,
     TASK_DERIVE,
     TASK_DERIVE_VERBATIM,
+    TASK_RETRY_DELAYS,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
-from mnemosyne.dreamer import CycleResult, create_dreamer
-from mnemosyne.dreamer.gemini_client import GeminiClient
+from mnemosyne.dreamer import (
+    ChatBatchClient,
+    CycleResult,
+    create_dreamer,
+    create_dreamer_backend,
+)
 from mnemosyne.graph import MAGMAGraph, create_magma_graph
 from mnemosyne.intelligence import create_linker, create_reranker
+from mnemosyne.intelligence.tokens import store_note_tokens
+from mnemosyne.llm import provider_from_env
 from mnemosyne.models import (
     FeedbackEvent,
     Message,
@@ -34,6 +40,7 @@ from mnemosyne.models import (
     ReflectiveResult,
     RetrievalResult,
     Session,
+    TaskItem,
 )
 from mnemosyne.pipeline.deriver import Deriver, VerbatimDeriver
 from mnemosyne.pipeline.handlers import handle_derive
@@ -47,6 +54,7 @@ from mnemosyne.refinement import (
     create_router,
 )
 from mnemosyne.retrieval import create_retriever
+from mnemosyne.retrieval.scorer import compute_importance
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.zvec_store import ZvecStore
 
@@ -60,9 +68,18 @@ class MemoryAPI:
         self,
         data_dir: str = DEFAULT_DATA_DIR,
         embedder: Embedder | None = None,
+        llm_provider: str | None = None,
+        llm_model: str | None = None,
     ) -> None:
-        """Store configuration; call initialize() before use."""
+        """Store configuration; call initialize() before use.
+
+        `llm_provider` is "inworld", "tinker", or "nousresearch", and
+        `llm_model` a model ID on that provider. They default to the
+        MNEMOSYNE_LLM_PROVIDER and MNEMOSYNE_LLM_MODEL environment variables.
+        """
         self.data_dir = data_dir
+        self._llm_provider = llm_provider
+        self._llm_model = llm_model
         self._sqlite: SQLiteStore | None = None
         self._zvec: ZvecStore | None = None
         self._embedder: Embedder | None = embedder
@@ -70,6 +87,7 @@ class MemoryAPI:
         self._colbert_reranker = None
         self._magma_graph: MAGMAGraph | None = None
         self._dreamer = None
+        self._dreamer_backend = None
         self._qvalue_tracker = None
         self._feedback = None
         self._agent_topics = None
@@ -78,7 +96,13 @@ class MemoryAPI:
         self._reflective = None
 
     async def initialize(self) -> None:
-        """Create stores, load embedder if not injected, and prepare for use."""
+        """Create stores, load embedder if not injected, and prepare for use.
+
+        Raises:
+            LLMConfigError: If the configured LLM or Dreamer provider is unknown.
+        """
+        llm_provider = provider_from_env(self._llm_provider, self._llm_model)
+
         os.makedirs(self.data_dir, exist_ok=True)
 
         self._sqlite = SQLiteStore(os.path.join(self.data_dir, SQLITE_DB_NAME))
@@ -99,6 +123,7 @@ class MemoryAPI:
         self._qvalue_tracker = create_qvalue_tracker(self._sqlite)
         self._feedback = create_feedback_processor(
             self._sqlite, self._qvalue_tracker, self._embedder, self._zvec,
+            colbert_reranker=self._colbert_reranker,
         )
 
         # Anti-sycophancy — tracks agent-introduced topics the user never took up
@@ -113,12 +138,18 @@ class MemoryAPI:
             agent_topic_tracker=self._agent_topics,
         )
 
-        # Reflect client for MemR3 (optional — requires NOUSRESEARCH_API_KEY).
+        # Reflect client for MemR3 (optional — requires the provider's API key).
         # Without it complex queries still route, but cannot reflect.
-        nous_key = os.environ.get("NOUSRESEARCH_API_KEY")
-        if nous_key:
-            self._deriver = Deriver(api_key=nous_key)
-            logger.info("Reflect client initialized with NousResearch API key")
+        if llm_provider.api_key():
+            self._deriver = Deriver.from_provider(llm_provider)
+            logger.info(
+                "LLM client uses %s (%s)", llm_provider.name, llm_provider.model
+            )
+        else:
+            logger.warning(
+                "%s is not set, so %s cannot be used for reflective retrieval",
+                llm_provider.api_key_env, llm_provider.name,
+            )
 
         # Adaptive routing + MemR3 reflective loop
         self._router = create_router(self._embedder)
@@ -129,15 +160,14 @@ class MemoryAPI:
             embedder=self._embedder,
         )
 
-        # Dreamer (optional — requires GEMINI_API_KEY)
-        gemini_key = os.environ.get("GEMINI_API_KEY")
-        if gemini_key:
-            gemini_client = GeminiClient(api_key=gemini_key)
+        # Dreamer (optional — requires a Gemini key or the LLM provider's key)
+        self._dreamer_backend = create_dreamer_backend(llm_provider)
+        if self._dreamer_backend is not None:
             self._dreamer = create_dreamer(
                 self._sqlite, self._embedder, self._zvec,
-                gemini_client, deriver=None,
+                self._dreamer_backend, deriver=None,
+                colbert_reranker=self._colbert_reranker,
             )
-            logger.info("Dreamer initialized with Gemini API key")
 
         logger.info("MemoryAPI initialized at %s", self.data_dir)
 
@@ -147,7 +177,10 @@ class MemoryAPI:
             await self._sqlite.close()
         if self._deriver:
             await self._deriver.close()
+        if isinstance(self._dreamer_backend, ChatBatchClient):
+            await self._dreamer_backend.close()
         self._deriver = None
+        self._dreamer_backend = None
         self._router = None
         self._reflective = None
         self._sqlite = None
@@ -207,7 +240,7 @@ class MemoryAPI:
 
     @property
     def can_extract(self) -> bool:
-        """Whether LLM fact extraction is available (NOUSRESEARCH_API_KEY set)."""
+        """Whether LLM fact extraction is available (the LLM provider's key is set)."""
         return self._deriver is not None
 
     async def submit_message(
@@ -235,11 +268,13 @@ class MemoryAPI:
             )
             return message.id
         if not self.can_extract:
-            raise RuntimeError("Extraction not available (NOUSRESEARCH_API_KEY not set)")
+            raise RuntimeError("Extraction not available (no API key for the LLM provider)")
         return await ingest_message(session_id, peer_id, "user", content, self._sqlite)
 
-    async def get_message_outcome(self, message_id: str) -> tuple[str | None, list[Note]]:
-        """Return a submitted message's task status and the notes made from it."""
+    async def get_message_outcome(
+        self, message_id: str
+    ) -> tuple[TaskItem | None, list[Note]]:
+        """Return a submitted message's task and the notes made from it."""
         return await self._sqlite.get_message_outcome(message_id)
 
     def create_worker(self) -> Worker:
@@ -263,26 +298,7 @@ class MemoryAPI:
         handlers = {TASK_DERIVE_VERBATIM: _handler(VerbatimDeriver())}
         if self._deriver is not None:
             handlers[TASK_DERIVE] = _handler(self._deriver)
-        return Worker(self._sqlite, handlers)
-
-    async def index_colbert_tokens(self, note: Note) -> bool:
-        """Pre-compute ColBERT tokens for one note; returns False if unavailable.
-
-        The reranker scores a note without tokens as 0.0, below every note that
-        has them. Notes created outside the worker (corrections) need this call
-        to rank fairly next to notes the worker made.
-        """
-        try:
-            blob = await asyncio.to_thread(
-                self._colbert_reranker.encode_document, note.content
-            )
-            await self._sqlite.store_colbert_tokens(
-                note.id, blob, len(blob) // (4 * COLBERT_TOKEN_DIM)
-            )
-            return True
-        except Exception:
-            logger.warning("ColBERT token indexing failed for note %s", note.id)
-            return False
+        return Worker(self._sqlite, handlers, retry_delays=TASK_RETRY_DELAYS)
 
     # ── Core coordination ──────────────────────────────────────────
 
@@ -315,6 +331,7 @@ class MemoryAPI:
             provenance=provenance,
             durability=durability,
             emotional_weight=emotional_weight,
+            importance=compute_importance(emotional_weight),
             zvec_id=None,
         )
 
@@ -323,8 +340,20 @@ class MemoryAPI:
 
         # 4. Back-fill zvec_id in SQLite
         note = await self._sqlite.update_note(note.id, zvec_id=note.id)
+
+        # 5. Pre-compute ColBERT tokens (best-effort)
+        await store_note_tokens(self._sqlite, self._colbert_reranker, [note])
         logger.info("Added note %s for peer %s", note.id, peer_id)
         return note
+
+    async def requeue_failed_messages(self) -> int:
+        """Retry messages whose fact extraction ran out of attempts.
+
+        Call this after fixing the cause, such as a wrong API key or an empty
+        balance. The worker picks the messages up again. Returns how many there
+        were.
+        """
+        return await self._sqlite.requeue_dead_letter_tasks(TASK_DERIVE)
 
     # ── Retrieval (Phase 3) ──────────────────────────────────────
 
@@ -343,7 +372,7 @@ class MemoryAPI:
 
         Simple queries cost one standard retrieval and return with
         `is_complex=False`. Complex ones run the bounded retrieve/reflect loop.
-        Without NOUSRESEARCH_API_KEY the reflect step is unavailable and the
+        Without the LLM provider's API key the reflect step is unavailable and the
         loop stops after its first pass.
         """
         return await self._reflective.retrieve(query, peer_id, limit=limit)
@@ -354,10 +383,13 @@ class MemoryAPI:
         """Run a Dreamer background processing cycle for a peer.
 
         Raises:
-            RuntimeError: If GEMINI_API_KEY was not set during initialization.
+            RuntimeError: If no Dreamer provider had an API key at initialization.
         """
         if self._dreamer is None:
-            raise RuntimeError("Dreamer not available (GEMINI_API_KEY not set)")
+            raise RuntimeError(
+                "Dreamer not available (GEMINI_API_KEY not set, and no API key for "
+                "the configured LLM provider)"
+            )
         return await self._dreamer.run_cycle(peer_id)
 
     async def get_entity_graph(self, peer_id: str) -> dict:

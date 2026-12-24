@@ -247,7 +247,7 @@ onSubmit("remember", async () => {
     if (out.status === "completed") {
       const n = out.notes.length;
       say("remember", n ? (n === 1 ? "Saved as 1 memory." : `Saved as ${n} memories.`)
-        : "No facts came out of that. If there was one, the model call may have failed; try saving it word for word.", !n);
+        : "The model found no facts in that, so nothing was saved. To keep it anyway, save it word for word.", !n);
       if (!n) $("#text").value ||= text;
       $("#remember .list").replaceChildren(...out.notes.map(x => noteCard(x)));
       return;
@@ -255,6 +255,10 @@ onSubmit("remember", async () => {
     if (out.status === "dead_letter") {
       $("#text").value ||= text;
       throw new Error("Saving failed after several tries. Your text is back in the box.");
+    }
+    if (out.error) {
+      say("remember", `The model call failed: ${out.error}. Your text is stored and will be retried automatically.`, true);
+      return;
     }
     await new Promise(r => setTimeout(r, 700));
   }

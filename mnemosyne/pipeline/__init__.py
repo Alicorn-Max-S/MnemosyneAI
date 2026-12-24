@@ -1,5 +1,6 @@
 """Pipeline: Worker queue poller, Intake fast-path ingestion, and Deriver LLM extraction."""
 
+from mnemosyne.config import TASK_RETRY_DELAYS
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.pipeline.deriver import Deriver
 from mnemosyne.pipeline.handlers import handle_derive
@@ -18,7 +19,7 @@ def create_worker(
     colbert_reranker=None,
     magma_graph=None,
 ) -> Worker:
-    """Create a Worker with the derive handler wired up."""
+    """Create a Worker with the derive handler and retry delays wired up."""
     async def _handle(task):
         await handle_derive(
             task, db, deriver, embedder, zvec,
@@ -26,7 +27,7 @@ def create_worker(
             colbert_reranker=colbert_reranker,
             magma_graph=magma_graph,
         )
-    return Worker(db, {"derive": _handle})
+    return Worker(db, {"derive": _handle}, retry_delays=TASK_RETRY_DELAYS)
 
 
 __all__ = ["Deriver", "Worker", "create_worker", "handle_derive", "ingest_message"]

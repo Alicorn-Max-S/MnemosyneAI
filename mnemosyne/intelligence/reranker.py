@@ -2,10 +2,16 @@
 
 import asyncio
 import logging
+import time
 
 import numpy as np
 
-from mnemosyne.config import COLBERT_MODEL, COLBERT_TOKEN_DIM, COLBERT_TOP_N
+from mnemosyne.config import (
+    COLBERT_LOAD_RETRY_SECONDS,
+    COLBERT_MODEL,
+    COLBERT_TOKEN_DIM,
+    COLBERT_TOP_N,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,11 +32,14 @@ class ColBERTReranker:
         """
         self._model_name = model_name
         self._model = None
+        self._retry_load_at = 0.0  # monotonic time before which loading is not retried
 
     def _ensure_loaded(self) -> bool:
         """Load the model on first use. Returns True if model is available."""
         if self._model is not None:
             return True
+        if time.monotonic() < self._retry_load_at:
+            return False
         try:
             from pylate.models import ColBERT
 
@@ -39,6 +48,7 @@ class ColBERTReranker:
             return True
         except Exception:
             logger.warning("Failed to load ColBERT model, functionality disabled")
+            self._retry_load_at = time.monotonic() + COLBERT_LOAD_RETRY_SECONDS
             return False
 
     def is_loaded(self) -> bool:

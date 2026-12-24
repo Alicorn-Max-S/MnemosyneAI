@@ -21,8 +21,11 @@ from mnemosyne.config import (
     QVALUE_POSITIVE_REWARD,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
+from mnemosyne.intelligence.reranker import ColBERTReranker
+from mnemosyne.intelligence.tokens import store_note_tokens
 from mnemosyne.models import FeedbackEvent, Note
 from mnemosyne.refinement.qvalue import QValueTracker
+from mnemosyne.retrieval.scorer import compute_importance
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.zvec_store import ZvecStore
 
@@ -44,12 +47,18 @@ class FeedbackProcessor:
         qvalue_tracker: QValueTracker,
         embedder: Embedder,
         zvec: ZvecStore,
+        colbert_reranker: ColBERTReranker | None = None,
     ) -> None:
-        """Initialize with store, Q-value tracker, embedder, and vector store."""
+        """Initialize with store, Q-value tracker, embedder, and vector store.
+
+        With a `colbert_reranker`, corrections are encoded for reranking as they
+        are written.
+        """
         self._db = db
         self._qvalue = qvalue_tracker
         self._embedder = embedder
         self._zvec = zvec
+        self._reranker = colbert_reranker
 
     # ── Explicit and implicit signals ───────────────────────────────
 
@@ -125,8 +134,9 @@ class FeedbackProcessor:
         """Replace a contradicted memory with a user-confirmed one.
 
         Invalidates the old note (never deletes it), creates a replacement
-        carrying the user's wording at full confidence, embeds the replacement
-        into the vector store, and penalizes the old note's Q-value.
+        carrying the user's wording at full confidence and at least the old
+        note's importance, indexes the replacement for vector search and ColBERT
+        reranking, and penalizes the old note's Q-value.
 
         Returns the replacement note.
 
@@ -145,6 +155,10 @@ class FeedbackProcessor:
             note_type=old_note.note_type,
             provenance=FEEDBACK_REPLACEMENT_PROVENANCE,
             durability=old_note.durability,
+            emotional_weight=old_note.emotional_weight,
+            importance=max(
+                old_note.importance, compute_importance(old_note.emotional_weight)
+            ),
             confidence=FEEDBACK_REPLACEMENT_CONFIDENCE,
             correction_of=note_id,
         )
@@ -164,6 +178,7 @@ class FeedbackProcessor:
                 "Failed to embed correction note %s; it remains searchable via FTS5",
                 replacement.id,
             )
+        await store_note_tokens(self._db, self._reranker, [replacement])
 
         # 3. Invalidate the old note and drop its confidence.
         await self._db.update_note(
