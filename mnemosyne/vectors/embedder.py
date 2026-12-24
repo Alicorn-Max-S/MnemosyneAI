@@ -3,6 +3,8 @@
 import functools
 import logging
 
+from huggingface_hub import constants as hf_constants
+from huggingface_hub import snapshot_download
 from sentence_transformers import SentenceTransformer
 
 from mnemosyne.config import EMBEDDING_DIM, EMBEDDING_DOC_PREFIX, EMBEDDING_MODEL, EMBEDDING_QUERY_PREFIX
@@ -45,15 +47,31 @@ def _patch_onnx_loader() -> None:
     transformer_mod.load_onnx_model = _patched
 
 
+def _model_location() -> str:
+    """Return the model's hub name, or its cached folder when HF_HUB_OFFLINE is set.
+
+    Given a hub name, the ONNX loader always asks the hub for a file listing,
+    which fails offline even if every file is cached. A folder skips that.
+    """
+    if not hf_constants.HF_HUB_OFFLINE:
+        return EMBEDDING_MODEL
+    try:
+        return snapshot_download(EMBEDDING_MODEL, local_files_only=True)
+    except Exception:
+        logger.warning("Offline and %s is not cached", EMBEDDING_MODEL)
+        return EMBEDDING_MODEL
+
+
 class Embedder:
     """Thin wrapper around SentenceTransformer for nomic-embed-text-v1.5."""
 
     def __init__(self) -> None:
         """Load the embedding model, preferring ONNX backend."""
+        location = _model_location()
         try:
             _patch_onnx_loader()
             self._model = SentenceTransformer(
-                EMBEDDING_MODEL,
+                location,
                 trust_remote_code=True,
                 truncate_dim=EMBEDDING_DIM,
                 backend="onnx",
@@ -61,10 +79,10 @@ class Embedder:
             )
             self._backend = "onnx"
             logger.info("Loaded embedding model with ONNX backend")
-        except Exception:
-            logger.warning("ONNX backend unavailable, falling back to PyTorch")
+        except Exception as exc:
+            logger.warning("ONNX backend unavailable, falling back to PyTorch: %s", exc)
             self._model = SentenceTransformer(
-                EMBEDDING_MODEL,
+                location,
                 trust_remote_code=True,
                 truncate_dim=EMBEDDING_DIM,
             )
