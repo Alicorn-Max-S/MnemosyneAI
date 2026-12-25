@@ -9,7 +9,16 @@ from datetime import datetime, timedelta, timezone
 
 import aiosqlite
 
-from mnemosyne.config import NOTE_TYPE_INFERENCE, SCHEMA_VERSION
+from mnemosyne.config import (
+    NOTE_TYPE_INFERENCE,
+    SCHEMA_VERSION,
+    TASK_DERIVE,
+    TASK_DERIVE_VERBATIM,
+    TASK_INDEX_MESSAGE,
+    TASK_INDEX_NOTES,
+    TRUST_AGENT,
+    TRUST_USER,
+)
 from mnemosyne.db.migrations import (
     delete_old_backups,
     execute_script,
@@ -21,6 +30,7 @@ from mnemosyne.models import (
     FeedbackEvent,
     Link,
     Message,
+    NewNote,
     Note,
     Peer,
     PeerProfile,
@@ -28,6 +38,7 @@ from mnemosyne.models import (
     TaskItem,
 )
 from mnemosyne.utils.ids import generate_id
+from mnemosyne.utils.timestamps import to_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +51,10 @@ _AGENT_TOPIC_COLUMNS = frozenset({
     "last_seen_session_id",
     "flagged_for_decay",
 })
+
+# Put around the matching words by search_messages(). Control characters do not
+# occur in text that people type.
+MATCH_START, MATCH_END = "\x02", "\x03"
 
 
 def _utcnow(offset_seconds: float = 0.0) -> str:
@@ -182,8 +197,17 @@ class SQLiteStore:
                 peer_id TEXT NOT NULL REFERENCES peers(id),
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
+                trust TEXT NOT NULL DEFAULT 'user',
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 metadata TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE TABLE IF NOT EXISTS message_chunks (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL REFERENCES messages(id),
+                peer_id TEXT NOT NULL REFERENCES peers(id),
+                "start" INTEGER NOT NULL,
+                "end" INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS notes (
@@ -192,11 +216,18 @@ class SQLiteStore:
                 session_id TEXT REFERENCES sessions(id),
                 source_message_id TEXT REFERENCES messages(id),
                 content TEXT NOT NULL,
+                source_start INTEGER,
+                source_end INTEGER,
+                passage_start INTEGER,
+                passage_end INTEGER,
+                context_message_id TEXT REFERENCES messages(id),
+                context_quote TEXT,
                 context_description TEXT,
                 keywords TEXT NOT NULL DEFAULT '[]',
                 tags TEXT NOT NULL DEFAULT '[]',
                 note_type TEXT NOT NULL DEFAULT 'observation',
                 provenance TEXT NOT NULL DEFAULT 'organic',
+                trust TEXT NOT NULL DEFAULT 'user',
                 durability TEXT NOT NULL DEFAULT 'contextual',
                 emotional_weight REAL NOT NULL DEFAULT 0.5,
                 importance REAL NOT NULL DEFAULT 0.0,
@@ -214,6 +245,9 @@ class SQLiteStore:
                 invalidated_by TEXT,
                 correction_of TEXT,
                 dreamed_at TEXT,
+                event_start TEXT,
+                event_end TEXT,
+                event_quote TEXT,
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 zvec_id TEXT
@@ -319,6 +353,34 @@ class SQLiteStore:
                 INSERT INTO notes_fts(rowid, content, context_description, keywords, tags)
                 VALUES (new.rowid, new.content, new.context_description, new.keywords, new.tags);
             END;
+
+            -- Only what the user wrote is searched. The view keeps it that way when
+            -- the index is rebuilt, which reads every row of its content table.
+            CREATE VIEW IF NOT EXISTS user_messages AS
+                SELECT rowid, content FROM messages WHERE role = 'user';
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                content, content='user_messages', content_rowid='rowid',
+                tokenize='porter unicode61'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages
+            WHEN new.role = 'user' BEGIN
+                INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages
+            WHEN old.role = 'user' BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, content)
+                VALUES ('delete', old.rowid, old.content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content, role ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, content)
+                SELECT 'delete', old.rowid, old.content WHERE old.role = 'user';
+                INSERT INTO messages_fts(rowid, content)
+                SELECT new.rowid, new.content WHERE new.role = 'user';
+            END;
         """)
 
     async def _create_indexes(self) -> None:
@@ -328,7 +390,9 @@ class SQLiteStore:
             CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at);
             CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id);
             CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
+            CREATE INDEX IF NOT EXISTS idx_message_chunks_message_id ON message_chunks(message_id);
             CREATE INDEX IF NOT EXISTS idx_notes_peer_id ON notes(peer_id);
+            CREATE INDEX IF NOT EXISTS idx_notes_source_message_id ON notes(source_message_id);
             CREATE INDEX IF NOT EXISTS idx_notes_session_id ON notes(session_id);
             CREATE INDEX IF NOT EXISTS idx_notes_note_type ON notes(note_type);
             CREATE INDEX IF NOT EXISTS idx_notes_durability ON notes(durability);
@@ -413,16 +477,19 @@ class SQLiteStore:
     # ── Sessions ────────────────────────────────────────────────────
 
     async def create_session(
-        self, peer_id: str, metadata: dict | None = None
+        self,
+        peer_id: str,
+        metadata: dict | None = None,
+        created_at: str | None = None,
     ) -> Session:
-        """Create a new session."""
+        """Create a new session, which began at `created_at`, by default now."""
         session_id = generate_id()
         meta_json = json.dumps(metadata or {})
         async with self.transaction():
             await self._db.execute(
-                """INSERT INTO sessions (id, peer_id, metadata)
-                   VALUES (?, ?, ?)""",
-                (session_id, peer_id, meta_json),
+                """INSERT INTO sessions (id, peer_id, metadata, started_at)
+                   VALUES (?, ?, ?, COALESCE(?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))""",
+                (session_id, peer_id, meta_json, created_at and to_timestamp(created_at)),
             )
         return await self.get_session(session_id)
 
@@ -467,27 +534,54 @@ class SQLiteStore:
         role: str,
         content: str,
         metadata: dict | None = None,
+        created_at: str | None = None,
+        trust: str | None = None,
     ) -> Message:
-        """Add a message to a session."""
+        """Add a message to a session.
+
+        `created_at` is when it was said, by default now. `trust` says who wrote
+        the words, by default the user for role "user" and an agent otherwise.
+        """
+        if trust is None:
+            trust = TRUST_USER if role == "user" else TRUST_AGENT
         msg_id = generate_id()
         meta_json = json.dumps(metadata or {})
         async with self.transaction():
             await self._db.execute(
-                """INSERT INTO messages (id, session_id, peer_id, role, content, metadata)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (msg_id, session_id, peer_id, role, content, meta_json),
+                """INSERT INTO messages
+                   (id, session_id, peer_id, role, content, metadata, trust, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?,
+                           COALESCE(?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))""",
+                (
+                    msg_id, session_id, peer_id, role, content, meta_json, trust,
+                    created_at and to_timestamp(created_at),
+                ),
             )
+        return await self.get_message(msg_id)
+
+    async def get_message(self, message_id: str) -> Message | None:
+        """Get a message by ID."""
         cursor = await self._db.execute(
-            "SELECT * FROM messages WHERE id = ?", (msg_id,)
+            "SELECT * FROM messages WHERE id = ?", (message_id,)
         )
         row = await cursor.fetchone()
-        return Message.from_row(dict(row))
+        return Message.from_row(dict(row)) if row is not None else None
+
+    async def get_messages_by_ids(self, message_ids: list[str]) -> dict[str, Message]:
+        """Batch fetch messages by IDs. Missing IDs are silently omitted."""
+        if not message_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in message_ids)
+        cursor = await self._db.execute(
+            f"SELECT * FROM messages WHERE id IN ({placeholders})", message_ids
+        )
+        return {row["id"]: Message.from_row(dict(row)) for row in await cursor.fetchall()}
 
     async def get_messages(
         self, session_id: str, limit: int | None = None
     ) -> list[Message]:
         """Get messages for a session, ordered by created_at."""
-        sql = "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at"
+        sql = "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at, rowid"
         params: list[object] = [session_id]
         if limit is not None:
             sql += " LIMIT ?"
@@ -512,7 +606,110 @@ class SQLiteStore:
         rows = await cursor.fetchall()
         return [Message.from_row(dict(r)) for r in rows]
 
+    async def get_next_user_messages(self, message: Message, limit: int) -> list[Message]:
+        """Get what the user said next in the same session, oldest first."""
+        cursor = await self._db.execute(
+            """SELECT * FROM messages
+               WHERE session_id = ? AND role = 'user'
+                 AND rowid > (SELECT rowid FROM messages WHERE id = ?)
+               ORDER BY rowid LIMIT ?""",
+            (message.session_id, message.id, limit),
+        )
+        return [Message.from_row(dict(r)) for r in await cursor.fetchall()]
+
+    async def search_messages(
+        self, query: str, peer_id: str, limit: int
+    ) -> list[tuple[Message, str]]:
+        """Full-text search over what the user wrote, best match first.
+
+        Returns each message with a copy of its text in which the matching words
+        stand between MATCH_START and MATCH_END.
+        """
+        cursor = await self._db.execute(
+            """SELECT messages.*, highlight(messages_fts, 0, ?, ?) AS marked
+               FROM messages_fts
+               JOIN messages ON messages.rowid = messages_fts.rowid
+               WHERE messages_fts MATCH ? AND messages.peer_id = ?
+               ORDER BY rank
+               LIMIT ?""",
+            (MATCH_START, MATCH_END, query, peer_id, limit),
+        )
+        found = []
+        for row in await cursor.fetchall():
+            data = dict(row)
+            marked = data.pop("marked")
+            found.append((Message.from_row(data), marked))
+        return found
+
+    async def save_message_chunks(
+        self, message: Message, chunks: list[tuple[str, int, int]]
+    ) -> None:
+        """Replace a message's chunks, given as (id, start, end)."""
+        async with self.transaction():
+            await self._db.execute(
+                "DELETE FROM message_chunks WHERE message_id = ?", (message.id,)
+            )
+            await self._db.executemany(
+                """INSERT INTO message_chunks (id, message_id, peer_id, "start", "end")
+                   VALUES (?, ?, ?, ?, ?)""",
+                [(cid, message.id, message.peer_id, start, end) for cid, start, end in chunks],
+            )
+
+    async def get_message_chunks(
+        self, chunk_ids: list[str], peer_id: str
+    ) -> dict[str, tuple[str, int, int]]:
+        """Return (message_id, start, end) by chunk ID, for the peer's chunks only."""
+        if not chunk_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in chunk_ids)
+        cursor = await self._db.execute(
+            f"""SELECT * FROM message_chunks
+                WHERE peer_id = ? AND id IN ({placeholders})""",
+            [peer_id, *chunk_ids],
+        )
+        return {
+            row["id"]: (row["message_id"], row["start"], row["end"])
+            for row in await cursor.fetchall()
+        }
+
     # ── Notes ───────────────────────────────────────────────────────
+
+    async def create_notes(
+        self,
+        peer_id: str,
+        items: list[NewNote],
+        *,
+        session_id: str | None = None,
+        source_message_id: str | None = None,
+        created_at: str | None = None,
+    ) -> list[Note]:
+        """Store several notes, or none if one fails.
+
+        They share one time, by default now, and their IDs sort in the order given.
+        """
+        note_ids = sorted(generate_id() for _ in items)
+        said_at = to_timestamp(created_at or datetime.now(timezone.utc))
+        async with self.transaction():
+            for note_id, item in zip(note_ids, items):
+                values: dict[str, object] = {
+                    **item.model_dump(),
+                    "id": note_id,
+                    "peer_id": peer_id,
+                    "session_id": session_id,
+                    "source_message_id": source_message_id,
+                    "created_at": said_at,
+                    "keywords": json.dumps(item.keywords),
+                    "tags": json.dumps(item.tags),
+                    "is_buffered": int(item.is_buffered),
+                }
+                # The column names are the field names of NewNote, never input.
+                await self._db.execute(
+                    f"""INSERT INTO notes ({", ".join(values)})
+                        VALUES ({", ".join("?" for _ in values)})""",
+                    list(values.values()),
+                )
+        stored = await self.get_notes_by_ids(note_ids)
+        return [stored[note_id] for note_id in note_ids]
 
     async def create_note(
         self,
@@ -532,28 +729,30 @@ class SQLiteStore:
         is_buffered: bool = True,
         zvec_id: str | None = None,
         correction_of: str | None = None,
+        created_at: str | None = None,
+        trust: str = TRUST_USER,
     ) -> Note:
-        """Create a new note."""
-        note_id = generate_id()
-        async with self.transaction():
-            await self._db.execute(
-                """INSERT INTO notes (
-                       id, peer_id, session_id, source_message_id, content,
-                       context_description, keywords, tags, note_type, provenance,
-                       durability, emotional_weight, importance, confidence,
-                       is_buffered, zvec_id, correction_of
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    note_id, peer_id, session_id, source_message_id, content,
-                    context_description,
-                    json.dumps(keywords or []),
-                    json.dumps(tags or []),
-                    note_type, provenance, durability,
-                    emotional_weight, importance, confidence,
-                    int(is_buffered), zvec_id, correction_of,
-                ),
-            )
-        return await self.get_note(note_id)
+        """Store one note as a bare row. Everything else goes through NoteWriter."""
+        item = NewNote(
+            content=content,
+            context_description=context_description,
+            keywords=keywords or [],
+            tags=tags or [],
+            note_type=note_type,
+            provenance=provenance,
+            trust=trust,
+            durability=durability,
+            emotional_weight=emotional_weight,
+            importance=importance,
+            confidence=confidence,
+            is_buffered=is_buffered,
+            zvec_id=zvec_id,
+            correction_of=correction_of,
+        )
+        return (await self.create_notes(
+            peer_id, [item], session_id=session_id,
+            source_message_id=source_message_id, created_at=created_at,
+        ))[0]
 
     async def get_note(self, note_id: str) -> Note | None:
         """Get a note by ID."""
@@ -642,7 +841,7 @@ class SQLiteStore:
         if durability is not None:
             sql += " AND durability = ?"
             params.append(durability)
-        sql += " ORDER BY created_at DESC"
+        sql += " ORDER BY created_at DESC, id DESC"
         if limit is not None:
             sql += " LIMIT ?"
             params.append(limit)
@@ -655,7 +854,7 @@ class SQLiteStore:
         cursor = await self._db.execute(
             """SELECT * FROM notes
                WHERE peer_id = ? AND is_buffered = 1 AND is_invalidated = 0
-               ORDER BY created_at""",
+               ORDER BY created_at, id""",
             (peer_id,),
         )
         rows = await cursor.fetchall()
@@ -679,7 +878,7 @@ class SQLiteStore:
                  AND canonical_note_id IS NULL
                  AND note_type != 'inference'
                  AND (? = 0 OR dreamed_at IS NULL)
-               ORDER BY created_at""",
+               ORDER BY created_at, id""",
             (peer_id, int(undreamed_only)),
         )
         rows = await cursor.fetchall()
@@ -963,6 +1162,63 @@ class SQLiteStore:
             return None
         return TaskItem.from_row(dict(row))
 
+    async def recover_tasks(self) -> int:
+        """Take back the tasks that a crash left in "processing". Returns how many.
+
+        One whose attempts are used up becomes a dead letter. Call this only when
+        no worker can be running on this database.
+        """
+        async with self.transaction():
+            cursor = await self._db.execute(
+                """UPDATE task_queue
+                   SET status = CASE WHEN attempts >= max_attempts
+                                     THEN 'dead_letter' ELSE 'pending' END,
+                       error = COALESCE(error, 'interrupted'),
+                       started_at = NULL, next_attempt_at = NULL
+                   WHERE status = 'processing'"""
+            )
+        if cursor.rowcount:
+            logger.info("Recovered %d interrupted tasks", cursor.rowcount)
+        return cursor.rowcount
+
+    async def get_unindexed_note_ids(self) -> list[str]:
+        """Return the live notes without a vector that no task is due to index."""
+        cursor = await self._db.execute(
+            """SELECT id FROM notes
+               WHERE zvec_id IS NULL AND is_invalidated = 0 AND id NOT IN (
+                   SELECT queued.value
+                   FROM task_queue, json_each(task_queue.payload, '$.note_ids') AS queued
+                   WHERE task_type = ? AND status IN ('pending', 'processing')
+               )
+               ORDER BY rowid""",
+            (TASK_INDEX_NOTES,),
+        )
+        return [row["id"] for row in await cursor.fetchall()]
+
+    async def get_unindexed_message_ids(self) -> list[str]:
+        """Return the user messages without chunks that no task is due to index."""
+        cursor = await self._db.execute(
+            """SELECT id FROM messages
+               WHERE role = 'user' AND TRIM(content, char(9, 10, 13, 32)) != ''
+                 AND id NOT IN (SELECT message_id FROM message_chunks)
+                 AND id NOT IN (
+                     SELECT json_extract(payload, '$.message_id') FROM task_queue
+                     WHERE task_type = ? AND status != 'completed'
+                       AND json_extract(payload, '$.message_id') IS NOT NULL
+                 )
+               ORDER BY rowid""",
+            (TASK_INDEX_MESSAGE,),
+        )
+        return [row["id"] for row in await cursor.fetchall()]
+
+    async def get_notes_from_message(self, message_id: str) -> list[Note]:
+        """Return every note made from a message, invalidated ones included."""
+        cursor = await self._db.execute(
+            "SELECT * FROM notes WHERE source_message_id = ? ORDER BY created_at, id",
+            (message_id,),
+        )
+        return [Note.from_row(dict(r)) for r in await cursor.fetchall()]
+
     async def get_message_outcome(
         self, message_id: str
     ) -> tuple[TaskItem | None, list[Note]]:
@@ -972,16 +1228,12 @@ class SQLiteStore:
         """
         cursor = await self._db.execute(
             """SELECT * FROM task_queue
-               WHERE json_extract(payload, '$.message_id') = ?
-               ORDER BY created_at DESC LIMIT 1""",
-            (message_id,),
+               WHERE task_type IN (?, ?) AND json_extract(payload, '$.message_id') = ?
+               ORDER BY created_at DESC, id DESC LIMIT 1""",
+            (TASK_DERIVE, TASK_DERIVE_VERBATIM, message_id),
         )
         row = await cursor.fetchone()
-        cursor = await self._db.execute(
-            "SELECT * FROM notes WHERE source_message_id = ? ORDER BY created_at",
-            (message_id,),
-        )
-        notes = [Note.from_row(dict(r)) for r in await cursor.fetchall()]
+        notes = await self.get_notes_from_message(message_id)
         return (TaskItem.from_row(dict(row)) if row else None), notes
 
     async def list_dead_letter_tasks(self, task_type: str | None = None) -> list[TaskItem]:
@@ -1099,7 +1351,7 @@ class SQLiteStore:
         cursor = await self._db.execute(
             """SELECT * FROM entity_mentions
                WHERE peer_id = ? AND entity_name = ?
-               ORDER BY created_at""",
+               ORDER BY created_at, id""",
             (peer_id, entity_name),
         )
         rows = await cursor.fetchall()
@@ -1118,6 +1370,17 @@ class SQLiteStore:
         return [dict(r) for r in rows]
 
     # ── ColBERT Tokens ───────────────────────────────────────────
+
+    async def get_note_ids_with_entities(self, note_ids: list[str]) -> set[str]:
+        """Return which of the given notes already have entity mentions."""
+        if not note_ids:
+            return set()
+        placeholders = ", ".join("?" for _ in note_ids)
+        cursor = await self._db.execute(
+            f"SELECT DISTINCT note_id FROM entity_mentions WHERE note_id IN ({placeholders})",
+            note_ids,
+        )
+        return {row["note_id"] for row in await cursor.fetchall()}
 
     async def store_colbert_tokens(
         self, note_id: str, token_embeddings_blob: bytes, num_tokens: int
@@ -1252,7 +1515,7 @@ class SQLiteStore:
         cursor = await self._db.execute(
             """SELECT id, q_value FROM notes
                WHERE peer_id = ? AND is_invalidated = 0
-               ORDER BY created_at DESC
+               ORDER BY created_at DESC, id DESC
                LIMIT ?""",
             (peer_id, limit),
         )
@@ -1266,7 +1529,7 @@ class SQLiteStore:
         cursor = await self._db.execute(
             """SELECT * FROM notes
                WHERE peer_id = ? AND is_invalidated = 0
-               ORDER BY q_value DESC, created_at DESC
+               ORDER BY q_value DESC, created_at DESC, id DESC
                LIMIT ?""",
             (peer_id, limit),
         )
@@ -1304,6 +1567,52 @@ class SQLiteStore:
             )
             await self.retire_dependents(note_ids)
         return await self.get_note(note_id)
+
+    async def replace_rewritten(self, note_ids: list[str]) -> None:
+        """Invalidate notes in a model's wording once the exact words are saved.
+
+        Unlike a correction this says nothing about notes merged with them: those
+        may hold the exact words of another message. They return to dedup and the
+        Dreamer.
+        """
+        if not note_ids:
+            return
+        placeholders = ", ".join("?" for _ in note_ids)
+        async with self.transaction():
+            await self._db.execute(
+                f"""WITH root(id) AS (
+                        SELECT COALESCE(canonical_note_id, id) FROM notes
+                        WHERE id IN ({placeholders})
+                    ), member(id) AS (
+                        SELECT id FROM notes
+                        WHERE id IN (SELECT id FROM root)
+                           OR canonical_note_id IN (SELECT id FROM root)
+                    )
+                    UPDATE notes
+                    SET dreamed_at = CASE WHEN canonical_note_id IS NULL
+                                          THEN dreamed_at END,
+                        canonical_note_id = NULL, evidence_count = 1, is_buffered = 1
+                    WHERE id IN (SELECT id FROM member)
+                      AND (canonical_note_id IS NOT NULL OR id IN (
+                          SELECT canonical_note_id FROM notes
+                          WHERE canonical_note_id IS NOT NULL))""",
+                note_ids,
+            )
+            await self._db.execute(
+                f"""UPDATE notes SET is_invalidated = 1, updated_at = ?
+                    WHERE id IN ({placeholders})""",
+                [_utcnow(), *note_ids],
+            )
+            await self.retire_dependents(note_ids)
+
+    async def get_corrected_notes(self, peer_id: str) -> list[Note]:
+        """Return a peer's invalidated notes that another note replaced."""
+        cursor = await self._db.execute(
+            """SELECT * FROM notes
+               WHERE peer_id = ? AND is_invalidated = 1 AND invalidated_by IS NOT NULL""",
+            (peer_id,),
+        )
+        return [Note.from_row(dict(r)) for r in await cursor.fetchall()]
 
     async def retire_dependents(self, note_ids: list[str]) -> list[str]:
         """Invalidate the inferences that rest on any of the given notes.
@@ -1534,7 +1843,7 @@ class SQLiteStore:
         cursor = await self._db.execute(
             """SELECT * FROM notes
                WHERE peer_id = ? AND durability = 'permanent' AND is_invalidated = 0
-               ORDER BY importance DESC, created_at DESC
+               ORDER BY importance DESC, created_at DESC, id DESC
                LIMIT ?""",
             (peer_id, limit),
         )

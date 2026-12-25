@@ -3,8 +3,11 @@
 import gc
 import logging
 import re
+import sqlite3
 import time
 import zlib
+from contextlib import closing
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -239,3 +242,120 @@ def test_a_failed_model_call_is_reported_then_retried_after_a_restart(
     with make_client() as client:
         out = _wait_for(client, message_id)
         assert [n["content"] for n in out["notes"]] == ["I moved to Oslo"]
+
+
+def test_messages_come_back_as_written_with_their_correction(make_client):
+    html = 'My rent is <b>$1200</b> <img src=x onerror="alert(1)"> & "more"'
+    with make_client() as client:
+        note = _remember(client, html, timezone="Europe/Oslo")["notes"][0]
+        _remember(client, "Grandma bakes bread")
+        out = client.post("/api/recall", json={"query": "who bakes bread"}).json()
+        assert len(out["results"]) == 2
+        assert out["messages"] == []  # the notes shown say it all
+
+        client.post("/api/feedback", json={
+            "note_id": note["id"], "kind": "correction", "correction": "My rent is $1400",
+        })
+        found, = client.post("/api/recall", json={"query": "rent"}).json()["messages"]
+        assert found["excerpt"] == html
+        assert [n["content"] for n in found["replaced_by"]] == ["My rent is $1400"]
+        assert found["followed_by"] is None and not found["is_excerpt"]
+
+        # Whatever a message holds, the page may only ever add it as text.
+        page = client.get("/").text
+        for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
+            assert unsafe not in page
+
+
+def test_the_timezone_is_stored_and_a_bad_one_loses_nothing(make_client):
+    with make_client() as client:
+        store = client.app.state.api._sqlite
+        for sent, stored in (
+            ("America/Los_Angeles", {"timezone": "America/Los_Angeles"}),
+            ("Mars/Olympus", {}), ("../../etc/passwd", {}), ("", {}), (None, {}),
+        ):
+            message_id = client.post(
+                "/api/remember", json={"text": "I run", "timezone": sent}
+            ).json()["message_id"]
+            message = client.portal.call(store.get_message, message_id)
+            assert message.metadata == stored
+
+
+def test_message_search_failing_still_returns_notes(make_client, monkeypatch):
+    with make_client() as client:
+        _remember(client, "I run on Tuesdays")
+
+        async def _broken(*_: object, **__: object) -> None:
+            raise RuntimeError("no index")
+
+        monkeypatch.setattr(client.app.state.api, "search_messages", _broken)
+        out = client.post("/api/recall", json={"query": "run"}).json()
+        assert len(out["results"]) == 1 and out["messages"] == []
+
+
+def test_a_restart_finishes_what_a_crash_cut_off(make_client):
+    with make_client() as client:
+        store = client.app.state.api._sqlite
+        client.portal.call(store.close)  # the worker can finish nothing from here on
+        client.portal.call(store.initialize)
+        ids = [client.post("/api/remember", json={"text": f"fact {i}"}).json()["message_id"]
+               for i in range(3)]
+        _wait_for(client, ids[-1])
+    with make_client() as client:  # as if killed while these were in hand
+        store = client.app.state.api._sqlite
+
+        async def _claim() -> None:
+            async with store.transaction():
+                await store._db.execute("UPDATE task_queue SET status = 'processing', attempts = 1")
+        client.portal.call(_claim)
+    with make_client() as client:
+        for message_id in ids:
+            assert len(_wait_for(client, message_id)["notes"]) == 1
+        assert len(client.get("/api/notes").json()) == 3
+
+
+def test_upgrade_without_a_key_then_with_one(make_client, tmp_path, monkeypatch):
+    """A rewritten note waits, unharmed and unreported, until an LLM can redo it."""
+    text = "I moved to Oslo and I adopted a cat"
+    with closing(sqlite3.connect(tmp_path / "mnemosyne.db")) as db:
+        db.executescript((Path(__file__).parent / "fixtures" / "version_1.sql").read_text())
+        db.execute("DELETE FROM task_queue")
+        db.execute(
+            """INSERT INTO messages (id, session_id, peer_id, role, content)
+               SELECT 'm', sessions.id, peers.id, 'user', ? FROM peers
+               JOIN sessions ON sessions.peer_id = peers.id WHERE name = 'me' LIMIT 1""", (text,)
+        )
+        db.execute(
+            """INSERT INTO notes (id, peer_id, session_id, source_message_id, content)
+               SELECT 'n', peer_id, session_id, 'm', 'User lives in Oslo'
+               FROM messages WHERE id = 'm'"""
+        )
+        db.commit()
+
+    def _live(client: TestClient) -> set[str]:
+        return {n["content"] for n in client.get("/api/notes").json() if not n["is_invalidated"]}
+
+    with make_client() as client:
+        store = client.app.state.api._sqlite
+        for _ in range(100):
+            if not client.portal.call(store.get_unindexed_message_ids) and client.post(
+                "/api/recall", json={"query": "adopted"}
+            ).json()["messages"]:
+                break
+            time.sleep(0.1)
+        assert "User lives in Oslo" in _live(client)
+        found = client.post("/api/recall", json={"query": "adopted"}).json()["messages"]
+        assert text in [m["excerpt"] for m in found]
+        # Nothing the page reads says that something failed or is stuck.
+        assert client.get("/api/status").json() == {"can_extract": False}
+        assert client.get("/api/remember/m").json()["error"] is None
+        assert client.portal.call(store.list_dead_letter_tasks) == []
+
+    monkeypatch.setenv("MNEMOSYNE_LLM_PROVIDER", "inworld")
+    monkeypatch.setenv("INWORLD_API_KEY", "k")
+    monkeypatch.setattr(memory_api, "Deriver", _FakeDeriver)
+    with make_client() as client:
+        assert _wait_for(client, "m")["status"] == "completed"
+        live = _live(client)
+        assert {"I moved to Oslo", "I adopted a cat"} <= live
+        assert "User lives in Oslo" not in live

@@ -39,7 +39,7 @@ __all__ = [
 
 
 def create_dreamer(
-    db, embedder, zvec, gemini_client, deriver, colbert_reranker=None
+    db, embedder, zvec, gemini_client, deriver, note_writer=None
 ) -> DreamerOrchestrator:
     """Factory to create a DreamerOrchestrator with all dependencies."""
     return DreamerOrchestrator(
@@ -48,5 +48,5 @@ def create_dreamer(
         zvec=zvec,
         gemini_client=gemini_client,
         deriver=deriver,
-        colbert_reranker=colbert_reranker,
+        note_writer=note_writer,
     )

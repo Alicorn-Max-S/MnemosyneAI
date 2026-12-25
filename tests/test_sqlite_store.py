@@ -33,7 +33,7 @@ class TestSchema:
             "SELECT value FROM config WHERE key = 'schema_version'"
         )
         row = await cursor.fetchone()
-        assert row[0] == "2"
+        assert row[0] == "3"
 
 
 # ── Peers ───────────────────────────────────────────────────────────
@@ -766,3 +766,41 @@ class TestInvalidateNote:
         ids = [(await store.create_note(peer.id, "same")).id for _ in range(3)]
         await store.merge_notes(ids[0], ids[1:])
         assert await store.count_notes(peer.id) == 1
+
+
+# ── Interrupted tasks ───────────────────────────────────────────────
+
+
+class TestRecovery:
+    async def test_interrupted_tasks_go_back(self, store):
+        for attempts in (1, 2):
+            await store.enqueue_task("embed", {"n": attempts}, max_attempts=attempts)
+        for _ in range(2):
+            await store.dequeue_task("embed")
+        waiting = await store.enqueue_task("other")
+        assert await store.recover_tasks() == 2
+        assert (await store.dequeue_task("embed")).payload == {"n": 2}
+        assert [t.payload for t in await store.list_dead_letter_tasks()] == [{"n": 1}]
+        assert (await store.dequeue_task("other")).id == waiting.id
+
+
+# ── When things were said ───────────────────────────────────────────
+
+
+class TestTimes:
+    async def test_sessions_messages_and_notes_take_a_time(self, store):
+        peer = await store.create_peer("Ann")
+        session = await store.create_session(peer.id, created_at="2020-01-01")
+        message = await store.add_message(
+            session.id, peer.id, "user", "hi", created_at="2020-01-01T10:00:00.123456+02:00"
+        )
+        note = await store.create_note(peer.id, "hi", created_at="2020-01-02T00:00:00Z")
+        assert session.started_at == "2020-01-01T00:00:00.000Z"
+        assert message.created_at == "2020-01-01T08:00:00.123Z"
+        assert note.created_at == "2020-01-02T00:00:00.000Z"
+        now = await store.add_message(session.id, peer.id, "assistant", "hello")
+        assert len(now.created_at) == len(message.created_at) and now.created_at > "2026"
+        assert (message.trust, now.trust) == ("user", "agent")
+        with pytest.raises(ValueError):
+            await store.create_note(peer.id, "x", created_at="yesterday")
+        assert len(await store.list_notes(peer.id)) == 1

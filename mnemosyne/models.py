@@ -2,7 +2,7 @@
 
 import json
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class Peer(BaseModel):
@@ -56,6 +56,7 @@ class Message(BaseModel):
     peer_id: str
     role: str
     content: str
+    trust: str = "user"
     created_at: str
     metadata: dict = Field(default_factory=dict)
 
@@ -98,6 +99,16 @@ class Note(BaseModel):
     invalidated_by: str | None = None
     correction_of: str | None = None
     dreamed_at: str | None = None
+    source_start: int | None = None
+    source_end: int | None = None
+    passage_start: int | None = None
+    passage_end: int | None = None
+    context_message_id: str | None = None
+    context_quote: str | None = None
+    trust: str = "user"
+    event_start: str | None = None
+    event_end: str | None = None
+    event_quote: str | None = None
     created_at: str
     updated_at: str
     zvec_id: str | None = None
@@ -116,6 +127,36 @@ class Note(BaseModel):
         if "is_invalidated" in data:
             data["is_invalidated"] = bool(data["is_invalidated"])
         return cls(**data)
+
+
+class NewNote(BaseModel):
+    """What a caller decides about a note that is about to be stored."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str
+    source_start: int | None = None
+    source_end: int | None = None
+    passage_start: int | None = None
+    passage_end: int | None = None
+    context_message_id: str | None = None
+    context_quote: str | None = None
+    context_description: str | None = None
+    keywords: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    note_type: str = "observation"
+    provenance: str = "organic"
+    trust: str = "user"
+    durability: str = "contextual"
+    emotional_weight: float = 0.5
+    importance: float = 0.0
+    confidence: float = 0.8
+    is_buffered: bool = True
+    correction_of: str | None = None
+    event_start: str | None = None
+    event_end: str | None = None
+    event_quote: str | None = None
+    zvec_id: str | None = None
 
 
 class Link(BaseModel):
@@ -198,6 +239,21 @@ class RetrievalResult(BaseModel):
     q_value_boost: float = 0.0
     agent_topic_penalty: float = 1.0
     source: str
+
+
+class MessageResult(BaseModel):
+    """A raw message found by search, exactly as it was written."""
+
+    message_id: str
+    created_at: str
+    trust: str
+    excerpt: str
+    is_excerpt: bool = False  # the message is longer than the excerpt
+    score: float
+    # What to read first: notes that corrected it, newest first, or else a later
+    # message that opens like a correction. The second is only a guess.
+    replaced_by: list[Note] = Field(default_factory=list)
+    followed_by: "MessageResult | None" = None
 
 
 class ReflectiveResult(BaseModel):

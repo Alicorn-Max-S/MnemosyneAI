@@ -18,8 +18,8 @@ from mnemosyne.dreamer.task_builder import (
     build_profile_request,
 )
 from mnemosyne.graph.magma import MAGMAGraph
-from mnemosyne.intelligence.reranker import ColBERTReranker
 from mnemosyne.models import Note
+from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.zvec_store import ZvecStore
 
@@ -52,7 +52,7 @@ class DreamerOrchestrator:
         zvec: ZvecStore,
         gemini_client: GeminiClient | ChatBatchClient,
         deriver: object,
-        colbert_reranker: ColBERTReranker | None = None,
+        note_writer: NoteWriter | None = None,
     ) -> None:
         """Initialize with all required dependencies.
 
@@ -62,7 +62,7 @@ class DreamerOrchestrator:
             zvec: Vector store for similarity search.
             gemini_client: Batch backend, the Gemini Batch API or a chat provider.
             deriver: Deriver API reference (reserved for future use).
-            colbert_reranker: Encodes new inference notes for reranking.
+            note_writer: Stores inferences. Built from the stores if not given.
         """
         self._db = db
         self._embedder = embedder
@@ -70,7 +70,9 @@ class DreamerOrchestrator:
         self._gemini = gemini_client
         self._deriver = deriver
         self._dedup = DedupProcessor(db)
-        self._processor = DreamerProcessor(db, embedder, zvec, colbert_reranker)
+        self._processor = DreamerProcessor(
+            db, note_writer or NoteWriter(db, embedder, zvec)
+        )
         self._graph = MAGMAGraph(db)
 
     async def run_cycle(self, peer_id: str) -> CycleResult:

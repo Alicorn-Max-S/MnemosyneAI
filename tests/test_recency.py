@@ -6,6 +6,7 @@ import pytest
 from mnemosyne.config import MMR_SIMILARITY_THRESHOLD, RECENCY_SIMILARITY_THRESHOLD
 from mnemosyne.dreamer.dedup import DedupProcessor
 from mnemosyne.models import Note, RetrievalResult
+from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.refinement.feedback import FeedbackProcessor
 from mnemosyne.refinement.qvalue import QValueTracker
 from mnemosyne.retrieval.fusion import prefer_newer
@@ -102,7 +103,7 @@ async def test_newest_goes_first_without_the_reranker(store):
 async def test_a_rating_counts_only_for_questions_like_the_rated_one(store, memories):
     embedder, zvec = FakeEmbedder(), FakeZvec()
     tracker = QValueTracker(store)
-    feedback = FeedbackProcessor(store, tracker, embedder, zvec)
+    feedback = FeedbackProcessor(store, tracker, NoteWriter(store, embedder, zvec))
     retriever = Retriever(
         store, zvec, embedder, qvalue_tracker=tracker, enable_antisycophancy=False
     )

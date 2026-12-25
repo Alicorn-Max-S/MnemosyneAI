@@ -12,6 +12,7 @@ from google.genai import types
 
 from mnemosyne.config import DREAMER_POLL_MAX_ERRORS
 from mnemosyne.dreamer import DreamerOrchestrator, GeminiBatchError, GeminiClient, GeminiError
+from mnemosyne.pipeline.note_writer import NoteWriter
 from tests.fakes import FakeColBERT, FakeEmbedder, FakeZvec
 
 
@@ -102,9 +103,10 @@ def gemini(server, monkeypatch) -> GeminiClient:
 
 def _orchestrator(store, backend) -> DreamerOrchestrator:
     """Wire an orchestrator to fakes."""
+    embedder, zvec = FakeEmbedder(), FakeZvec()
     return DreamerOrchestrator(
-        store, FakeEmbedder(), FakeZvec(), backend, deriver=None,
-        colbert_reranker=FakeColBERT(),
+        store, embedder, zvec, backend, deriver=None,
+        note_writer=NoteWriter(store, embedder, zvec, colbert_reranker=FakeColBERT()),
     )
 
 

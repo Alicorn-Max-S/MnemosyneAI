@@ -19,6 +19,7 @@ from mnemosyne.config import (
     QVALUE_POSITIVE_REWARD,
 )
 from mnemosyne.models import Note
+from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.refinement.feedback import FeedbackProcessor
 from mnemosyne.refinement.qvalue import QValueTracker
 
@@ -39,13 +40,15 @@ def mock_embedder():
 @pytest.fixture
 def mock_zvec():
     """Vector store mock recording inserts."""
-    return MagicMock()
+    zvec = MagicMock()
+    zvec.fetch.return_value = {}
+    return zvec
 
 
 @pytest.fixture
 def processor(store, mock_embedder, mock_zvec):
     """FeedbackProcessor on the real SQLite store with mocked vector path."""
-    return FeedbackProcessor(store, QValueTracker(store), mock_embedder, mock_zvec)
+    return FeedbackProcessor(store, QValueTracker(store), NoteWriter(store, mock_embedder, mock_zvec))
 
 
 async def _peer_session_notes(store, name, count=3):
@@ -241,9 +244,9 @@ class TestCorrection:
             peer.id, session.id, notes[0].id, "corrected content"
         )
 
-        mock_embedder.embed_document.assert_called_once_with("corrected content")
-        mock_zvec.insert.assert_called_once()
-        inserted_id = mock_zvec.insert.call_args[0][0]
+        mock_embedder.embed_documents.assert_called_once_with(["corrected content"])
+        mock_zvec.insert_batch.assert_called_once()
+        (inserted_id, _), = mock_zvec.insert_batch.call_args[0][0]
         assert inserted_id == replacement.id
         assert replacement.zvec_id == replacement.id
 
@@ -252,7 +255,7 @@ class TestCorrection:
         self, store, processor, mock_zvec
     ):
         """A vector-store failure must not lose the user's correction."""
-        mock_zvec.insert.side_effect = Exception("zvec down")
+        mock_zvec.insert_batch.side_effect = Exception("zvec down")
         peer, session, notes = await _peer_session_notes(store, "quinn", count=1)
 
         replacement = await processor.record_correction(

@@ -1,6 +1,5 @@
 """Handlers: task-type callbacks wired into the Worker."""
 
-import asyncio
 import logging
 import time
 
@@ -13,12 +12,11 @@ from mnemosyne.config import (
     PROVENANCE_WEIGHTS,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
-from mnemosyne.intelligence.tokens import store_note_tokens
-from mnemosyne.models import TaskItem
-from mnemosyne.pipeline.deriver import Deriver
+from mnemosyne.models import Message, NewNote, Note, TaskItem
+from mnemosyne.pipeline.deriver import Deriver, SplitDeriver, VerbatimDeriver
+from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.retrieval.scorer import compute_importance
-from mnemosyne.vectors.embedder import Embedder
-from mnemosyne.vectors.zvec_store import ZvecStore
+from mnemosyne.utils.text import find_exact, wording
 
 logger = logging.getLogger(__name__)
 
@@ -61,111 +59,109 @@ def _clean_metadata(note: dict) -> dict:
     }
 
 
+def _new_note(scored: dict, message: Message) -> NewNote:
+    """Turn a scored note into one to store, with its place in the message if exact."""
+    metadata = _clean_metadata(scored)
+    start, end = find_exact(message.content, scored["text"]) or (None, None)
+    return NewNote(
+        content=scored["text"],
+        source_start=start,
+        source_end=end,
+        importance=compute_importance(metadata["emotional_weight"]),
+        **metadata,
+    )
+
+
+def _may_redo(existing: list[Note], earlier_ids: set[str]) -> bool:
+    """Whether a message may be extracted again without undoing the user's changes.
+
+    An earlier note that was corrected or deleted says that something in the
+    message is wrong, but not which words. So the message keeps its other notes.
+    """
+    live = {note.id for note in existing if not note.is_invalidated}
+    return earlier_ids <= live
+
+
 async def handle_derive(
     task: TaskItem,
     db: SQLiteStore,
-    deriver: Deriver,
-    embedder: Embedder,
-    zvec: ZvecStore,
-    linker=None,
-    colbert_reranker=None,
-    magma_graph=None,
+    deriver: Deriver | SplitDeriver | VerbatimDeriver,
+    note_writer: NoteWriter,
 ) -> None:
-    """Extract, score, embed, and persist notes from a user message.
+    """Extract and score notes from a user message, then store and index them.
 
-    Reads message data from task.payload, runs the Deriver extract/score
-    pipeline, embeds each scored note, and writes to SQLite + Zvec.
-    If a linker is provided, generates semantic links for each new note.
-    If colbert_reranker is provided, pre-computes token embeddings for ColBERT.
-    If magma_graph is provided, extracts entities for the MAGMA graph.
+    Both LLM calls come first, and a message's notes are stored together, so a
+    note that is there proves that an earlier attempt got that far. Then only
+    the indexing is finished.
+
+    A task with `earlier_note_ids` extracts a message again. Those are the notes
+    it had when the task was queued. Ones in the exact words stay, and the others
+    are invalidated in the transaction that stores their replacements.
 
     Raises:
         DeriverError: If extraction or scoring fails. Nothing has been stored at
             that point, so the worker can safely retry the task.
     """
-    payload = task.payload
-    message_id = payload["message_id"]
-    session_id = payload["session_id"]
-    peer_id = payload["peer_id"]
-    content = payload["content"]
-    preceding_turns = payload["preceding_turns"]
+    message_id = task.payload["message_id"]
+    earlier_ids = set(task.payload.get("earlier_note_ids", ()))
 
-    t0 = time.monotonic()
-
-    # Extract atomic facts
-    notes = await deriver.extract(content, preceding_turns)
-    t_extract = time.monotonic()
-    if not notes:
-        logger.info(
-            "Task %s: extraction returned 0 notes (%.3fs)",
-            task.id, t_extract - t0,
-        )
+    existing = await db.get_notes_from_message(message_id)
+    saved = [note for note in existing if note.id not in earlier_ids]
+    if saved:
+        logger.info("Task %s: message already has notes, finishing their index", task.id)
+        await note_writer.index(saved)
+        return
+    if not _may_redo(existing, earlier_ids):
+        logger.info("Task %s: an earlier note was corrected, message left as it is", task.id)
         return
 
-    # Score extracted notes
-    scored_notes = await deriver.score(notes)
+    t0 = time.monotonic()
+    extracted = await deriver.extract(
+        task.payload["content"], task.payload["preceding_turns"]
+    )
+    t_extract = time.monotonic()
+    scored = await deriver.score(extracted) if extracted else []
     t_score = time.monotonic()
 
-    # Batch-embed all texts at once (faster per-text than individual calls)
-    texts = [note["text"] for note in scored_notes]
-    embeddings = await asyncio.to_thread(embedder.embed_documents, texts)
-
-    # Create notes in SQLite and collect Zvec items
-    zvec_items: list[tuple[str, list[float]]] = []
-    note_objs: list[tuple] = []
-    created = 0
-    for note, embedding in zip(scored_notes, embeddings):
-        metadata = _clean_metadata(note)
-        note_obj = await db.create_note(
-            peer_id,
-            content=note["text"],
-            session_id=session_id,
-            source_message_id=message_id,
-            note_type="observation",
-            importance=compute_importance(metadata["emotional_weight"]),
-            is_buffered=True,
-            **metadata,
-        )
-        zvec_items.append((note_obj.id, embedding))
-        note_objs.append((note_obj, embedding))
-        created += 1
-
-    # Batch insert to Zvec (single HNSW optimize instead of per-note)
-    if zvec_items:
-        try:
-            await asyncio.to_thread(zvec.insert_batch, zvec_items)
-            for note_id, _ in zvec_items:
-                await db.update_note(note_id, zvec_id=note_id)
-        except Exception:
-            logger.warning(
-                "Zvec batch insert failed for %d notes, skipping vector index",
-                len(zvec_items),
+    notes: list[Note] = []
+    async with db.transaction():
+        message = await db.get_message(message_id)
+        if message is None:
+            raise ValueError(f"Message {message_id} does not exist")
+        items = [_new_note(note, message) for note in scored]
+        if earlier_ids:
+            # The user may have corrected or deleted one during the LLM calls.
+            existing = await db.get_notes_from_message(message_id)
+            if not _may_redo(existing, earlier_ids):
+                logger.info("Task %s: an earlier note was corrected meanwhile", task.id)
+                return
+            kept = {wording(n.content) for n in existing if n.source_start is not None}
+            items = [item for item in items if wording(item.content) not in kept]
+            await db.replace_rewritten(
+                [note.id for note in existing if note.source_start is None]
             )
+        if items:
+            notes = await note_writer.store(
+                task.payload["peer_id"], items,
+                session_id=task.payload["session_id"], source_message_id=message_id,
+            )
+    await note_writer.index(notes)
 
-    # Generate semantic links for each new note
-    if linker is not None:
-        for note_obj, embedding in note_objs:
-            try:
-                await linker.generate_links(note_obj, embedding)
-            except Exception:
-                logger.warning("Link generation failed for note %s", note_obj.id)
-
-    # Pre-compute ColBERT token embeddings
-    await store_note_tokens(db, colbert_reranker, [note_obj for note_obj, _ in note_objs])
-
-    # Extract entities for MAGMA graph
-    if magma_graph is not None:
-        for note_obj, _ in note_objs:
-            try:
-                entities = magma_graph.extract_entities(note_obj.content)
-                if entities:
-                    await magma_graph.add_note_entities(note_obj, entities)
-            except Exception:
-                logger.warning("Entity extraction failed for note %s", note_obj.id)
-
-    t_persist = time.monotonic()
     logger.info(
         "Task %s: created %d notes (extract=%.3fs, score=%.3fs, persist=%.3fs)",
-        task.id, created,
-        t_extract - t0, t_score - t_extract, t_persist - t_score,
+        task.id, len(notes),
+        t_extract - t0, t_score - t_extract, time.monotonic() - t_score,
     )
+
+
+async def handle_index_notes(
+    task: TaskItem, db: SQLiteStore, note_writer: NoteWriter
+) -> None:
+    """Give stored notes the vectors, tokens, links and entities they lack.
+
+    Raises:
+        RuntimeError: If their vectors could not be stored, so that it is retried.
+    """
+    notes = await db.get_notes_by_ids(task.payload["note_ids"])
+    if not await note_writer.index(list(notes.values())):
+        raise RuntimeError("Storing note vectors failed")

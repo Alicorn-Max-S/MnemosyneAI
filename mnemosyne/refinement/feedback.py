@@ -1,6 +1,5 @@
 """User feedback ingestion — explicit signals, implicit signals, and corrections."""
 
-import asyncio
 import logging
 
 from mnemosyne.config import (
@@ -21,13 +20,10 @@ from mnemosyne.config import (
     QVALUE_POSITIVE_REWARD,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
-from mnemosyne.intelligence.reranker import ColBERTReranker
-from mnemosyne.intelligence.tokens import store_note_tokens
-from mnemosyne.models import FeedbackEvent, Note
+from mnemosyne.models import FeedbackEvent, NewNote, Note
+from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.refinement.qvalue import QValueTracker
 from mnemosyne.retrieval.scorer import compute_importance
-from mnemosyne.vectors.embedder import Embedder
-from mnemosyne.vectors.zvec_store import ZvecStore
 
 logger = logging.getLogger(__name__)
 
@@ -45,20 +41,12 @@ class FeedbackProcessor:
         self,
         db: SQLiteStore,
         qvalue_tracker: QValueTracker,
-        embedder: Embedder,
-        zvec: ZvecStore,
-        colbert_reranker: ColBERTReranker | None = None,
+        note_writer: NoteWriter,
     ) -> None:
-        """Initialize with store, Q-value tracker, embedder, and vector store.
-
-        With a `colbert_reranker`, corrections are encoded for reranking as they
-        are written.
-        """
+        """Initialize with store, Q-value tracker, and the writer for corrections."""
         self._db = db
         self._qvalue = qvalue_tracker
-        self._embedder = embedder
-        self._zvec = zvec
-        self._reranker = colbert_reranker
+        self._writer = note_writer
 
     # ── Explicit and implicit signals ───────────────────────────────
 
@@ -168,10 +156,8 @@ class FeedbackProcessor:
                 raise ValueError(f"Cannot correct unknown note {note_id!r}")
 
             # The user's statement always wins.
-            replacement = await self._db.create_note(
-                peer_id=peer_id,
+            replacement, = await self._writer.store(peer_id, [NewNote(
                 content=correction_text,
-                session_id=session_id,
                 note_type=old_note.note_type,
                 provenance=FEEDBACK_REPLACEMENT_PROVENANCE,
                 durability=old_note.durability,
@@ -181,7 +167,7 @@ class FeedbackProcessor:
                 ),
                 confidence=FEEDBACK_REPLACEMENT_CONFIDENCE,
                 correction_of=note_id,
-            )
+            )], session_id=session_id)
             await self._db.update_note(
                 note_id, confidence=FEEDBACK_CORRECTION_CONFIDENCE
             )
@@ -195,22 +181,9 @@ class FeedbackProcessor:
                 correction_text=correction_text,
             )
 
-        # 2. Embed and store in Zvec. Best-effort: a vector-store failure must
-        #    not lose the correction, which is already durable in SQLite + FTS5.
-        try:
-            embedding = await asyncio.to_thread(
-                self._embedder.embed_document, correction_text
-            )
-            await asyncio.to_thread(self._zvec.insert, replacement.id, embedding)
-            replacement = await self._db.update_note(
-                replacement.id, zvec_id=replacement.id
-            )
-        except Exception:
-            logger.warning(
-                "Failed to embed correction note %s; it remains searchable via FTS5",
-                replacement.id,
-            )
-        await store_note_tokens(self._db, self._reranker, [replacement])
+        # 2. Vectors, tokens, links and entities. Slow, so outside the transaction.
+        await self._writer.index([replacement])
+        replacement = await self._db.get_note(replacement.id) or replacement
 
         logger.info("Corrected note %s -> replacement %s", note_id, replacement.id)
         return replacement

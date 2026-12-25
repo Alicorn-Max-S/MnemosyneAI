@@ -65,7 +65,10 @@ class TestIntake:
         await ingest_message(session.id, peer.id, "user", "test content", db=store)
         task = await store.dequeue_task("derive")
 
-        required_keys = {"message_id", "session_id", "peer_id", "content", "preceding_turns"}
+        required_keys = {
+            "message_id", "session_id", "peer_id", "content", "preceding_turns",
+            "created_at", "timezone",
+        }
         assert required_keys == set(task.payload.keys())
         assert task.payload["session_id"] == session.id
         assert task.payload["peer_id"] == peer.id

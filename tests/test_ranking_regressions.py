@@ -13,6 +13,7 @@ from mnemosyne.config import (
 from mnemosyne.dreamer.dedup import DedupProcessor
 from mnemosyne.intelligence.reranker import ColBERTReranker
 from mnemosyne.intelligence.tokens import store_note_tokens
+from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.refinement import create_feedback_processor
 from mnemosyne.refinement.qvalue import QValueTracker
 from mnemosyne.retrieval.retriever import Retriever
@@ -38,7 +39,8 @@ class _System:
         self.colbert = colbert
         tracker = QValueTracker(store)
         self.feedback = create_feedback_processor(
-            store, tracker, self.embedder, self.zvec, colbert_reranker=colbert
+            store, tracker,
+            NoteWriter(store, self.embedder, self.zvec, colbert_reranker=colbert),
         )
         self.retriever = Retriever(
             store, self.zvec, self.embedder,

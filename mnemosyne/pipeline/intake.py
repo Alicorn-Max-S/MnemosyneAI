@@ -1,11 +1,21 @@
-"""Intake: fast-path message write and derive-task enqueue."""
+"""Intake: fast-path message write and task enqueue."""
 
 import logging
 
-from mnemosyne.config import DERIVE_MAX_ATTEMPTS
+from mnemosyne.config import (
+    DERIVE_MAX_ATTEMPTS,
+    TASK_DERIVE,
+    TASK_DERIVE_VERBATIM,
+    TASK_INDEX_MESSAGE,
+    TASK_RETRY_DELAYS,
+    TRUST_EXTERNAL,
+)
 from mnemosyne.db.sqlite_store import SQLiteStore
 
 logger = logging.getLogger(__name__)
+
+# Indexing is local. A model that cannot load now may load after a while.
+_INDEX_MAX_ATTEMPTS = len(TASK_RETRY_DELAYS) + 1
 
 
 async def ingest_message(
@@ -14,33 +24,51 @@ async def ingest_message(
     role: str,
     content: str,
     db: SQLiteStore,
+    *,
+    derive: bool = True,
+    verbatim: bool = False,
+    created_at: str | None = None,
+    timezone: str | None = None,
+    trust: str | None = None,
 ) -> str:
-    """Write a message and enqueue a derive task for user messages.
+    """Store a message and, for a user message, the tasks that process it.
+
+    Both are saved together, so a stored message never misses its tasks. External
+    text is searchable but never becomes a note. `derive=False` makes no notes
+    either. With `verbatim` the message becomes one note without an LLM.
 
     Returns the message ID.
     """
-    message = await db.add_message(session_id, peer_id, role, content)
-    logger.info("Ingested message %s (role=%s)", message.id, role)
-
-    if role == "user":
-        preceding = await db.get_recent_context(session_id, n_turns=3)
-        # Filter out the just-written message — we want preceding turns only
-        preceding_turns = [
-            {"id": m.id, "role": m.role, "content": m.content}
-            for m in preceding
-            if m.id != message.id
-        ]
-        await db.enqueue_task(
-            "derive",
-            payload={
-                "message_id": message.id,
-                "session_id": session_id,
-                "peer_id": peer_id,
-                "content": content,
-                "preceding_turns": preceding_turns,
-            },
-            max_attempts=DERIVE_MAX_ATTEMPTS,
+    async with db.transaction():
+        message = await db.add_message(
+            session_id, peer_id, role, content,
+            metadata={"timezone": timezone} if timezone else None,
+            created_at=created_at, trust=trust,
         )
-        logger.info("Enqueued derive task for message %s", message.id)
-
+        if role == "user":
+            if derive and message.trust != TRUST_EXTERNAL:
+                preceding = [] if verbatim else await db.get_recent_context(session_id, n_turns=3)
+                await db.enqueue_task(
+                    TASK_DERIVE_VERBATIM if verbatim else TASK_DERIVE,
+                    payload={
+                        "message_id": message.id,
+                        "session_id": session_id,
+                        "peer_id": peer_id,
+                        "content": content,
+                        "created_at": message.created_at,
+                        "timezone": timezone,
+                        # The message itself is the last of them.
+                        "preceding_turns": [
+                            {"id": m.id, "role": m.role, "content": m.content}
+                            for m in preceding if m.id != message.id
+                        ],
+                    },
+                    max_attempts=DERIVE_MAX_ATTEMPTS,
+                )
+            await db.enqueue_task(
+                TASK_INDEX_MESSAGE,
+                payload={"message_id": message.id},
+                max_attempts=_INDEX_MAX_ATTEMPTS,
+            )
+    logger.info("Ingested message %s (role=%s)", message.id, role)
     return message.id

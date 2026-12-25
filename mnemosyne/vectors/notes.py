@@ -2,6 +2,7 @@
 
 import asyncio
 
+from mnemosyne.config import WHEN_VECTOR_SUFFIX
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import Note
 from mnemosyne.vectors.embedder import Embedder
@@ -26,34 +27,45 @@ def note_vectors(
     return vectors
 
 
+def when_vector_id(note_id: str) -> str:
+    """Return the ID of a note's second vector, for its "when it matters" line."""
+    return f"{note_id}{WHEN_VECTOR_SUFFIX}"
+
+
 async def search_live_notes(
     db: SQLiteStore,
     zvec: ZvecStore,
     query_embedding: list[float],
     peer_id: str,
     limit: int,
+    text_only: bool = False,
 ) -> list[tuple[Note, float]]:
     """Return the peer's nearest notes that are not invalidated, best first.
+
+    A note counts with the better of its two vectors. With `text_only` just its
+    text counts, which is how notes are compared with each other: two unrelated
+    notes that matter in the same situation have lines that look alike.
 
     Zvec knows neither peers nor corrections, so notes that cannot be shown take
     places in its answer. It is asked for more until `limit` are left or it has
     nothing further to give.
     """
-    top_k, seen = limit, 0
-    found: list[tuple[Note, float]] = []
+    top_k, seen = limit * 2, 0
     while True:
         hits = await asyncio.to_thread(zvec.search, query_embedding, top_k)
-        if len(hits) <= seen:
-            return found
-        notes = await db.get_notes_by_ids([hit["id"] for hit in hits])
-        live = [
-            (note, hit["score"])
-            for hit in hits
-            if (note := notes.get(hit["id"])) is not None
+        scores: dict[str, float] = {}
+        for hit in hits:
+            note_id = hit["id"].removesuffix(WHEN_VECTOR_SUFFIX)
+            if not (text_only and note_id != hit["id"]):
+                scores.setdefault(note_id, hit["score"])  # best first
+        notes = await db.get_notes_by_ids(list(scores))
+        found = [
+            (note, score)
+            for note_id, score in scores.items()
+            if (note := notes.get(note_id)) is not None
             and note.peer_id == peer_id
             and not note.is_invalidated
-        ]
-        found = live[:limit]
-        if len(found) == limit or len(hits) < top_k:
+        ][:limit]
+        if len(found) == limit or len(hits) < top_k or len(hits) <= seen:
             return found
         seen, top_k = len(hits), top_k * 4

@@ -1,5 +1,6 @@
 """Upgrading databases that earlier versions of Mnemosyne wrote."""
 
+import json
 import os
 import shutil
 import sqlite3
@@ -232,3 +233,122 @@ async def test_old_backups_are_deleted(old):
     await (await _open(old)).close()
     assert not backup.exists()
     assert unrelated.exists()
+
+
+# ── Version 3 ───────────────────────────────────────────────────────
+
+
+def _add_message(path: Path, message_id: str, text: str, *notes: str, role: str = "user") -> None:
+    """Add a message from May with notes that version 1 wrote a day later."""
+    with closing(sqlite3.connect(path)) as db:
+        (peer,), = db.execute("SELECT id FROM peers WHERE name = 'me'")
+        (session,), = db.execute("SELECT id FROM sessions ORDER BY id LIMIT 1")
+        db.execute(
+            """INSERT INTO messages (id, session_id, peer_id, role, content, created_at)
+               VALUES (?, ?, ?, ?, ?, '2026-05-01T08:00:00.000Z')""",
+            (message_id, session, peer, role, text),
+        )
+        for i, note in enumerate(notes):
+            db.execute(
+                """INSERT INTO notes (id, peer_id, session_id, source_message_id, content,
+                                      created_at, zvec_id)
+                   VALUES (?, ?, ?, ?, ?, '2026-05-02T09:00:00.000Z', 'x')""",
+                (f"{message_id}-{i}", peer, session, message_id, note),
+            )
+        db.commit()
+
+
+def _tasks(path: Path, task_type: str) -> list[dict]:
+    """Return the payloads of the pending tasks of one type."""
+    return [json.loads(raw) for (raw,) in _query(
+        path, f"SELECT payload FROM task_queue WHERE task_type = '{task_type}' ORDER BY rowid"
+    )]
+
+
+async def _upgrade(path: Path) -> None:
+    await (await _open(path)).close()
+
+
+async def test_notes_get_their_place_and_time_in_the_message(old):
+    text = "Hi! I moved to Oslo."
+    _add_message(old, "exact", text, text, "I moved to Oslo")
+    await _upgrade(old)
+    assert _query(old, """SELECT source_start, source_end, created_at, trust, is_invalidated
+                          FROM notes WHERE source_message_id = 'exact' ORDER BY id""") == [
+        (0, len(text), "2026-05-01T08:00:00.000Z", "user", 0),
+        (4, 19, "2026-05-01T08:00:00.000Z", "user", 0),
+    ]
+    assert not [t for t in _tasks(old, "derive") if t["message_id"] == "exact"]
+    # Notes without a message are left as they are.
+    assert _query(old, """SELECT DISTINCT trust, source_start FROM notes
+                          WHERE source_message_id IS NULL ORDER BY trust""") == [
+        ("agent", None), ("user", None),
+    ]
+
+
+async def test_a_rewritten_note_stays_until_its_message_is_extracted_again(old):
+    _add_message(old, "m1", "Where do you live?", role="assistant")
+    _add_message(old, "m2", "hold on")
+    _add_message(old, "m3", "In which city, I mean", role="assistant")
+    _add_message(old, "m4", "Oslo, with a cat", "User lives in Oslo", "a cat")
+    _add_message(old, "m5", "a later turn")
+    await _upgrade(old)
+    (task,) = [t for t in _tasks(old, "derive") if t["message_id"] == "m4"]
+    assert task["earlier_note_ids"] == ["m4-0", "m4-1"]
+    assert [t["content"] for t in task["preceding_turns"]] == ["hold on", "In which city, I mean"]
+    assert task["content"] == "Oslo, with a cat"
+    assert task.keys() >= {"session_id", "peer_id"}
+    assert _query(old, "SELECT is_invalidated, source_start FROM notes WHERE id LIKE 'm4-%'") == [
+        (0, None), (0, 11),
+    ]
+
+
+async def test_a_message_with_a_corrected_note_is_never_queued(old):
+    _add_message(old, "m", "Berlin, at Acme", "User lives in Berlin", "User works at Acme")
+    _execute(old, "UPDATE notes SET is_invalidated = 1, invalidated_by = 'z' WHERE id = 'm-0'")
+    await _upgrade(old)
+    assert not [t for t in _tasks(old, "derive") if t["message_id"] == "m"]
+    assert _query(old, "SELECT is_invalidated FROM notes WHERE id = 'm-1'") == [(0,)]
+
+
+async def test_an_unfinished_task_is_not_doubled(old):
+    _add_message(old, "m", "Oslo, with a cat", "User lives in Oslo")
+    _execute(old, """INSERT INTO task_queue (id, task_type, payload, status)
+                     VALUES ('t', 'derive', '{"message_id": "m"}', 'processing')""")
+    await _upgrade(old)
+    assert [t for t in _tasks(old, "derive") if t["message_id"] == "m"] == [
+        {"message_id": "m", "earlier_note_ids": ["m-0"]}
+    ]
+
+
+async def test_old_messages_are_searchable_at_once_and_queued_for_vectors(old):
+    _add_message(old, "said", "The walrus sleeps")
+    _add_message(old, "reply", "Every walrus does", role="assistant")
+    store = await _open(old)
+    peer = (await store.list_peers())[0]
+    assert [m.id for m, _ in await store.search_messages('"walrus"', peer.id, 5)] == ["said"]
+    assert (await store.get_message("reply")).trust == "agent"
+    await store.close()
+    queued = {t["message_id"] for t in _tasks(old, "index_message")}
+    assert "said" in queued and "reply" not in queued
+    live = {i for (i,) in _query(old, """SELECT id FROM notes WHERE is_invalidated = 0
+                                         AND source_message_id IS NULL""")}
+    assert {i for t in _tasks(old, "index_notes") for i in t["note_ids"]} == live
+    assert _query(old, "SELECT DISTINCT priority FROM task_queue WHERE task_type LIKE 'index%'") == [
+        (-1,)
+    ]
+
+
+async def test_a_backup_cut_off_by_a_crash_is_deleted_too(old):
+    leftover = Path(f"{backup_path(str(old), 1)}.partial")
+    leftover.write_text("every memory")
+    too_old = time.time() - (MIGRATION_BACKUP_DAYS + 1) * 86400
+    _execute(old, "UPDATE config SET value = value")
+    await _upgrade(old)
+    assert not leftover.exists()  # overwritten by the next backup of that version
+    leftover.write_text("every memory")
+    await _upgrade(old)
+    assert leftover.exists()
+    os.utime(leftover, (too_old, too_old))
+    await _upgrade(old)
+    assert not leftover.exists()

@@ -94,6 +94,11 @@ nav button[aria-current=page] { color: var(--accent); border-top-color: var(--ac
     </form>
     <div class="msg" role="status"></div>
     <div class="list"></div>
+    <div id="from-messages" hidden>
+      <h2>From your messages</h2>
+      <div class="meta">Your own words, exactly as you wrote them.</div>
+      <div id="message-list"></div>
+    </div>
   </section>
 
   <section id="notes" hidden>
@@ -249,6 +254,23 @@ function noteCard(note, hit) {
   return card;
 }
 
+// One found message, with whatever corrects it directly above.
+function messageCards(m, label) {
+  const day = iso => new Date(iso).toLocaleDateString([], { dateStyle: "medium" });
+  const bits = [new Date(m.created_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })];
+  if (label) bits.unshift(label);
+  if (m.trust === "external") bits.push("pasted text");
+  if (m.is_excerpt) bits.push("part of a longer message");
+  if (m.replaced_by.length) bits.push("corrected on " + day(m.replaced_by[0].created_at));
+  const card = (text, meta) => el("article", { className: "note" },
+    el("p", { textContent: text }), el("div", { className: "meta", textContent: meta }));
+  return [
+    ...(m.followed_by ? messageCards(m.followed_by, "You said afterwards") : []),
+    ...m.replaced_by.map(n => card(n.content, "Your correction · " + day(n.created_at))),
+    card(m.excerpt, bits.join(" · ")),
+  ];
+}
+
 function onSubmit(tab, handler) {
   $(`#${tab} form`).addEventListener("submit", async e => {
     e.preventDefault();
@@ -264,7 +286,8 @@ onSubmit("remember", async () => {
   if (!text) return;
   $("#remember .list").replaceChildren();
   say("remember", "Working on it…");
-  const { message_id } = await call("/remember", { text, verbatim: $("#verbatim").checked });
+  const { message_id } = await call("/remember", { text, verbatim: $("#verbatim").checked,
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
   $("#text").value = "";
   for (let i = 0; i < 180; i++) {
     const out = await call("/remember/" + message_id);
@@ -294,13 +317,17 @@ onSubmit("recall", async () => {
   if (!query) return;
   $("#query").blur();
   $("#recall .list").replaceChildren();
+  $("#from-messages").hidden = true;
   say("recall", "Searching…");
   const out = await call("/recall", { query });
   const n = out.results.length;
   const how = out.is_complex ? `complex question, ${out.iterations} ${out.iterations === 1 ? "pass" : "passes"}` : "simple question";
   say("recall", n ? `${n} ${n === 1 ? "memory" : "memories"} in ${(out.latency_ms / 1000).toFixed(1)} s (${how})`
+    : out.messages.length ? "No memories found, but your messages mention it."
     : "Nothing found. Save a few memories first, then ask about them.");
   $("#recall .list").replaceChildren(...out.results.map(r => noteCard(r.note, { ...r, query })));
+  $("#message-list").replaceChildren(...out.messages.flatMap(m => messageCards(m)));
+  $("#from-messages").hidden = !out.messages.length;
 });
 
 async function loadNotes() {

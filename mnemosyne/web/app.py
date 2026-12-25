@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
@@ -33,7 +34,7 @@ from mnemosyne.config import (
 from mnemosyne.llm import CHOOSABLE_PROVIDERS, JobChoice, LLMSettings
 from mnemosyne.llm.catalog import check_model, list_models
 from mnemosyne.llm.settings import provider_for_job
-from mnemosyne.models import Note
+from mnemosyne.models import MessageResult, Note
 from mnemosyne.pipeline.deriver import DeriverAPIError, DeriverError
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.web.dreams import DreamRunner
@@ -48,6 +49,7 @@ class RememberRequest(BaseModel):
 
     text: str = Field(min_length=1, max_length=WEB_MAX_TEXT_CHARS)
     verbatim: bool = False
+    timezone: str | None = Field(default=None, max_length=100)
 
 
 class RecallRequest(BaseModel):
@@ -107,6 +109,24 @@ def _note_json(note: Note) -> dict:
             "q_value", "is_invalidated", "created_at",
         }
     )
+
+
+def _message_json(result: MessageResult) -> dict:
+    """Return the fields of a found message that the page shows."""
+    return {
+        **result.model_dump(exclude={"score", "replaced_by", "followed_by"}),
+        "replaced_by": [_note_json(n) for n in result.replaced_by],
+        "followed_by": result.followed_by and _message_json(result.followed_by),
+    }
+
+
+def _known_timezone(name: str | None) -> str | None:
+    """Return a timezone name if this system knows it. A bad one loses no message."""
+    try:
+        return name and ZoneInfo(name).key
+    except (ValueError, OSError, ZoneInfoNotFoundError):
+        logger.warning("Ignoring an unknown timezone from the browser")
+        return None
 
 
 async def _run_worker(worker) -> None:
@@ -178,7 +198,7 @@ def create_app(
         finally:
             daily.cancel()
             await dreams.stop()
-            # Let the task in hand finish: a claimed task is never re-queued.
+            # Let the task in hand finish. If it cannot, the next start takes it up.
             worker.stop()
             with suppress(TimeoutError):
                 await asyncio.wait_for(task, WEB_SHUTDOWN_GRACE_SECONDS)
@@ -237,6 +257,7 @@ def create_app(
         message_id = await state.api.submit_message(
             state.session_id, state.peer_id, text,
             verbatim=body.verbatim or not state.api.can_extract,
+            timezone=_known_timezone(body.timezone),
         )
         return {"message_id": message_id}
 
@@ -266,6 +287,13 @@ def create_app(
         outcome = await state.api.retrieve_reflective(
             body.query, state.peer_id, limit=body.limit
         )
+        try:
+            messages = await state.api.search_messages(
+                body.query, state.peer_id, exclude=[r.note for r in outcome.results]
+            )
+        except Exception:
+            logger.exception("Message search failed, returning notes only")
+            messages = []
         return {
             "is_complex": outcome.is_complex,
             "iterations": outcome.iterations,
@@ -279,6 +307,7 @@ def create_app(
                 }
                 for r in outcome.results
             ],
+            "messages": [_message_json(m) for m in messages],
         }
 
     @router.post("/feedback")

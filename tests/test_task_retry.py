@@ -38,8 +38,8 @@ async def _ingest(store, deriver: Deriver):
 
 
 async def _only_task(store) -> dict:
-    """Return the single row of the task queue."""
-    cursor = await store._db.execute("SELECT * FROM task_queue")
+    """Return the single derive task."""
+    cursor = await store._db.execute("SELECT * FROM task_queue WHERE task_type = 'derive'")
     rows = await cursor.fetchall()
     assert len(rows) == 1
     return dict(rows[0])

@@ -1,6 +1,5 @@
 """Processes Dreamer batch results back into SQLite and Zvec stores."""
 
-import asyncio
 import logging
 import sqlite3
 
@@ -11,13 +10,12 @@ from mnemosyne.config import (
     LINK_TYPES,
     NOTE_TYPE_INFERENCE,
     PROVENANCE_INFERRED,
+    TRUST_AGENT,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
-from mnemosyne.intelligence.reranker import ColBERTReranker
-from mnemosyne.intelligence.tokens import store_note_tokens
+from mnemosyne.models import NewNote
+from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.retrieval.scorer import compute_importance
-from mnemosyne.vectors.embedder import Embedder
-from mnemosyne.vectors.zvec_store import ZvecStore
 
 logger = logging.getLogger(__name__)
 
@@ -37,22 +35,10 @@ class DreamerProcessor:
     raised. Return values reflect partial success counts.
     """
 
-    def __init__(
-        self,
-        db: SQLiteStore,
-        embedder: Embedder,
-        zvec: ZvecStore,
-        colbert_reranker: ColBERTReranker | None = None,
-    ) -> None:
-        """Initialize with database, embedder, and vector store references.
-
-        With a `colbert_reranker`, inference notes are encoded for reranking as
-        they are written.
-        """
+    def __init__(self, db: SQLiteStore, note_writer: NoteWriter) -> None:
+        """Initialize with the database and the writer for inferences."""
         self._db = db
-        self._embedder = embedder
-        self._zvec = zvec
-        self._reranker = colbert_reranker
+        self._writer = note_writer
 
     async def process_links(self, results: list[dict]) -> int:
         """Parse link generation results and create links in SQLite.
@@ -138,42 +124,29 @@ class DreamerProcessor:
                     ]
                     occasions = await self._db.count_occasions(supporting_ids)
 
-                    # Create inference note
-                    note = await self._db.create_note(
-                        peer_id=peer_id,
-                        content=content,
-                        keywords=keywords,
-                        note_type=NOTE_TYPE_INFERENCE,
-                        provenance=PROVENANCE_INFERRED,
-                        durability=DURABILITY_CONTEXTUAL,
-                        importance=compute_importance(DEFAULT_EMOTIONAL_WEIGHT, occasions),
-                        confidence=DEFAULT_CONFIDENCE_INFERENCE,
-                        is_buffered=False,
-                    )
-
-                    # Embed and store in Zvec
-                    embedding = await asyncio.to_thread(
-                        self._embedder.embed_document, content
-                    )
-                    await asyncio.to_thread(
-                        self._zvec.insert, note.id, embedding
-                    )
-
-                    await store_note_tokens(self._db, self._reranker, [note])
-
-                    # Create derived_from links to supporting notes
-                    for supporting_id in supporting_ids:
-                        try:
-                            await self._db.create_link(
-                                source_note_id=note.id,
-                                target_note_id=supporting_id,
-                                link_type="derived_from",
-                            )
-                        except Exception:
-                            logger.debug(
-                                "Failed to create derived_from link to %s",
-                                supporting_id,
-                            )
+                    # An inference is never stored without its evidence.
+                    async with self._db.transaction():
+                        note, = await self._writer.store(peer_id, [NewNote(
+                            content=content,
+                            keywords=keywords,
+                            note_type=NOTE_TYPE_INFERENCE,
+                            provenance=PROVENANCE_INFERRED,
+                            trust=TRUST_AGENT,
+                            durability=DURABILITY_CONTEXTUAL,
+                            importance=compute_importance(DEFAULT_EMOTIONAL_WEIGHT, occasions),
+                            confidence=DEFAULT_CONFIDENCE_INFERENCE,
+                            is_buffered=False,
+                        )])
+                        for supporting_id in supporting_ids:
+                            try:
+                                await self._db.create_link(
+                                    source_note_id=note.id,
+                                    target_note_id=supporting_id,
+                                    link_type="derived_from",
+                                )
+                            except sqlite3.IntegrityError:
+                                logger.debug("No derived_from link to %s", supporting_id)
+                    await self._writer.index([note])
 
                     count += 1
                 except Exception:

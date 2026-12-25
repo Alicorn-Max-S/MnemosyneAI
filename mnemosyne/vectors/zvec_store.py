@@ -9,15 +9,22 @@ from mnemosyne.config import EMBEDDING_DIM, ZVEC_COLLECTION_DIR, ZVEC_COLLECTION
 
 logger = logging.getLogger(__name__)
 
+_MAX_WRITE_BATCH = 1024  # Zvec raises above this
+
 
 class ZvecStore:
-    """Manages a Zvec collection for storing and querying note embeddings."""
+    """Manages one Zvec collection of embeddings."""
 
-    def __init__(self, data_dir: str) -> None:
-        """Open or create the Zvec collection at data_dir."""
-        self._path = os.path.join(data_dir, ZVEC_COLLECTION_DIR)
+    def __init__(
+        self,
+        data_dir: str,
+        directory: str = ZVEC_COLLECTION_DIR,
+        name: str = ZVEC_COLLECTION_NAME,
+    ) -> None:
+        """Open or create a collection in data_dir, by default the one for notes."""
+        self._path = os.path.join(data_dir, directory)
         schema = zvec.CollectionSchema(
-            name=ZVEC_COLLECTION_NAME,
+            name=name,
             vectors=zvec.VectorSchema("embedding", zvec.DataType.VECTOR_FP32, EMBEDDING_DIM),
         )
         try:
@@ -28,24 +35,30 @@ class ZvecStore:
             logger.info("Created new Zvec collection at %s", self._path)
 
     def insert(self, note_id: str, embedding: list[float]) -> None:
-        """Insert a single embedding and rebuild the HNSW index."""
-        try:
-            self._collection.insert([zvec.Doc(id=note_id, vectors={"embedding": embedding})])
-            self._collection.optimize()
-            logger.debug("Inserted and optimized note %s", note_id)
-        except Exception:
-            logger.exception("Failed to insert note %s", note_id)
-            raise
+        """Store one embedding, replacing an older one with this ID."""
+        self.insert_batch([(note_id, embedding)])
 
     def insert_batch(self, items: list[tuple[str, list[float]]]) -> None:
-        """Insert multiple embeddings and rebuild the HNSW index."""
+        """Store embeddings, replacing older ones, and rebuild the HNSW index.
+
+        Raises:
+            RuntimeError: If Zvec refuses one. It reports that in a status per
+                document and raises nothing itself.
+        """
         try:
-            docs = [zvec.Doc(id=nid, vectors={"embedding": emb}) for nid, emb in items]
-            self._collection.insert(docs)
+            for i in range(0, len(items), _MAX_WRITE_BATCH):
+                docs = [
+                    zvec.Doc(id=doc_id, vectors={"embedding": embedding})
+                    for doc_id, embedding in items[i:i + _MAX_WRITE_BATCH]
+                ]
+                statuses = self._collection.upsert(docs)
+                refused = [s for s in statuses if not s.ok()]
+                if refused:
+                    raise RuntimeError(f"Zvec refused {len(refused)} vectors: {refused[0]}")
             self._collection.optimize()
-            logger.debug("Batch inserted %d notes", len(items))
+            logger.debug("Stored %d vectors", len(items))
         except Exception:
-            logger.exception("Failed batch insert of %d notes", len(items))
+            logger.exception("Failed to store %d vectors", len(items))
             raise
 
     def search(self, query_embedding: list[float], top_k: int = 20) -> list[dict]:

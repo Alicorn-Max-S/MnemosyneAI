@@ -211,7 +211,7 @@ async def test_delete_note_removes_the_vector(api: MemoryAPI) -> None:
     peer = await api.create_peer("Hugo")
     note = await api.add_note(peer.id, "I play the cello")
     other = await api.add_note(peer.id, "I play the violin")
-    await api._sqlite.create_link(other.id, note.id, "semantic")
+    assert len(await api._sqlite.get_links(note.id)) == 1  # deleting must cope with it
     assert await api.delete_note(note.id) is True
     assert api._zvec.fetch([note.id, other.id]).keys() == {other.id}
     assert [n.id for n, _ in await api.search_hybrid("cello", peer.id)] == [other.id]

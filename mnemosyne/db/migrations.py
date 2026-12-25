@@ -7,6 +7,7 @@ commit, and must not use `executescript`, which commits first.
 
 import asyncio
 import glob
+import json
 import logging
 import os
 import shutil
@@ -17,8 +18,15 @@ from collections.abc import Awaitable, Callable
 
 import aiosqlite
 
-from mnemosyne.config import MIGRATION_BACKUP_DAYS, SCHEMA_VERSION
-from mnemosyne.utils.text import wording
+from mnemosyne.config import (
+    BACKFILL_PRIORITY,
+    DERIVE_MAX_ATTEMPTS,
+    INDEX_NOTES_BATCH,
+    MIGRATION_BACKUP_DAYS,
+    SCHEMA_VERSION,
+)
+from mnemosyne.utils.ids import generate_id
+from mnemosyne.utils.text import find_exact, wording
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +103,9 @@ async def _back_up(db: aiosqlite.Connection, db_path: str, version: int) -> None
 def delete_old_backups(db_path: str) -> None:
     """Delete backups older than MIGRATION_BACKUP_DAYS: they hold every memory."""
     oldest = time.time() - MIGRATION_BACKUP_DAYS * 86400
-    for path in glob.glob(f"{glob.escape(db_path)}.v*.bak"):
+    # A crash during a backup leaves a ".partial" copy, perhaps with a journal.
+    prefix = glob.escape(db_path)
+    for path in glob.glob(f"{prefix}.v*.bak") + glob.glob(f"{prefix}.v*.bak.partial*"):
         try:
             if os.path.getmtime(path) < oldest:
                 os.remove(path)
@@ -246,6 +256,154 @@ async def _undo_similarity_merges(db: aiosqlite.Connection) -> None:
     logger.info("Dissolved %d of %d clusters of merged notes", dissolved, len(clusters))
 
 
+# ── Version 3 ───────────────────────────────────────────────────────
+
+async def _to_version_3(db: aiosqlite.Connection) -> None:
+    """Make messages searchable, and tie each note to its exact words.
+
+    Only rows are written here. Vectors are made later by the queued tasks, so
+    the first start after the upgrade is as fast as any other.
+    """
+    await execute_script(db, """
+        ALTER TABLE notes ADD COLUMN source_start INTEGER;
+        ALTER TABLE notes ADD COLUMN source_end INTEGER;
+        ALTER TABLE notes ADD COLUMN passage_start INTEGER;
+        ALTER TABLE notes ADD COLUMN passage_end INTEGER;
+        ALTER TABLE notes ADD COLUMN context_message_id TEXT REFERENCES messages(id);
+        ALTER TABLE notes ADD COLUMN context_quote TEXT;
+        ALTER TABLE notes ADD COLUMN trust TEXT NOT NULL DEFAULT 'user';
+        ALTER TABLE notes ADD COLUMN event_start TEXT;
+        ALTER TABLE notes ADD COLUMN event_end TEXT;
+        ALTER TABLE notes ADD COLUMN event_quote TEXT;
+        ALTER TABLE messages ADD COLUMN trust TEXT NOT NULL DEFAULT 'user';
+        UPDATE messages SET trust = 'agent' WHERE role != 'user';
+        UPDATE notes SET trust = 'agent' WHERE note_type = 'inference';
+
+        CREATE VIEW user_messages AS
+            SELECT rowid, content FROM messages WHERE role = 'user';
+        CREATE VIRTUAL TABLE messages_fts USING fts5(
+            content, content='user_messages', content_rowid='rowid',
+            tokenize='porter unicode61'
+        );
+        INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
+        CREATE TABLE message_chunks (
+            id TEXT PRIMARY KEY,
+            message_id TEXT NOT NULL REFERENCES messages(id),
+            peer_id TEXT NOT NULL REFERENCES peers(id),
+            "start" INTEGER NOT NULL,
+            "end" INTEGER NOT NULL
+        );
+    """)
+    await _tie_notes_to_messages(db)
+
+    cursor = await db.execute("SELECT id FROM messages WHERE role = 'user' ORDER BY rowid")
+    for (message_id,) in await cursor.fetchall():
+        await _enqueue_backfill(db, "index_message", {"message_id": message_id})
+
+    # Notes that lack the second vector, or that never got links and entities.
+    cursor = await db.execute(
+        """SELECT id FROM notes
+           WHERE is_invalidated = 0
+             AND (source_message_id IS NULL OR COALESCE(context_description, '') != '')
+           ORDER BY rowid"""
+    )
+    note_ids = [row[0] for row in await cursor.fetchall()]
+    for i in range(0, len(note_ids), INDEX_NOTES_BATCH):
+        await _enqueue_backfill(
+            db, "index_notes", {"note_ids": note_ids[i:i + INDEX_NOTES_BATCH]}
+        )
+
+
+async def _enqueue_backfill(db: aiosqlite.Connection, task_type: str, payload: dict) -> None:
+    """Queue work on old data, behind that on new messages."""
+    await db.execute(
+        """INSERT INTO task_queue (id, task_type, payload, priority, max_attempts)
+           VALUES (?, ?, ?, ?, ?)""",
+        (
+            generate_id(), task_type, json.dumps(payload),
+            BACKFILL_PRIORITY, DERIVE_MAX_ATTEMPTS,
+        ),
+    )
+
+
+async def _tie_notes_to_messages(db: aiosqlite.Connection) -> None:
+    """Date each note by its message and find its words there.
+
+    A note whose words are not in its message was rewritten by the old Extractor.
+    Its message is queued again, and the note stays until the task saves the exact
+    words: there may be no LLM to run it for a long time. A message with a note
+    that is already invalidated is left alone, because extracting it again could
+    bring back what the user corrected.
+    """
+    cursor = await db.execute(
+        """SELECT notes.id, notes.content, notes.is_invalidated,
+                  messages.id, messages.content, messages.created_at
+           FROM notes JOIN messages ON messages.id = notes.source_message_id
+           ORDER BY notes.rowid"""
+    )
+    notes_of: dict[str, list[str]] = defaultdict(list)
+    rewritten: set[str] = set()
+    invalidated: set[str] = set()
+    for note_id, content, is_invalidated, message_id, text, said_at in await cursor.fetchall():
+        span = find_exact(text, content)
+        await db.execute(
+            """UPDATE notes SET source_start = ?, source_end = ?, created_at = ?
+               WHERE id = ?""",
+            (*(span or (None, None)), said_at, note_id),
+        )
+        notes_of[message_id].append(note_id)
+        if is_invalidated:
+            invalidated.add(message_id)
+        elif span is None:
+            rewritten.add(message_id)
+
+    # A task cut off while saving left some of the notes: it must not take them
+    # for the whole set.
+    cursor = await db.execute(
+        """SELECT id, payload FROM task_queue
+           WHERE task_type = 'derive' AND status != 'completed'"""
+    )
+    unfinished: set[str] = set()
+    for task_id, raw in await cursor.fetchall():
+        payload = json.loads(raw)
+        message_id = payload.get("message_id")
+        unfinished.add(message_id)
+        if message_id in notes_of:
+            payload["earlier_note_ids"] = notes_of[message_id]
+            await db.execute(
+                "UPDATE task_queue SET payload = ? WHERE id = ?",
+                (json.dumps(payload), task_id),
+            )
+
+    again = [m for m in notes_of if m in rewritten - invalidated - unfinished]
+    for message_id in again:
+        cursor = await db.execute(
+            "SELECT rowid, session_id, peer_id, content FROM messages WHERE id = ?",
+            (message_id,),
+        )
+        rowid, session_id, peer_id, text = await cursor.fetchone()
+        # The same turns that intake gave the first time.
+        cursor = await db.execute(
+            """SELECT id, role, content FROM messages
+               WHERE session_id = ? AND rowid < ? ORDER BY rowid DESC LIMIT 2""",
+            (session_id, rowid),
+        )
+        turns = [
+            {"id": row[0], "role": row[1], "content": row[2]}
+            for row in reversed(list(await cursor.fetchall()))
+        ]
+        await _enqueue_backfill(db, "derive", {
+            "message_id": message_id,
+            "session_id": session_id,
+            "peer_id": peer_id,
+            "content": text,
+            "preceding_turns": turns,
+            "earlier_note_ids": notes_of[message_id],
+        })
+    logger.info("Queued %d messages whose notes were rewritten", len(again))
+
+
 MIGRATIONS: dict[int, Callable[[aiosqlite.Connection], Awaitable[None]]] = {
     2: _to_version_2,
+    3: _to_version_3,
 }

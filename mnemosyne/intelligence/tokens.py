@@ -1,7 +1,7 @@
 """Storing ColBERT token embeddings for notes.
 
-Every code path that writes a note goes through :func:`store_note_tokens`. A
-note without tokens cannot be scored by the reranker.
+NoteWriter calls this for every note. One without tokens cannot be scored by the
+reranker, so the retriever encodes it when it first comes up.
 """
 
 import asyncio
@@ -22,6 +22,9 @@ async def store_note_tokens(
 ) -> bool:
     """Encode notes and store their ColBERT tokens. Returns whether it succeeded.
 
+    The text and the "when it matters" line are encoded separately, each with the
+    model's own start and end marks, and stored one after the other.
+
     Best-effort: a missing or failing model is logged and never raised, since
     the notes themselves are already stored. The retriever encodes whatever is
     still missing when it next ranks the note.
@@ -29,11 +32,19 @@ async def store_note_tokens(
     if reranker is None or not notes:
         return False
     try:
+        parts = [(note.id, note.content) for note in notes] + [
+            (note.id, note.context_description)
+            for note in notes if (note.context_description or "").strip()
+        ]
         blobs = await asyncio.to_thread(
-            reranker.encode_documents, [note.content for note in notes]
+            reranker.encode_documents, [text for _, text in parts]
         )
-        for note, blob in zip(notes, blobs, strict=True):
-            await db.store_colbert_tokens(note.id, blob, len(blob) // _BYTES_PER_TOKEN)
+        tokens: dict[str, bytes] = {}
+        for (note_id, _), blob in zip(parts, blobs, strict=True):
+            tokens[note_id] = tokens.get(note_id, b"") + blob
+        async with db.transaction():
+            for note_id, blob in tokens.items():
+                await db.store_colbert_tokens(note_id, blob, len(blob) // _BYTES_PER_TOKEN)
         return True
     except Exception:
         logger.warning("ColBERT token computation failed for %d notes", len(notes))

@@ -10,6 +10,7 @@ from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.dreamer.gemini_client import GeminiBatchError, GeminiTimeoutError
 from mnemosyne.dreamer.orchestrator import CycleResult, DreamerOrchestrator
 from mnemosyne.dreamer.processor import DreamerProcessor
+from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.zvec_store import ZvecStore
 
@@ -51,7 +52,7 @@ class TestProcessLinks:
         n1 = await store.create_note(peer.id, "Fact one")
         n2 = await store.create_note(peer.id, "Fact two")
 
-        processor = DreamerProcessor(store, embedder, zvec)
+        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
         results = [
             {
                 "links": [
@@ -81,7 +82,7 @@ class TestProcessLinks:
         # Create the link first
         await store.create_link(n1.id, n2.id, "semantic", strength=0.5)
 
-        processor = DreamerProcessor(store, embedder, zvec)
+        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
         results = [
             {
                 "links": [
@@ -103,7 +104,7 @@ class TestProcessLinks:
         n1 = await store.create_note(peer.id, "Fact one")
         n2 = await store.create_note(peer.id, "Fact two")
 
-        processor = DreamerProcessor(store, embedder, zvec)
+        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
         results = [
             {
                 "links": [
@@ -121,7 +122,7 @@ class TestProcessLinks:
         assert count == 0
 
     async def test_skips_missing_fields(self, store, embedder, zvec):
-        processor = DreamerProcessor(store, embedder, zvec)
+        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
         results = [{"links": [{"source_id": "x"}]}]
         count = await processor.process_links(results)
         assert count == 0
@@ -131,7 +132,7 @@ class TestProcessLinks:
         n1 = await store.create_note(peer.id, "Fact one")
         n2 = await store.create_note(peer.id, "Fact two")
 
-        processor = DreamerProcessor(store, embedder, zvec)
+        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
         results = [
             {
                 "links": [
@@ -156,7 +157,7 @@ class TestProcessPatterns:
         peer = await store.create_peer("Alice")
         source = await store.create_note(peer.id, "Original observation")
 
-        processor = DreamerProcessor(store, embedder, zvec)
+        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
         results = [
             {
                 "patterns": [
@@ -183,7 +184,7 @@ class TestProcessPatterns:
         peer = await store.create_peer("Alice")
         source = await store.create_note(peer.id, "Original observation")
 
-        processor = DreamerProcessor(store, embedder, zvec)
+        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
         results = [
             {
                 "patterns": [
@@ -204,7 +205,7 @@ class TestProcessPatterns:
         assert len(derived) == 1
 
     async def test_skips_empty_content(self, store, embedder, zvec):
-        processor = DreamerProcessor(store, embedder, zvec)
+        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
         results = [{"patterns": [{"content": "", "keywords": []}]}]
         count = await processor.process_patterns(results, "peer_1")
         assert count == 0
@@ -216,7 +217,7 @@ class TestProcessContradictions:
         n1 = await store.create_note(peer.id, "Likes coffee")
         n2 = await store.create_note(peer.id, "Hates coffee")
 
-        processor = DreamerProcessor(store, embedder, zvec)
+        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
         results = [
             {
                 "contradictions": [
@@ -238,7 +239,7 @@ class TestProcessContradictions:
         assert contradicts[0].strength == 1.0
 
     async def test_skips_missing_note_ids(self, store, embedder, zvec):
-        processor = DreamerProcessor(store, embedder, zvec)
+        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
         results = [{"contradictions": [{"note_id_a": "x", "description": "d"}]}]
         count = await processor.process_contradictions(results)
         assert count == 0
@@ -248,7 +249,7 @@ class TestProcessProfile:
     async def test_updates_peer_profile(self, store, embedder, zvec):
         peer = await store.create_peer("Alice")
 
-        processor = DreamerProcessor(store, embedder, zvec)
+        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
         profile_data = {
             "profile": {
                 "identity": ["Name: Alice"],
@@ -268,7 +269,7 @@ class TestProcessProfile:
     async def test_handles_direct_profile_dict(self, store, embedder, zvec):
         peer = await store.create_peer("Alice")
 
-        processor = DreamerProcessor(store, embedder, zvec)
+        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
         # No nested "profile" key — sections at top level
         profile_data = {
             "identity": ["Name: Alice"],

@@ -15,6 +15,7 @@ from mnemosyne.config import (
     FEEDBACK_REPLACEMENT_PROVENANCE,
 )
 from mnemosyne.models import RetrievalResult
+from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.refinement import create_reflective_retriever, create_router
 from mnemosyne.refinement.antisycophancy import EXPLORATION_SOURCE
 from mnemosyne.refinement.feedback import FeedbackProcessor
@@ -167,7 +168,7 @@ class TestFeedbackDrivesRanking:
             store, zvec, embedder, qvalue_tracker=QValueTracker(store)
         )
         feedback = FeedbackProcessor(
-            store, QValueTracker(store), embedder, zvec
+            store, QValueTracker(store), NoteWriter(store, embedder, zvec)
         )
         return peer, notes, retriever, feedback
 
@@ -252,7 +253,9 @@ class TestCorrectionFlow:
         stale = await _add_note(
             store, zvec, embedder, peer.id, "alice works at the Berlin office"
         )
-        feedback = FeedbackProcessor(store, QValueTracker(store), embedder, zvec)
+        feedback = FeedbackProcessor(
+            store, QValueTracker(store), NoteWriter(store, embedder, zvec)
+        )
         replacement = await feedback.record_correction(
             peer.id, None, stale.id, "alice works at the Munich office"
         )

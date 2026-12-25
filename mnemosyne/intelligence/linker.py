@@ -1,6 +1,5 @@
 """A-MEM linker for creating semantic links between similar notes."""
 
-import asyncio
 import logging
 
 from mnemosyne.config import (
@@ -12,6 +11,7 @@ from mnemosyne.config import (
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import Link, Note
 from mnemosyne.vectors.embedder import Embedder
+from mnemosyne.vectors.notes import search_live_notes
 from mnemosyne.vectors.zvec_store import ZvecStore
 
 logger = logging.getLogger(__name__)
@@ -33,7 +33,7 @@ class Linker:
         self._embedder = embedder
 
     async def generate_links(self, note: Note, embedding: list[float]) -> list[Link]:
-        """Generate semantic links between a note and its nearest neighbors.
+        """Link a note to the live notes of its peer whose text is most like its own.
 
         Uses Zvec scores directly as cosine similarity (embeddings are
         L2-normalized at the Embedder level). No re-embedding needed.
@@ -46,29 +46,20 @@ class Linker:
             List of created Link objects. Returns [] on any error.
         """
         try:
-            candidates = await asyncio.to_thread(
-                self._zvec.search, embedding, LINK_MAX_CANDIDATES + 1
+            neighbors = await search_live_notes(
+                self._db, self._zvec, embedding, note.peer_id,
+                LINK_MAX_CANDIDATES + 1, text_only=True,
             )
 
-            # Filter out self
-            candidates = [c for c in candidates if c["id"] != note.id]
-
-            if not candidates:
-                return []
-
-            candidate_ids = [c["id"] for c in candidates]
-            notes_map = await self._db.get_notes_by_ids(candidate_ids)
+            # Links are followed both ways, so one per pair is enough.
+            linked = {note.id}
+            for link in await self._db.get_links(note.id):
+                if link.link_type == "semantic":
+                    linked |= {link.source_note_id, link.target_note_id}
 
             created_links: list[Link] = []
-            for candidate in candidates:
-                cand_id = candidate["id"]
-                score = candidate["score"]
-
-                if score < LINK_SIMILARITY_THRESHOLD:
-                    continue
-
-                cand_note = notes_map.get(cand_id)
-                if cand_note is None or cand_note.peer_id != note.peer_id:
+            for neighbor, score in neighbors:
+                if neighbor.id in linked or score < LINK_SIMILARITY_THRESHOLD:
                     continue
 
                 strength = score if LINK_STRENGTH_FROM_SIMILARITY else LINK_DEFAULT_STRENGTH
@@ -76,14 +67,14 @@ class Linker:
                 try:
                     link = await self._db.create_link(
                         source_note_id=note.id,
-                        target_note_id=cand_id,
+                        target_note_id=neighbor.id,
                         link_type="semantic",
                         strength=strength,
                     )
                     created_links.append(link)
                 except Exception:
                     logger.debug(
-                        "Skipped duplicate link %s -> %s", note.id, cand_id
+                        "Skipped duplicate link %s -> %s", note.id, neighbor.id
                     )
 
             return created_links

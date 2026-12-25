@@ -5,7 +5,9 @@ import logging
 import os
 
 from mnemosyne.config import (
+    BACKFILL_PRIORITY,
     DEFAULT_DATA_DIR,
+    DERIVE_MAX_ATTEMPTS,
     DREAMER_REQUEST_TIMEOUT,
     FEEDBACK_HISTORY_LIMIT,
     FEEDBACK_SIGNAL_NEGATIVE,
@@ -15,16 +17,24 @@ from mnemosyne.config import (
     FEEDBACK_TYPE_IMPLICIT_POSITIVE,
     FEEDBACK_TYPE_THUMBS_DOWN,
     FEEDBACK_TYPE_THUMBS_UP,
+    INDEX_NOTES_BATCH,
     LLM_JOB_DREAM,
     LLM_JOB_EXTRACT,
     LLM_JOB_REFLECT,
     LLM_JOB_SCORE,
     LLM_REQUEST_TIMEOUT,
+    RAW_MESSAGE_RESULTS,
     RRF_K,
     SQLITE_DB_NAME,
     TASK_DERIVE,
     TASK_DERIVE_VERBATIM,
+    TASK_INDEX_MESSAGE,
+    TASK_INDEX_NOTES,
     TASK_RETRY_DELAYS,
+    TRUST_EXTERNAL,
+    TRUST_USER,
+    ZVEC_MESSAGES_DIR,
+    ZVEC_MESSAGES_NAME,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.dreamer import (
@@ -36,11 +46,12 @@ from mnemosyne.dreamer import (
 )
 from mnemosyne.graph import MAGMAGraph, create_magma_graph
 from mnemosyne.intelligence import create_linker, create_reranker
-from mnemosyne.intelligence.tokens import store_note_tokens
 from mnemosyne.llm import LLMSettings, provider_from_env
 from mnemosyne.models import (
     FeedbackEvent,
     Message,
+    MessageResult,
+    NewNote,
     Note,
     Peer,
     ReflectiveResult,
@@ -49,8 +60,10 @@ from mnemosyne.models import (
     TaskItem,
 )
 from mnemosyne.pipeline.deriver import Deriver, SplitDeriver, VerbatimDeriver
-from mnemosyne.pipeline.handlers import handle_derive
+from mnemosyne.pipeline.handlers import handle_derive, handle_index_notes
 from mnemosyne.pipeline.intake import ingest_message
+from mnemosyne.pipeline.message_index import handle_index_message
+from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.pipeline.worker import HandlerFn, Worker
 from mnemosyne.refinement import (
     create_agent_topic_tracker,
@@ -61,9 +74,10 @@ from mnemosyne.refinement import (
 )
 from mnemosyne.retrieval import create_retriever
 from mnemosyne.retrieval.keywords import build_fts_query
+from mnemosyne.retrieval.messages import MessageSearch
 from mnemosyne.retrieval.scorer import compute_importance
 from mnemosyne.vectors.embedder import Embedder
-from mnemosyne.vectors.notes import search_live_notes
+from mnemosyne.vectors.notes import search_live_notes, when_vector_id
 from mnemosyne.vectors.zvec_store import ZvecStore
 
 logger = logging.getLogger(__name__)
@@ -97,6 +111,9 @@ class MemoryAPI:
         self._workers: list[Worker] = []
         self._sqlite: SQLiteStore | None = None
         self._zvec: ZvecStore | None = None
+        self._zvec_messages: ZvecStore | None = None
+        self._writer: NoteWriter | None = None
+        self._message_search: MessageSearch | None = None
         self._embedder: Embedder | None = embedder
         self._retriever = None
         self._colbert_reranker = None
@@ -127,6 +144,14 @@ class MemoryAPI:
             self._embedder = await asyncio.to_thread(Embedder)
 
         self._zvec = await asyncio.to_thread(ZvecStore, self.data_dir)
+        self._zvec_messages = await asyncio.to_thread(
+            ZvecStore, self.data_dir, ZVEC_MESSAGES_DIR, ZVEC_MESSAGES_NAME
+        )
+        self._message_search = MessageSearch(
+            self._sqlite, self._embedder, self._zvec_messages
+        )
+        # Zvec allows one process per folder, so no other worker is running.
+        await self._recover()
 
         # ColBERT reranker (lazy model load on first use)
         self._colbert_reranker = create_reranker()
@@ -134,11 +159,18 @@ class MemoryAPI:
         # MAGMA entity graph
         self._magma_graph = create_magma_graph(self._sqlite)
 
+        # Everything that stores a note shares this writer, and with it one lock
+        self._writer = NoteWriter(
+            self._sqlite, self._embedder, self._zvec,
+            linker=create_linker(self._sqlite, self._zvec, self._embedder),
+            colbert_reranker=self._colbert_reranker,
+            magma_graph=self._magma_graph,
+        )
+
         # Refinement layer — MemRL Q-values and feedback ingestion
         self._qvalue_tracker = create_qvalue_tracker(self._sqlite)
         self._feedback = create_feedback_processor(
-            self._sqlite, self._qvalue_tracker, self._embedder, self._zvec,
-            colbert_reranker=self._colbert_reranker,
+            self._sqlite, self._qvalue_tracker, self._writer
         )
 
         # Anti-sycophancy — tracks agent-introduced topics the user never took up
@@ -175,6 +207,29 @@ class MemoryAPI:
             self._connect(None, create_dreamer_backend(llm_provider))
 
         logger.info("MemoryAPI initialized at %s", self.data_dir)
+
+    async def _recover(self) -> None:
+        """Take up what was left undone: claimed tasks, and whatever has no index.
+
+        A crash leaves both. So does an older version, run on this data for a
+        while, or a message stored through SQLiteStore alone.
+        """
+        await self._sqlite.recover_tasks()
+        for message_id in await self._sqlite.get_unindexed_message_ids():
+            await self._sqlite.enqueue_task(
+                TASK_INDEX_MESSAGE,
+                payload={"message_id": message_id},
+                priority=BACKFILL_PRIORITY,
+                max_attempts=DERIVE_MAX_ATTEMPTS,
+            )
+        note_ids = await self._sqlite.get_unindexed_note_ids()
+        for i in range(0, len(note_ids), INDEX_NOTES_BATCH):
+            await self._sqlite.enqueue_task(
+                TASK_INDEX_NOTES,
+                payload={"note_ids": note_ids[i:i + INDEX_NOTES_BATCH]},
+                priority=BACKFILL_PRIORITY,
+                max_attempts=DERIVE_MAX_ATTEMPTS,
+            )
 
     def configure_llms(self, settings: LLMSettings) -> None:
         """Switch to other API keys or models, also for workers already running.
@@ -226,7 +281,7 @@ class MemoryAPI:
             self._dreamer = create_dreamer(
                 self._sqlite, self._embedder, self._zvec,
                 dreamer_backend, deriver=None,
-                colbert_reranker=self._colbert_reranker,
+                note_writer=self._writer,
             )
 
     async def close(self) -> None:
@@ -243,6 +298,9 @@ class MemoryAPI:
         self._reflective = None
         self._sqlite = None
         self._zvec = None
+        self._zvec_messages = None
+        self._writer = None
+        self._message_search = None
         self._embedder = None
         self._retriever = None
         self._colbert_reranker = None
@@ -264,9 +322,11 @@ class MemoryAPI:
         """Get a peer by ID."""
         return await self._sqlite.get_peer(peer_id)
 
-    async def start_session(self, peer_id: str) -> Session:
-        """Start a new conversation session."""
-        return await self._sqlite.create_session(peer_id)
+    async def start_session(
+        self, peer_id: str, created_at: str | None = None
+    ) -> Session:
+        """Start a new conversation session, which began at `created_at` or now."""
+        return await self._sqlite.create_session(peer_id, created_at=created_at)
 
     async def end_session(self, session_id: str) -> Session | None:
         """End a session."""
@@ -278,9 +338,19 @@ class MemoryAPI:
         peer_id: str,
         role: str,
         content: str,
+        created_at: str | None = None,
+        trust: str | None = None,
     ) -> Message:
-        """Add a message to a session."""
-        return await self._sqlite.add_message(session_id, peer_id, role, content)
+        """Store a message without making notes of it.
+
+        This is how an agent records its own replies. A user message becomes
+        searchable. `trust` is by default the user for role "user", else an agent.
+        """
+        message_id = await ingest_message(
+            session_id, peer_id, role, content, self._sqlite,
+            derive=False, created_at=created_at, trust=trust,
+        )
+        return await self._sqlite.get_message(message_id)
 
     async def get_note(self, note_id: str) -> Note | None:
         """Get a note by ID."""
@@ -302,32 +372,31 @@ class MemoryAPI:
         return self._deriver is not None
 
     async def submit_message(
-        self, session_id: str, peer_id: str, content: str, verbatim: bool = False
+        self,
+        session_id: str,
+        peer_id: str,
+        content: str,
+        verbatim: bool = False,
+        created_at: str | None = None,
+        timezone: str | None = None,
+        trust: str = TRUST_USER,
     ) -> str:
         """Store a user message and queue it for the worker; returns its message ID.
 
         With `verbatim` the message becomes one note as written. Otherwise the
-        LLM splits it into atomic facts.
+        LLM splits it into atomic facts. `created_at` is when it was said, by default
+        now, and `timezone` the sender's, such as "Europe/Oslo". Text whose `trust`
+        is "external" can be found by search_messages() but makes no notes.
 
         Raises:
             RuntimeError: If extraction is requested without an API key.
         """
-        if verbatim:
-            message = await self._sqlite.add_message(session_id, peer_id, "user", content)
-            await self._sqlite.enqueue_task(
-                TASK_DERIVE_VERBATIM,
-                payload={
-                    "message_id": message.id,
-                    "session_id": session_id,
-                    "peer_id": peer_id,
-                    "content": content,
-                    "preceding_turns": [],
-                },
-            )
-            return message.id
-        if not self.can_extract:
+        if not verbatim and trust != TRUST_EXTERNAL and not self.can_extract:
             raise RuntimeError("Extraction not available (no API key for the LLM provider)")
-        return await ingest_message(session_id, peer_id, "user", content, self._sqlite)
+        return await ingest_message(
+            session_id, peer_id, "user", content, self._sqlite,
+            verbatim=verbatim, created_at=created_at, timezone=timezone, trust=trust,
+        )
 
     async def get_message_outcome(
         self, message_id: str
@@ -344,24 +413,26 @@ class MemoryAPI:
     def _task_handlers(self) -> dict[str, HandlerFn]:
         """Return a handler per task type that can run with the current LLM clients.
 
-        Both task types run the same handler, so verbatim notes also get links,
-        ColBERT tokens, and graph entities.
+        They are tried in this order, so new notes come before indexing.
         """
-        linker = create_linker(self._sqlite, self._zvec, self._embedder)
-
-        def _handler(deriver: Deriver | SplitDeriver | VerbatimDeriver) -> HandlerFn:
-            async def _handle(task):
-                await handle_derive(
-                    task, self._sqlite, deriver, self._embedder, self._zvec,
-                    linker=linker,
-                    colbert_reranker=self._colbert_reranker,
-                    magma_graph=self._magma_graph,
-                )
+        def _derive(deriver: Deriver | SplitDeriver | VerbatimDeriver) -> HandlerFn:
+            async def _handle(task: TaskItem) -> None:
+                await handle_derive(task, self._sqlite, deriver, self._writer)
             return _handle
 
-        handlers = {TASK_DERIVE_VERBATIM: _handler(VerbatimDeriver())}
+        async def _index_message(task: TaskItem) -> None:
+            await handle_index_message(
+                task, self._sqlite, self._embedder, self._zvec_messages
+            )
+
+        async def _index_notes(task: TaskItem) -> None:
+            await handle_index_notes(task, self._sqlite, self._writer)
+
+        handlers = {TASK_DERIVE_VERBATIM: _derive(VerbatimDeriver())}
         if self._deriver is not None:
-            handlers[TASK_DERIVE] = _handler(self._deriver)
+            handlers[TASK_DERIVE] = _derive(self._deriver)
+        handlers[TASK_INDEX_MESSAGE] = _index_message
+        handlers[TASK_INDEX_NOTES] = _index_notes
         return handlers
 
     # ── Core coordination ──────────────────────────────────────────
@@ -378,59 +449,58 @@ class MemoryAPI:
         keywords: list[str] | None = None,
         tags: list[str] | None = None,
         context_description: str | None = None,
+        created_at: str | None = None,
+        trust: str = TRUST_USER,
     ) -> Note:
-        """Embed content, store in both SQLite and Zvec, and return the Note."""
-        # 1. Embed
-        embedding = await asyncio.to_thread(self._embedder.embed_document, content)
+        """Store a note as given, index it for every kind of search, and return it.
 
-        # 2. Insert into SQLite (zvec_id not yet known)
-        note = await self._sqlite.create_note(
-            peer_id=peer_id,
+        `created_at` is when it was said, by default now, and `trust` who wrote it.
+
+        Raises:
+            ValueError: If the text is external, which never becomes a note.
+        """
+        note, = await self._writer.save(peer_id, [NewNote(
             content=content,
-            session_id=session_id,
             context_description=context_description,
-            keywords=keywords,
-            tags=tags,
+            keywords=keywords or [],
+            tags=tags or [],
             note_type=note_type,
             provenance=provenance,
+            trust=trust,
             durability=durability,
             emotional_weight=emotional_weight,
             importance=compute_importance(emotional_weight),
-            zvec_id=None,
-        )
-
-        # 3. Insert into Zvec using the note's SQLite ID
-        await asyncio.to_thread(self._zvec.insert, note.id, embedding)
-
-        # 4. Back-fill zvec_id in SQLite
-        note = await self._sqlite.update_note(note.id, zvec_id=note.id)
-
-        # 5. Pre-compute ColBERT tokens (best-effort)
-        await store_note_tokens(self._sqlite, self._colbert_reranker, [note])
+        )], session_id=session_id, created_at=created_at)
         logger.info("Added note %s for peer %s", note.id, peer_id)
         return note
 
     async def delete_note(self, note_id: str) -> bool:
-        """Delete a note and its vector. Returns whether the note existed.
+        """Delete a note and its vectors. Returns whether the note existed.
 
         This removes the note only. The message it came from stays.
         """
         deleted = await self._sqlite.delete_note(note_id)
         if deleted:
             try:
-                await asyncio.to_thread(self._zvec.delete, note_id)
+                for vector_id in (note_id, when_vector_id(note_id)):
+                    await asyncio.to_thread(self._zvec.delete, vector_id)
             except Exception:
-                logger.warning("Note %s is deleted but its vector is not", note_id)
+                logger.warning("Note %s is deleted but its vectors are not", note_id)
         return deleted
 
     async def requeue_failed_messages(self) -> int:
-        """Retry messages whose fact extraction ran out of attempts.
+        """Retry messages whose processing ran out of attempts.
 
         Call this after fixing the cause, such as a wrong API key or an empty
-        balance. The worker picks the messages up again. Returns how many there
-        were.
+        balance. The worker picks the messages up again. Returns how many of them
+        had not been turned into notes.
         """
-        return await self._sqlite.requeue_dead_letter_tasks(TASK_DERIVE)
+        for task_type in (TASK_INDEX_MESSAGE, TASK_INDEX_NOTES):
+            await self._sqlite.requeue_dead_letter_tasks(task_type)
+        return sum([
+            await self._sqlite.requeue_dead_letter_tasks(task_type)
+            for task_type in (TASK_DERIVE, TASK_DERIVE_VERBATIM)
+        ])
 
     # ── Retrieval (Phase 3) ──────────────────────────────────────
 
@@ -561,6 +631,21 @@ class MemoryAPI:
         return await self._feedback.get_feedback_history(peer_id, limit=limit)
 
     # ── Search ─────────────────────────────────────────────────────
+
+    async def search_messages(
+        self,
+        query: str,
+        peer_id: str,
+        limit: int = RAW_MESSAGE_RESULTS,
+        exclude: list[Note] | tuple[Note, ...] = (),
+    ) -> list[MessageResult]:
+        """Search what the user wrote, whether or not notes were made of it.
+
+        Messages come back exactly as written, each with what corrected it. Pass
+        the notes already found as `exclude` to leave out what they say. The
+        scores cannot be compared with those of notes.
+        """
+        return await self._message_search.search(query, peer_id, limit, exclude)
 
     async def search_keyword(
         self, query: str, peer_id: str, limit: int = 20

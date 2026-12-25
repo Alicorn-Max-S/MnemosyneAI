@@ -2,6 +2,8 @@ DEFAULT_DATA_DIR = "./mnemosyne_data"
 SQLITE_DB_NAME = "mnemosyne.db"
 ZVEC_COLLECTION_DIR = "zvec_notes"
 ZVEC_COLLECTION_NAME = "mnemosyne_notes"
+ZVEC_MESSAGES_DIR = "zvec_messages"
+ZVEC_MESSAGES_NAME = "mnemosyne_messages"
 MIGRATION_BACKUP_DAYS = 14            # a backup older than this is deleted at startup
 
 EMBEDDING_MODEL = "nomic-ai/nomic-embed-text-v1.5"
@@ -10,7 +12,7 @@ EMBEDDING_QUERY_PREFIX = "search_query: "
 EMBEDDING_DOC_PREFIX = "search_document: "
 
 RRF_K = 60
-SCHEMA_VERSION = 2                    # one step per entry in db/migrations.py
+SCHEMA_VERSION = 3                    # one step per entry in db/migrations.py
 
 PROVENANCE_ORGANIC = "organic"
 PROVENANCE_AGENT_PROMPTED = "agent_prompted"
@@ -23,6 +25,10 @@ NOTE_TYPE_INFERENCE = "inference"
 DURABILITY_PERMANENT = "permanent"
 DURABILITY_CONTEXTUAL = "contextual"
 DURABILITY_EPHEMERAL = "ephemeral"
+
+TRUST_USER = "user"                   # typed by the user
+TRUST_AGENT = "agent"                 # written by an agent on their behalf
+TRUST_EXTERNAL = "external"           # documents, web pages, pasted text
 
 LINK_TYPES = ["semantic", "causal", "temporal", "contradicts", "supports", "derived_from"]
 
@@ -103,6 +109,25 @@ DERIVER_RETRY_DELAYS = [1.0, 2.0, 4.0]
 WORKER_POLL_INTERVAL = 2.0
 TASK_DERIVE = "derive"                      # LLM splits the message into facts
 TASK_DERIVE_VERBATIM = "derive_verbatim"    # message stored as one note, no LLM
+TASK_INDEX_MESSAGE = "index_message"        # raw message search, no LLM
+TASK_INDEX_NOTES = "index_notes"            # vectors, tokens, links of stored notes, no LLM
+BACKFILL_PRIORITY = -1                # work on old data waits for new messages
+INDEX_NOTES_BATCH = 20                # notes per index_notes task
+
+# Raw messages
+MESSAGE_CHUNK_CHARS = 1_000           # indexed in pieces of whole sentences
+RAW_MESSAGE_RESULTS = 3
+WHEN_VECTOR_SUFFIX = "#when"          # a note's second vector, for its "when it matters" line
+CORRECTED_MIN_WORDS = 3               # a shorter corrected note is found in too many messages
+# A message that opens like this may correct one of the few before it. Phrases are
+# matched in lower case at the start of the message. A bare "no" is too common
+# ("no one came", "no problem"), so it needs a comma or a word that restates.
+FOLLOW_UP_WINDOW = 3                  # user messages after the one that was found
+FOLLOW_UP_OPENINGS = (
+    "no,", "no.", "no -", "no it's", "no its", "no i", "no that", "no wait", "nope",
+    "actually", "i meant", "correction", "oops", "scratch that", "wait, no",
+    "sorry, i meant", "that's wrong", "that's not right", "that's incorrect",
+)
 
 # Task retries: the wait before each re-attempt of a failed derive task. Together
 # with DERIVE_MAX_ATTEMPTS this rides out roughly seven hours of provider outage

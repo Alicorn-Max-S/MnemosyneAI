@@ -81,3 +81,28 @@ def test_fetch_returns_stored_vectors(tmp_path):
     store.insert_batch(list(vectors.items()))
     assert store.fetch(["n0", "n2", "missing"]) == {"n0": vectors["n0"], "n2": vectors["n2"]}
     assert store.fetch([]) == {}
+
+
+def test_a_refused_vector_is_an_error(store, monkeypatch):
+    """Zvec reports it in a status and raises nothing."""
+    import zvec
+
+    class _Refuses:
+        def upsert(self, docs):
+            return [zvec.Status.InternalError("no") for _ in docs]
+
+    monkeypatch.setattr(store, "_collection", _Refuses())
+    with pytest.raises(RuntimeError, match="refused"):
+        store.insert("a", [0.1] * 384)
+
+
+def test_storing_again_replaces(store):
+    store.insert("a", [1.0] + [0.0] * 383)
+    store.insert("a", [0.0, 1.0] + [0.0] * 382)
+    assert store.fetch(["a"])["a"][:2] == [0.0, 1.0]
+    assert len(store.search([0.0, 1.0] + [0.0] * 382, 5)) == 1
+
+
+def test_more_vectors_than_one_write_takes(store):
+    store.insert_batch([(str(i), [1.0] + [0.0] * 383) for i in range(1500)])
+    assert len(store.fetch(["0", "1499"])) == 2
