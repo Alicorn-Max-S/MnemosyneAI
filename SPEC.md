@@ -224,7 +224,9 @@ ROUTER_MIN_CANDIDATES = 3
 # MemR3 reflective loop
 MEMR3_MAX_ITERATIONS = 3
 MEMR3_EVIDENCE_CONFIDENCE_THRESHOLD = 0.7
-MEMR3_MASK_THRESHOLD = 0.85
+RECENCY_SIMILARITY_THRESHOLD = 0.78
+RECENCY_RELEVANCE_RATIO = 0.992
+RECENCY_FALLBACK_RATIO = 0.95
 MEMR3_REFLECT_MODEL = "deepseek/deepseek-v3.2"
 MEMR3_REFLECT_TEMPERATURE = 0.1
 MEMR3_REFLECT_MAX_RETRIES = 2
@@ -440,10 +442,11 @@ All functions are stateless, no I/O.
 
 - `rrf_fuse(ranked_lists, k=60)` — 0-indexed ranks. Notes in multiple lists get multiple contributions.
 - `mmr_dedup(scored_ids, embeddings, threshold=0.90)` — cosine = dot product for L2-normalized vectors. Missing embeddings → auto-accept.
+- `prefer_newer(results, embeddings)` — a newer note takes an older one's score, and ranks first, when cosine >= `RECENCY_SIMILARITY_THRESHOLD`, its ColBERT score is >= `RECENCY_RELEVANCE_RATIO` times the older's (composite and `RECENCY_FALLBACK_RATIO` without ColBERT), and its Q-value boost is not lower. Removes nothing.
 
 ### retriever.py — Orchestrator
 
-Steps: parallel search → hydrate → exclude invalidated → RRF → score (with Q-value boost and agent topic penalty) → ColBERT scores (query encode + pre-computed MaxSim) → blend with composite, add Q-value boost, re-sort → MMR dedup → topic diversity cap → epsilon exploration → truncate → record access → return.
+Steps: parallel search → hydrate → exclude invalidated → RRF → score (with Q-value boost and agent topic penalty) → ColBERT scores (query encode + pre-computed MaxSim) → blend with composite, add Q-value boost, re-sort → newest-first ordering (before MMR dedup when there is no ColBERT) → MMR dedup → topic diversity cap → epsilon exploration → truncate → record access → return.
 
 **Error handling**: Zvec fails → FTS-only. FTS fails → vector-only. ColBERT fails → skip reranking (notes without pre-computed tokens get them at retrieval). Anti-sycophancy fails → skip (log warning, return results without anti-sycophancy). Both search backends fail → empty list.
 
@@ -492,7 +495,7 @@ Pairwise cosine similarity
 Cluster notes where cosine > 0.85 (union-find, NOT NetworkX)
   ↓
 For each cluster:
-  - Pick the canonical: a user correction, else the note kept by an earlier run, else the most important
+  - Pick the canonical: a user correction, else the newest (it may be an update of the others); if the newest repeats a note word for word, the one already kept
   - Sum evidence_count across cluster
   - Count unique_sessions_mentioned (one per session max)
   - Set canonical_note_id on merged notes
@@ -742,7 +745,7 @@ Initialize:
 
 Loop:
   1. RETRIEVE: run retriever with refined query (gaps → query reformulation)
-     - Mask: exclude results where cosine(result, any masked) > MEMR3_MASK_THRESHOLD
+     - Mask: exclude notes already retrieved, and notes repeating an accepted one word for word
      - Add non-masked results to evidence, add their IDs to mask_ids
 
   2. REFLECT: call DeepSeek V3.2 with prompt containing:

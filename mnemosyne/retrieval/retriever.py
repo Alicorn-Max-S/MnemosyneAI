@@ -20,7 +20,7 @@ from mnemosyne.refinement.antisycophancy import (
     apply_epsilon_exploration,
     enforce_topic_diversity,
 )
-from mnemosyne.retrieval.fusion import mmr_dedup, rrf_fuse
+from mnemosyne.retrieval.fusion import mmr_dedup, prefer_newer, rrf_fuse
 from mnemosyne.retrieval.scorer import (
     compute_agent_topic_penalty,
     compute_composite_score,
@@ -112,6 +112,23 @@ class Retriever:
         deduped_ids = mmr_dedup(sorted_ids, embeddings)
         deduped_set = set(deduped_ids)
         return [r for r in results if r.note.id in deduped_set]
+
+    async def _newest_first(
+        self, results: list[RetrievalResult]
+    ) -> list[RetrievalResult]:
+        """Order statements of the same thing newest first. Best-effort."""
+        if len(results) < 2:
+            return results
+        try:
+            vectors = await asyncio.to_thread(
+                self._embedder.embed_documents, [r.note.content for r in results]
+            )
+            return prefer_newer(
+                results, {r.note.id: v for r, v in zip(results, vectors)}
+            )
+        except Exception:
+            logger.warning("Recency ordering failed, keeping the relevance order")
+            return results
 
     async def _colbert_scores(self, query: str, notes: list[Note]) -> dict[str, float]:
         """Return raw ColBERT scores for the notes that could be scored.
@@ -324,6 +341,8 @@ class Retriever:
         if colbert_scores:
             results = results[:COLBERT_RERANK_CANDIDATES]
         else:
+            # Before dedup, which keeps whichever of two near-duplicates is first.
+            results = await self._newest_first(results)
             results = await self._mmr_dedup_results(results, vec_set)
 
         # Final score: ColBERT relevance blended with the composite, plus the
@@ -342,6 +361,8 @@ class Retriever:
             for r in results
         ]
         results.sort(key=lambda r: r.score, reverse=True)
+        if colbert_scores:
+            results = await self._newest_first(results)
 
         # 12. Anti-sycophancy — topic diversity cap, then epsilon exploration.
         #     Both are enhancements layered on top of a result set that is

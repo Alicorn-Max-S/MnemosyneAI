@@ -15,12 +15,9 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import numpy as np
-
 from mnemosyne.config import (
     MEMR3_ACTION_ANSWER,
     MEMR3_ACTION_RETRIEVE,
-    MEMR3_MASK_THRESHOLD,
     MEMR3_MAX_ITERATIONS,
     MEMR3_REFLECT_MAX_RETRIES,
     MEMR3_REFLECT_RETRY_DELAYS,
@@ -29,6 +26,7 @@ from mnemosyne.config import (
 )
 from mnemosyne.models import ReflectiveResult, RetrievalResult
 from mnemosyne.refinement.router import RetrievalRouter
+from mnemosyne.utils.text import wording
 from mnemosyne.vectors.embedder import Embedder
 
 if TYPE_CHECKING:
@@ -128,7 +126,7 @@ class ReflectiveRetriever:
         evidence: dict[str, str] = {}
         gaps: list[str] = [query]
         mask_ids: set[str] = set()
-        mask_vectors: list[np.ndarray] = []
+        mask_texts: set[str] = set()
         gathered: dict[str, RetrievalResult] = {}
         refined_query = query
         iterations = 0
@@ -142,7 +140,7 @@ class ReflectiveRetriever:
                     refined_query, peer_id, limit=limit
                 )
 
-            for result in await self._select_unmasked(batch, mask_ids, mask_vectors):
+            for result in self._select_unmasked(batch, mask_ids, mask_texts):
                 gathered[result.note.id] = result
                 evidence.setdefault(result.note.id, result.note.content)
             iterations = iteration
@@ -186,51 +184,32 @@ class ReflectiveRetriever:
 
     # ── Masking ─────────────────────────────────────────────────────
 
-    async def _select_unmasked(
-        self,
+    @staticmethod
+    def _select_unmasked(
         batch: list[RetrievalResult],
         mask_ids: set[str],
-        mask_vectors: list[np.ndarray],
+        mask_texts: set[str],
     ) -> list[RetrievalResult]:
-        """Return results that are neither already retrieved nor near-duplicates.
+        """Return results that are neither already retrieved nor repeats.
 
-        Notes seen in an earlier iteration are dropped by ID; the rest are
-        dropped when their cosine similarity to an accepted note exceeds
-        MEMR3_MASK_THRESHOLD. Every inspected ID joins the mask, so a note is
-        never embedded twice. Mutates `mask_ids` and `mask_vectors` in place.
+        Notes seen in an earlier iteration are dropped by ID, and notes whose
+        text repeats an accepted one word for word. Similar text is kept: "on
+        vacation in Cuba" is an update to "on vacation in Miami", not a copy, and
+        their embeddings are as alike as two wordings of one fact. Mutates
+        `mask_ids` and `mask_texts` in place.
         """
-        fresh = [r for r in batch if r.note.id not in mask_ids]
-        if not fresh:
-            return []
-
-        vectors = await self._embed(fresh)
-        if vectors is None:
-            # No embeddings available — fall back to ID-only masking.
-            mask_ids.update(r.note.id for r in fresh)
-            return fresh
-
         accepted: list[RetrievalResult] = []
-        for result, vector in zip(fresh, vectors):
-            mask_ids.add(result.note.id)
-            unit = _unit(vector)
-            if any(float(np.dot(unit, seen)) > MEMR3_MASK_THRESHOLD for seen in mask_vectors):
-                logger.debug("Masked near-duplicate note %s", result.note.id)
+        for result in batch:
+            if result.note.id in mask_ids:
                 continue
-            mask_vectors.append(unit)
+            mask_ids.add(result.note.id)
+            text = wording(result.note.content)
+            if text in mask_texts:
+                logger.debug("Masked repeated note %s", result.note.id)
+                continue
+            mask_texts.add(text)
             accepted.append(result)
         return accepted
-
-    async def _embed(self, results: list[RetrievalResult]) -> list[list[float]] | None:
-        """Embed result contents for masking, or None if embedding is unavailable."""
-        if self._embedder is None:
-            return None
-        try:
-            return await asyncio.to_thread(
-                self._embedder.embed_documents, [r.note.content for r in results]
-            )
-        except Exception:
-            logger.warning("Mask embedding failed, masking by note ID only")
-            return None
 
     # ── Reflect step ────────────────────────────────────────────────
 
@@ -324,10 +303,3 @@ def _parse_reflection(payload: object) -> _Reflection | None:
 def _elapsed_ms(started: float) -> float:
     """Return milliseconds elapsed since a perf_counter timestamp."""
     return (time.perf_counter() - started) * 1000.0
-
-
-def _unit(vector: list[float]) -> np.ndarray:
-    """Return the L2-normalized form of a vector (zero vectors pass through)."""
-    array = np.asarray(vector, dtype=np.float64)
-    norm = np.linalg.norm(array)
-    return array / norm if norm > 0 else array

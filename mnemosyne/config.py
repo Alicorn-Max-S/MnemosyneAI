@@ -136,6 +136,15 @@ INFERENCE_DISCOUNT = 0.7            # inferences weighted lower than observation
 
 MMR_SIMILARITY_THRESHOLD = 0.90
 
+# Newest first among statements of the same thing. A newer note moves up to an
+# older one only if their embeddings are this alike AND the query finds it about
+# as relevant. Similarity alone cannot tell an update ("vacation in Cuba" after
+# "in Miami", 0.89) from a second true fact ("I like bananas", 0.87); relevance
+# can, so both are required. Nothing is removed, only reordered.
+RECENCY_SIMILARITY_THRESHOLD = 0.78
+RECENCY_RELEVANCE_RATIO = 0.992       # newer ColBERT score / older ColBERT score
+RECENCY_FALLBACK_RATIO = 0.95         # same, on composite scores without ColBERT
+
 RETRIEVAL_FTS_LIMIT = 30
 RETRIEVAL_VECTOR_LIMIT = 30
 RETRIEVAL_FINAL_LIMIT = 10
@@ -259,7 +268,6 @@ ROUTER_COMPLEX = "complex"
 # MemR3 reflective loop
 MEMR3_MAX_ITERATIONS = 3
 MEMR3_EVIDENCE_CONFIDENCE_THRESHOLD = 0.7
-MEMR3_MASK_THRESHOLD = 0.85           # cosine above this means "already retrieved"
 MEMR3_REFLECT_MODEL = "deepseek/deepseek-v3.2"
 MEMR3_REFLECT_TEMPERATURE = 0.1
 MEMR3_REFLECT_MAX_RETRIES = 2

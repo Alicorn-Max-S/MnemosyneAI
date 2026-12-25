@@ -10,6 +10,7 @@ import numpy as np
 from mnemosyne.config import DEDUP_COSINE_THRESHOLD, DEDUP_MIN_CLUSTER_SIZE
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.retrieval.scorer import compute_importance
+from mnemosyne.utils.text import wording
 from mnemosyne.utils.unionfind import UnionFind as _UnionFind
 from mnemosyne.vectors.embedder import Embedder
 
@@ -75,11 +76,17 @@ class DedupProcessor:
             if not any(n.is_buffered for n in cluster_notes):
                 continue  # an earlier note that nothing new resembles
 
-            # The user's own correction outranks anything it resembles, then the
-            # note that already represents a cluster, then the most important.
-            canonical = max(
+            # What looks like a repeat may be an update ("in Cuba" after "in
+            # Miami"), and only the canonical note reaches the Dreamer. So the
+            # latest statement wins, the user's own correction first; if it only
+            # repeats a note word for word, the one already kept stays.
+            latest = max(
                 cluster_notes,
-                key=lambda n: (n.correction_of is not None, not n.is_buffered, n.importance),
+                key=lambda n: (n.correction_of is not None, n.created_at, n.id),
+            )
+            canonical = min(
+                (n for n in cluster_notes if wording(n.content) == wording(latest.content)),
+                key=lambda n: (n.is_buffered, n.created_at, n.id),
             )
             cluster_ids = [n.id for n in cluster_notes]
 

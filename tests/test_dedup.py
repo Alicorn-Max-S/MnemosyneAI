@@ -91,7 +91,7 @@ class TestDedupProcessor:
         result = await proc.run(peer.id)
 
         if result.notes_merged > 0:
-            canonical = await store.get_note(n1.id)
+            canonical = await store.get_note(n2.id)  # the newer wording
             assert canonical.evidence_count >= 2
 
     async def test_handles_no_buffered_notes(self, store, embedder):

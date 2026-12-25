@@ -1,13 +1,21 @@
 """Reciprocal Rank Fusion and MMR deduplication for Mnemosyne.
 
 Pure functions with no store dependencies.
+Also the newest-first ordering of statements about the same thing.
 """
 
 import logging
 
 import numpy as np
 
-from mnemosyne.config import MMR_SIMILARITY_THRESHOLD, RRF_K
+from mnemosyne.config import (
+    MMR_SIMILARITY_THRESHOLD,
+    RECENCY_FALLBACK_RATIO,
+    RECENCY_RELEVANCE_RATIO,
+    RECENCY_SIMILARITY_THRESHOLD,
+    RRF_K,
+)
+from mnemosyne.models import RetrievalResult
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +78,55 @@ def mmr_dedup(
             selected_embeddings.append(candidate)
 
     return selected
+
+
+def _as_relevant(newer: RetrievalResult, older: RetrievalResult) -> bool:
+    """Whether the query finds the newer note about as relevant as the older."""
+    if newer.colbert_score is not None and older.colbert_score is not None:
+        return newer.colbert_score >= RECENCY_RELEVANCE_RATIO * older.colbert_score
+    return newer.score >= RECENCY_FALLBACK_RATIO * older.score
+
+
+def prefer_newer(
+    results: list[RetrievalResult],
+    embeddings: dict[str, list[float]],
+) -> list[RetrievalResult]:
+    """Rank a newer statement of the same thing at or above the older one.
+
+    A newer note takes the older one's score, and so goes first, when the two are
+    alike, about equally relevant, and feedback has not rated the older higher.
+    Returns the results sorted by score, newest first among equal scores.
+    """
+    units: dict[str, np.ndarray] = {}
+    for note_id, vector in embeddings.items():
+        array = np.asarray(vector, dtype=np.float64)
+        norm = np.linalg.norm(array)
+        units[note_id] = array / norm if norm > 0 else array
+
+    def _age(result: RetrievalResult) -> tuple[str, str]:
+        """Sort key, oldest first."""
+        return result.note.created_at, result.note.id
+
+    # Oldest first, so a chain of updates carries the score all the way forward.
+    ranked: list[RetrievalResult] = []
+    for result in sorted(results, key=_age):
+        unit = units.get(result.note.id)
+        score = result.score
+        if unit is not None:
+            for older in ranked:
+                other = units.get(older.note.id)
+                if (
+                    other is not None
+                    and older.score > score
+                    and float(np.dot(unit, other)) >= RECENCY_SIMILARITY_THRESHOLD
+                    and result.q_value_boost >= older.q_value_boost
+                    and _as_relevant(result, older)
+                ):
+                    score = older.score
+        ranked.append(result.model_copy(update={"score": score}))
+
+    ranked.sort(key=lambda r: (r.score, *_age(r)), reverse=True)
+    return ranked
 
 
 def content_dedup(

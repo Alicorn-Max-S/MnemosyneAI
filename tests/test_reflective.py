@@ -353,6 +353,18 @@ class TestMasking:
         assert "n2" not in result.evidence
 
     @pytest.mark.asyncio
+    async def test_an_update_is_not_masked_as_a_repeat(self):
+        batches = [[
+            _result("n1", "I am on vacation in Miami"),
+            _result("n2", "I am on vacation in Cuba"),
+        ]]
+        reflective, _, _, _ = _build(batches, payloads=[_ANSWER_NOW])
+
+        result = await reflective.retrieve("a complex query", "peer-1")
+
+        assert {r.note.id for r in result.results} == {"n1", "n2"}
+
+    @pytest.mark.asyncio
     async def test_distinct_content_is_not_masked(self):
         batches = [
             [_result("n1", "alpha")],
@@ -367,10 +379,10 @@ class TestMasking:
         assert {r.note.id for r in result.results} == {"n1", "n2", "n3"}
 
     @pytest.mark.asyncio
-    async def test_masking_falls_back_to_ids_without_embedder(self):
+    async def test_masking_does_not_need_an_embedder(self):
         batches = [
             [_result("n1", "alpha")],
-            [_result("n1", "alpha"), _result("n2", "alpha")],
+            [_result("n1", "alpha"), _result("n2", "Alpha.")],
         ]
         retriever = _StubRetriever(batches)
         reflective = ReflectiveRetriever(
@@ -382,8 +394,8 @@ class TestMasking:
 
         result = await reflective.retrieve("a complex query", "peer-1")
 
-        # n1 is masked by ID; n2 survives because content masking needs vectors.
-        assert {r.note.id for r in result.results} == {"n1", "n2"}
+        # n1 is masked by ID; n2 says the same word for word.
+        assert {r.note.id for r in result.results} == {"n1"}
 
 
 # ── TestEarlyStopping ────────────────────────────────────────────
