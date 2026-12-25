@@ -1,5 +1,9 @@
 """Tests for SQLiteStore."""
 
+import asyncio
+import sqlite3
+from contextlib import closing
+
 import pytest
 import aiosqlite
 
@@ -29,7 +33,7 @@ class TestSchema:
             "SELECT value FROM config WHERE key = 'schema_version'"
         )
         row = await cursor.fetchone()
-        assert row[0] == "1"
+        assert row[0] == "2"
 
 
 # ── Peers ───────────────────────────────────────────────────────────
@@ -523,10 +527,10 @@ class TestMergeNotes:
         assert c.canonical_note_id is None
 
 
-# ── Get Unique Sessions ───────────────────────────────────────────
+# ── Count Occasions ───────────────────────────────────────────
 
 
-class TestGetUniqueSessions:
+class TestCountOccasions:
     async def test_counts_distinct_sessions(self, store):
         peer = await store.create_peer("Alice")
         s1 = await store.create_session(peer.id)
@@ -535,7 +539,7 @@ class TestGetUniqueSessions:
         n2 = await store.create_note(peer.id, "Note 2", session_id=s1.id)
         n3 = await store.create_note(peer.id, "Note 3", session_id=s2.id)
 
-        count = await store.get_unique_sessions_for_notes([n1.id, n2.id, n3.id])
+        count = await store.count_occasions([n1.id, n2.id, n3.id])
         assert count == 2
 
     async def test_null_sessions_excluded(self, store):
@@ -544,9 +548,221 @@ class TestGetUniqueSessions:
         n1 = await store.create_note(peer.id, "With session", session_id=s1.id)
         n2 = await store.create_note(peer.id, "No session")  # session_id=None
 
-        count = await store.get_unique_sessions_for_notes([n1.id, n2.id])
+        count = await store.count_occasions([n1.id, n2.id])
         assert count == 1
 
     async def test_empty_list_returns_zero(self, store):
-        count = await store.get_unique_sessions_for_notes([])
+        count = await store.count_occasions([])
         assert count == 0
+
+    async def test_one_long_session_counts_once_per_day(self, store):
+        peer = await store.create_peer("Alice")
+        session = await store.create_session(peer.id)
+        ids = []
+        for day in ("2026-01-01T08", "2026-01-01T23", "2026-01-02T08", "2026-01-09T08"):
+            note = await store.create_note(peer.id, "again", session_id=session.id)
+            await store.update_note(note.id, created_at=f"{day}:00:00.000Z")
+            ids.append(note.id)
+        assert await store.count_occasions(ids) == 3
+
+        await store.merge_notes(ids[0], ids[1:])
+        assert await store.count_occasions(ids[:1]) == 3
+
+
+# ── Transactions ────────────────────────────────────────────────────
+
+
+class TestTransactions:
+    async def _names(self, store, tmp_path) -> list[str]:
+        """Return the peers another connection sees, which are the saved ones."""
+        with closing(sqlite3.connect(tmp_path / "test.db")) as other:
+            return [r[0] for r in other.execute("SELECT name FROM peers ORDER BY name")]
+
+    async def test_commits_the_whole_block(self, store, tmp_path):
+        async with store.transaction():
+            await store.create_peer("a")
+            assert await self._names(store, tmp_path) == []
+            await store.create_peer("b")
+        assert await self._names(store, tmp_path) == ["a", "b"]
+
+    async def test_an_exception_undoes_the_whole_block(self, store, tmp_path):
+        with pytest.raises(RuntimeError):
+            async with store.transaction():
+                await store.create_peer("a")
+                raise RuntimeError
+        await store.create_peer("b")
+        assert await self._names(store, tmp_path) == ["b"]
+
+    async def test_another_tasks_write_does_not_save_an_unfinished_block(
+        self, store, tmp_path
+    ):
+        written, finish = asyncio.Event(), asyncio.Event()
+
+        async def _fails_halfway() -> None:
+            async with store.transaction():
+                await store.create_peer("half")
+                written.set()
+                await finish.wait()
+                raise RuntimeError
+
+        failing = asyncio.create_task(_fails_halfway())
+        await written.wait()
+        other = asyncio.create_task(store.create_peer("other"))
+        await asyncio.sleep(0.05)
+        assert not other.done()  # it waits for its turn
+        finish.set()
+        with pytest.raises(RuntimeError):
+            await failing
+        await other
+        assert await self._names(store, tmp_path) == ["other"]
+
+    async def test_a_cancelled_task_rolls_back_and_frees_the_lock(self, store, tmp_path):
+        written = asyncio.Event()
+
+        async def _hangs() -> None:
+            async with store.transaction():
+                await store.create_peer("half")
+                written.set()
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(_hangs())
+        await written.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(store.create_peer("next"), timeout=5)
+        assert await self._names(store, tmp_path) == ["next"]
+
+    async def test_cancelling_at_any_point_leaves_nothing_open(self, store):
+        for steps in range(12):
+            task = asyncio.create_task(store.create_peer(f"p{steps}"))
+            for _ in range(steps):
+                await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.wait_for(store.create_peer("next"), timeout=5)
+            assert not store._db.in_transaction
+
+    async def test_a_caught_inner_failure_undoes_only_the_inner_block(self, store, tmp_path):
+        async with store.transaction():
+            await store.create_peer("outer")
+            with pytest.raises(RuntimeError):
+                async with store.transaction():
+                    await store.create_peer("inner")
+                    raise RuntimeError
+        assert await self._names(store, tmp_path) == ["outer"]
+
+    async def test_many_tasks_writing_at_once(self, store):
+        peer = await store.create_peer("Alice")
+        await asyncio.gather(*(store.create_note(peer.id, f"note {i}") for i in range(50)))
+        assert await store.count_notes(peer.id) == 50
+
+
+# ── Deleting and invalidating ───────────────────────────────────────
+
+
+async def _inference(store, peer_id: str, evidence: list[str]) -> str:
+    """Store an inference that rests on the given notes and return its ID."""
+    note = await store.create_note(
+        peer_id, "The user likes quiet places", note_type="inference",
+        provenance="inferred", is_buffered=False,
+    )
+    for note_id in evidence:
+        await store.create_link(note.id, note_id, "derived_from")
+    return note.id
+
+
+class TestDeleteNote:
+    async def test_takes_everything_that_points_at_it(self, store):
+        peer = await store.create_peer("Alice")
+        note, other = [await store.create_note(peer.id, t) for t in ("gone", "stays")]
+        await store.create_link(note.id, other.id, "semantic")
+        await store.create_link(other.id, note.id, "causal")
+        await store.store_colbert_tokens(note.id, b"0000", 1)
+        await store.add_entity_mention(note.id, peer.id, "porto")
+        await store.update_note(other.id, correction_of=note.id, invalidated_by=note.id)
+
+        assert await store.delete_note(note.id) is True
+
+        assert await store.get_links(other.id) == []
+        assert await store.get_colbert_tokens([note.id]) == {}
+        assert await store.get_entity_mentions(peer.id, "porto") == []
+        other = await store.get_note(other.id)
+        assert (other.correction_of, other.invalidated_by) == (None, None)
+
+    async def test_returns_merged_copies_to_dedup(self, store):
+        peer = await store.create_peer("Alice")
+        ids = [(await store.create_note(peer.id, "same")).id for _ in range(3)]
+        await store.merge_notes(ids[0], ids[1:])
+        await store.delete_note(ids[0])
+        assert [n.id for n in await store.get_buffered_notes(peer.id)] == ids[1:]
+
+    async def test_retires_what_was_drawn_from_it(self, store):
+        peer = await store.create_peer("Alice")
+        gone, stays = [(await store.create_note(peer.id, t)).id for t in ("gone", "stays")]
+        inference = await _inference(store, peer.id, [gone, stays])
+        await store.mark_notes_dreamed([gone, stays])
+        await store.delete_note(gone)
+        assert (await store.get_note(inference)).is_invalidated
+        assert (await store.get_note(stays)).dreamed_at is None
+
+
+class TestInvalidateNote:
+    @pytest.mark.parametrize("corrected", [0, 1])
+    async def test_covers_the_whole_cluster(self, store, corrected):
+        peer = await store.create_peer("Alice")
+        ids = [(await store.create_note(peer.id, "same")).id for _ in range(3)]
+        await store.merge_notes(ids[0], ids[1:])
+        await store.invalidate_note(ids[corrected], invalidated_by="new")
+        notes = [await store.get_note(i) for i in ids]
+        assert [(n.is_invalidated, n.invalidated_by) for n in notes] == [(True, "new")] * 3
+
+    async def test_retires_inferences_and_wakes_the_remaining_evidence(self, store):
+        peer = await store.create_peer("Alice")
+        wrong, right, copy, apart = [
+            (await store.create_note(peer.id, t)).id
+            for t in ("wrong", "right", "right", "apart")
+        ]
+        await store.merge_notes(right, [copy])
+        first = await _inference(store, peer.id, [wrong, copy])
+        second = await _inference(store, peer.id, [first])
+        unrelated = await _inference(store, peer.id, [apart])
+        await store.mark_notes_dreamed([wrong, right, apart])
+
+        await store.invalidate_note(wrong)
+
+        assert (await store.get_note(first)).is_invalidated
+        assert (await store.get_note(second)).is_invalidated
+        assert not (await store.get_note(unrelated)).is_invalidated
+        assert (await store.get_note(right)).dreamed_at is None
+        assert (await store.get_note(apart)).dreamed_at is not None
+
+    async def test_a_derived_link_between_ordinary_notes_retires_nothing(self, store):
+        """The link prompt lets a model put one between two things the user said."""
+        peer = await store.create_peer("Alice")
+        old = await store.create_note(peer.id, "I live in Berlin")
+        said = await store.create_note(peer.id, "My flat in Berlin has a balcony")
+        await store.create_link(said.id, old.id, "derived_from")
+        await store.invalidate_note(old.id)
+        assert not (await store.get_note(said.id)).is_invalidated
+
+    async def test_no_search_count_or_listing_returns_it(self, store):
+        peer = await store.create_peer("Alice")
+        seed = await store.create_note(peer.id, "seed", is_buffered=False)
+        wrong = await store.create_note(peer.id, "wrong quantum", durability="permanent")
+        await store.create_link(seed.id, wrong.id, "semantic")
+        await store.invalidate_note(wrong.id)
+
+        assert await store.fts_search("quantum", peer.id) == []
+        assert await store.fts_search_ranked("quantum", peer.id) == []
+        assert await store.get_permanent_notes(peer.id) == []
+        assert await store.get_linked_notes([seed.id]) == []
+        assert await store.get_qvalues(peer.id) == {seed.id: 0.0}
+        assert [n.id for n in await store.get_notes_by_qvalue(peer.id)] == [seed.id]
+        assert await store.count_notes(peer.id) == 1
+
+    async def test_merged_notes_are_not_counted(self, store):
+        peer = await store.create_peer("Alice")
+        ids = [(await store.create_note(peer.id, "same")).id for _ in range(3)]
+        await store.merge_notes(ids[0], ids[1:])
+        assert await store.count_notes(peer.id) == 1

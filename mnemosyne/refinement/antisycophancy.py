@@ -35,6 +35,7 @@ from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import RetrievalResult
 from mnemosyne.utils.unionfind import UnionFind
 from mnemosyne.vectors.embedder import Embedder
+from mnemosyne.vectors.notes import note_vectors
 
 logger = logging.getLogger(__name__)
 
@@ -60,26 +61,31 @@ async def enforce_topic_diversity(
     results: list[RetrievalResult],
     embedder: Embedder,
     cap: float = ANTISYC_TOPIC_CLUSTER_CAP,
+    vectors: dict[str, list[float]] | None = None,
 ) -> list[RetrievalResult]:
     """Cap the share of a result set any one topic may occupy.
 
     Results are clustered by embedding cosine similarity above
-    ``ANTISYC_CLUSTER_SIMILARITY`` using the same union-find approach as batch
-    dedup. A cluster holding more than `cap` of the set loses its lowest-scored
-    members until it fits, which frees those slots for next-best results from
-    other clusters once the caller truncates to its limit.
+    ``ANTISYC_CLUSTER_SIMILARITY`` using union-find. A cluster holding more than
+    `cap` of the set loses its lowest-scored members until it fits, which frees
+    those slots for next-best results from other clusters once the caller
+    truncates to its limit.
 
     A set that collapses into a single cluster is returned untouched: there is
     no diversity to enforce, and trimming it would mean answering a focused
     question with fewer memories for no gain.
+
+    `vectors` holds note vectors the caller already has, by note ID. Only notes
+    missing from it are embedded.
     """
     if len(results) <= 1:
         return list(results)
 
-    vectors = await asyncio.to_thread(
-        embedder.embed_documents, [r.note.content for r in results]
-    )
-    units = [_unit(v) for v in vectors]
+    known = dict(vectors or {})
+    missing = [r.note for r in results if r.note.id not in known]
+    if missing:
+        known.update(await asyncio.to_thread(note_vectors, missing, embedder))
+    units = [_unit(known[r.note.id]) for r in results]
     ids = [r.note.id for r in results]
 
     union_find = UnionFind(ids)

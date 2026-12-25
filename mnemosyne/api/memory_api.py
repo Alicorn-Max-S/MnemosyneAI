@@ -3,7 +3,6 @@
 import asyncio
 import logging
 import os
-import re
 
 from mnemosyne.config import (
     DEFAULT_DATA_DIR,
@@ -61,8 +60,10 @@ from mnemosyne.refinement import (
     create_router,
 )
 from mnemosyne.retrieval import create_retriever
+from mnemosyne.retrieval.keywords import build_fts_query
 from mnemosyne.retrieval.scorer import compute_importance
 from mnemosyne.vectors.embedder import Embedder
+from mnemosyne.vectors.notes import search_live_notes
 from mnemosyne.vectors.zvec_store import ZvecStore
 
 logger = logging.getLogger(__name__)
@@ -153,7 +154,7 @@ class MemoryAPI:
         )
 
         # Adaptive routing; the MemR3 loop behind it needs an LLM client
-        self._router = create_router(self._embedder)
+        self._router = create_router(self._embedder, self._zvec)
 
         # LLM clients (optional). Without a key complex queries still route, but
         # cannot reflect, and there is no fact extraction and no Dreamer.
@@ -409,6 +410,19 @@ class MemoryAPI:
         logger.info("Added note %s for peer %s", note.id, peer_id)
         return note
 
+    async def delete_note(self, note_id: str) -> bool:
+        """Delete a note and its vector. Returns whether the note existed.
+
+        This removes the note only. The message it came from stays.
+        """
+        deleted = await self._sqlite.delete_note(note_id)
+        if deleted:
+            try:
+                await asyncio.to_thread(self._zvec.delete, note_id)
+            except Exception:
+                logger.warning("Note %s is deleted but its vector is not", note_id)
+        return deleted
+
     async def requeue_failed_messages(self) -> int:
         """Retry messages whose fact extraction ran out of attempts.
 
@@ -548,37 +562,24 @@ class MemoryAPI:
 
     # ── Search ─────────────────────────────────────────────────────
 
-    @staticmethod
-    def _sanitize_fts_query(query: str) -> str:
-        """Strip characters that are special in FTS5 query syntax."""
-        # Keep only word characters and whitespace, then collapse spaces
-        cleaned = re.sub(r"[^\w\s]", " ", query)
-        tokens = cleaned.split()
-        return " ".join(tokens) if tokens else ""
-
     async def search_keyword(
         self, query: str, peer_id: str, limit: int = 20
     ) -> list[Note]:
-        """Full-text keyword search, returning notes without scores."""
-        sanitized = self._sanitize_fts_query(query)
-        if not sanitized:
+        """Find notes with any telling word of the query, best match first."""
+        fts_query = build_fts_query(query)
+        if not fts_query:
             return []
-        results = await self._sqlite.fts_search(sanitized, peer_id, limit)
+        results = await self._sqlite.fts_search(fts_query, peer_id, limit)
         return [note for note, _ in results]
 
     async def search_vector(
         self, query: str, peer_id: str, top_k: int = 20
     ) -> list[tuple[Note, float]]:
-        """Semantic vector search filtered by peer."""
+        """Semantic vector search over the peer's live notes."""
         query_embedding = await asyncio.to_thread(self._embedder.embed_query, query)
-        vec_results = await asyncio.to_thread(self._zvec.search, query_embedding, top_k)
-
-        results: list[tuple[Note, float]] = []
-        for hit in vec_results:
-            note = await self._sqlite.get_note(hit["id"])
-            if note is not None and note.peer_id == peer_id:
-                results.append((note, hit["score"]))
-        return results
+        return await search_live_notes(
+            self._sqlite, self._zvec, query_embedding, peer_id, top_k
+        )
 
     async def search_hybrid(
         self, query: str, peer_id: str, limit: int = 10

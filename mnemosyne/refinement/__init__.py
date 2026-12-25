@@ -44,9 +44,9 @@ def create_agent_topic_tracker(db) -> AgentTopicTracker:
     return AgentTopicTracker(db)
 
 
-def create_router(embedder=None) -> RetrievalRouter:
-    """Factory to create a RetrievalRouter, optionally with an embedder."""
-    return RetrievalRouter(embedder=embedder)
+def create_router(embedder=None, zvec=None) -> RetrievalRouter:
+    """Factory to create a RetrievalRouter, optionally with an embedder and vectors."""
+    return RetrievalRouter(embedder=embedder, zvec=zvec)
 
 
 def create_reflective_retriever(

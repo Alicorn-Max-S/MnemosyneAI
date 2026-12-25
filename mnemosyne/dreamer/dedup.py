@@ -1,18 +1,13 @@
-"""Batch deduplication of buffered notes using cosine similarity and union-find."""
+"""Batch deduplication of buffered notes that repeat each other word for word."""
 
-import asyncio
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
 
-import numpy as np
-
-from mnemosyne.config import DEDUP_COSINE_THRESHOLD, DEDUP_MIN_CLUSTER_SIZE
 from mnemosyne.db.sqlite_store import SQLiteStore
+from mnemosyne.models import Note
 from mnemosyne.retrieval.scorer import compute_importance
 from mnemosyne.utils.text import wording
-from mnemosyne.utils.unionfind import UnionFind as _UnionFind
-from mnemosyne.vectors.embedder import Embedder
 
 logger = logging.getLogger(__name__)
 
@@ -27,12 +22,15 @@ class DedupResult:
 
 
 class DedupProcessor:
-    """Deduplicates buffered notes for a peer using embedding cosine similarity."""
+    """Merges a peer's word-for-word repeats and scores every buffered note.
 
-    def __init__(self, db: SQLiteStore, embedder: Embedder) -> None:
-        """Initialize with database and embedder references."""
+    Similar wording is not enough: "my sister is a vet" and "my brother is a vet"
+    are closer to each other than many pairs that do say the same thing.
+    """
+
+    def __init__(self, db: SQLiteStore) -> None:
+        """Initialize with a database reference."""
         self._db = db
-        self._embedder = embedder
 
     async def run(self, peer_id: str) -> DedupResult:
         """Run dedup on all buffered notes for a peer.
@@ -44,74 +42,40 @@ class DedupProcessor:
 
         Returns a DedupResult summarizing what happened.
         """
-        buffered = await self._db.get_buffered_notes(peer_id)
-        if not buffered:
-            return DedupResult(notes_processed=0, clusters_found=0, notes_merged=0)
+        async with self._db.transaction():
+            buffered = await self._db.get_buffered_notes(peer_id)
+            if not buffered:
+                return DedupResult(notes_processed=0, clusters_found=0, notes_merged=0)
 
-        notes = buffered + await self._db.get_canonical_notes(peer_id)
-        texts = [n.content for n in notes]
-        embeddings = await asyncio.to_thread(self._embedder.embed_documents, texts)
-        emb = np.array(embeddings)
+            clusters: dict[str, list[Note]] = defaultdict(list)
+            for note in buffered + await self._db.get_canonical_notes(peer_id):
+                # Without a single word left to compare, a note is only itself.
+                clusters[wording(note.content) or note.id].append(note)
 
-        # Cosine similarity of new notes to all notes (embeddings are already
-        # L2-normalized). Pairs of earlier notes were settled by earlier runs.
-        sim_matrix = np.dot(emb[:len(buffered)], emb.T)
+            result = DedupResult(len(buffered), clusters_found=0, notes_merged=0)
+            for notes in clusters.values():
+                if any(n.is_buffered for n in notes):
+                    await self._settle(notes, result)
+        return result
 
-        # Union-find clustering
-        ids = [n.id for n in notes]
-        uf = _UnionFind(ids)
-        for i, j in np.argwhere(sim_matrix >= DEDUP_COSINE_THRESHOLD):
-            if i != j:
-                uf.union(ids[i], ids[j])
-
-        # Group by root
-        clusters: dict[str, list[int]] = defaultdict(list)
-        for idx, nid in enumerate(ids):
-            clusters[uf.find(nid)].append(idx)
-
-        clusters_found = 0
-        total_merged = 0
-        for indices in clusters.values():
-            cluster_notes = [notes[i] for i in indices]
-            if not any(n.is_buffered for n in cluster_notes):
-                continue  # an earlier note that nothing new resembles
-
-            # What looks like a repeat may be an update ("in Cuba" after "in
-            # Miami"), and only the canonical note reaches the Dreamer. So the
-            # latest statement wins, the user's own correction first; if it only
-            # repeats a note word for word, the one already kept stays.
-            latest = max(
-                cluster_notes,
-                key=lambda n: (n.correction_of is not None, n.created_at, n.id),
+    async def _settle(self, notes: list[Note], result: DedupResult) -> None:
+        """Merge notes that say the same words, and set their importance."""
+        # The user's own correction stands for the others, otherwise the earliest.
+        canonical = min(notes, key=lambda n: (n.correction_of is None, n.created_at, n.id))
+        merged_ids = [n.id for n in notes if n.id != canonical.id]
+        if merged_ids:
+            await self._db.merge_notes(canonical.id, merged_ids)
+            result.clusters_found += 1
+            result.notes_merged += len(merged_ids)
+            logger.info(
+                "Dedup cluster: canonical=%s, merged=%d notes", canonical.id, len(merged_ids)
             )
-            canonical = min(
-                (n for n in cluster_notes if wording(n.content) == wording(latest.content)),
-                key=lambda n: (n.is_buffered, n.created_at, n.id),
+
+        # Merged duplicates stay retrievable, so they need a score as well.
+        occasions = await self._db.count_occasions([canonical.id])
+        for note in notes:
+            await self._db.update_note(
+                note.id,
+                importance=compute_importance(note.emotional_weight, occasions),
+                is_buffered=False,
             )
-            cluster_ids = [n.id for n in cluster_notes]
-
-            if len(cluster_notes) >= DEDUP_MIN_CLUSTER_SIZE:
-                merged_ids = [nid for nid in cluster_ids if nid != canonical.id]
-                await self._db.merge_notes(canonical.id, merged_ids)
-                clusters_found += 1
-                total_merged += len(merged_ids)
-                logger.info(
-                    "Dedup cluster: canonical=%s, merged=%d notes",
-                    canonical.id,
-                    len(merged_ids),
-                )
-
-            # Merged duplicates stay retrievable, so they need a score as well.
-            unique_sessions = await self._db.count_cluster_sessions(canonical.id)
-            for note in cluster_notes:
-                await self._db.update_note(
-                    note.id,
-                    importance=compute_importance(note.emotional_weight, unique_sessions),
-                    is_buffered=False,
-                )
-
-        return DedupResult(
-            notes_processed=len(buffered),
-            clusters_found=clusters_found,
-            notes_merged=total_merged,
-        )

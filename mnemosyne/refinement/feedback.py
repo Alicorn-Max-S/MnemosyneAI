@@ -149,7 +149,8 @@ class FeedbackProcessor:
     ) -> Note:
         """Replace a contradicted memory with a user-confirmed one.
 
-        Invalidates the old note (never deletes it), creates a replacement
+        Invalidates the old note with its merged copies and the inferences drawn
+        from it (never deletes them), creates a replacement
         carrying the user's wording at full confidence and at least the old
         note's importance, indexes the replacement for vector search and ColBERT
         reranking, and penalizes the old note's Q-value.
@@ -159,25 +160,40 @@ class FeedbackProcessor:
         Raises:
             ValueError: If note_id does not exist.
         """
-        old_note = await self._db.get_note(note_id)
-        if old_note is None:
-            raise ValueError(f"Cannot correct unknown note {note_id!r}")
+        # 1. The whole correction or none of it, so that the old and the new fact
+        #    are never both live. The replacement is searchable through FTS5 now.
+        async with self._db.transaction():
+            old_note = await self._db.get_note(note_id)
+            if old_note is None:
+                raise ValueError(f"Cannot correct unknown note {note_id!r}")
 
-        # 1. Create the replacement — the user's statement always wins.
-        replacement = await self._db.create_note(
-            peer_id=peer_id,
-            content=correction_text,
-            session_id=session_id,
-            note_type=old_note.note_type,
-            provenance=FEEDBACK_REPLACEMENT_PROVENANCE,
-            durability=old_note.durability,
-            emotional_weight=old_note.emotional_weight,
-            importance=max(
-                old_note.importance, compute_importance(old_note.emotional_weight)
-            ),
-            confidence=FEEDBACK_REPLACEMENT_CONFIDENCE,
-            correction_of=note_id,
-        )
+            # The user's statement always wins.
+            replacement = await self._db.create_note(
+                peer_id=peer_id,
+                content=correction_text,
+                session_id=session_id,
+                note_type=old_note.note_type,
+                provenance=FEEDBACK_REPLACEMENT_PROVENANCE,
+                durability=old_note.durability,
+                emotional_weight=old_note.emotional_weight,
+                importance=max(
+                    old_note.importance, compute_importance(old_note.emotional_weight)
+                ),
+                confidence=FEEDBACK_REPLACEMENT_CONFIDENCE,
+                correction_of=note_id,
+            )
+            await self._db.update_note(
+                note_id, confidence=FEEDBACK_CORRECTION_CONFIDENCE
+            )
+            await self._db.invalidate_note(note_id, invalidated_by=replacement.id)
+            await self._qvalue.update(note_id, QVALUE_NEGATIVE_REWARD)
+            await self._db.create_feedback_event(
+                peer_id=peer_id,
+                note_ids=[note_id],
+                feedback_type=FEEDBACK_TYPE_CORRECTION,
+                session_id=session_id,
+                correction_text=correction_text,
+            )
 
         # 2. Embed and store in Zvec. Best-effort: a vector-store failure must
         #    not lose the correction, which is already durable in SQLite + FTS5.
@@ -195,24 +211,6 @@ class FeedbackProcessor:
                 replacement.id,
             )
         await store_note_tokens(self._db, self._reranker, [replacement])
-
-        # 3. Invalidate the old note and drop its confidence.
-        await self._db.update_note(
-            note_id, confidence=FEEDBACK_CORRECTION_CONFIDENCE
-        )
-        await self._db.invalidate_note(note_id, invalidated_by=replacement.id)
-
-        # 4. Penalize the old note's learned utility.
-        await self._qvalue.update(note_id, QVALUE_NEGATIVE_REWARD)
-
-        # 5. Record the event for analytics.
-        await self._db.create_feedback_event(
-            peer_id=peer_id,
-            note_ids=[note_id],
-            feedback_type=FEEDBACK_TYPE_CORRECTION,
-            session_id=session_id,
-            correction_text=correction_text,
-        )
 
         logger.info("Corrected note %s -> replacement %s", note_id, replacement.id)
         return replacement

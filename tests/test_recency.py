@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from mnemosyne.config import MMR_SIMILARITY_THRESHOLD, RECENCY_SIMILARITY_THRESHOLD
 from mnemosyne.dreamer.dedup import DedupProcessor
 from mnemosyne.models import Note, RetrievalResult
 from mnemosyne.refinement.feedback import FeedbackProcessor
@@ -63,17 +64,38 @@ def test_without_reranker_scores_must_be_close():
     assert _order(far) == ["old", "new"]
 
 
-async def test_dedup_keeps_the_newest_wording_as_canonical(store):
+async def test_dedup_keeps_an_update_as_a_note_of_its_own(store):
     peer = await store.create_peer("me")
-    dedup = DedupProcessor(store, FakeEmbedder())
+    dedup = DedupProcessor(store)
     text = "on vacation this week with the whole family in"
-    old = await store.create_note(peer.id, f"{text} Miami", is_buffered=True)
-    await dedup.run(peer.id)
-    new = await store.create_note(peer.id, f"{text} Cuba", is_buffered=True)
-    await dedup.run(peer.id)
+    ids = []
+    for place in ("Miami", "Cuba"):
+        ids.append((await store.create_note(peer.id, f"{text} {place}")).id)
+        await dedup.run(peer.id)
 
-    assert [n.id for n in await store.get_canonical_notes(peer.id)] == [new.id]
-    assert (await store.get_note(old.id)).canonical_note_id == new.id
+    assert [n.id for n in await store.get_canonical_notes(peer.id)] == ids
+
+
+async def test_newest_goes_first_without_the_reranker(store):
+    """The order must survive the final score, not only decide what MMR keeps."""
+    embedder, zvec = FakeEmbedder(), FakeZvec()
+    retriever = Retriever(store, zvec, embedder, enable_antisycophancy=False)
+    peer = await store.create_peer("me")
+    text = "on vacation this week in"
+    old = await store.create_note(peer.id, f"{text} Miami")
+    new = await store.create_note(peer.id, f"{text} Cuba")
+    # The older note is found slightly better: it is first in both searches.
+    vector = np.asarray(embedder.embed_document(old.content))
+    zvec.insert(old.id, vector.tolist())
+    zvec.insert(new.id, embedder.embed_document(new.content))
+    similarity = float(vector @ np.asarray(embedder.embed_document(new.content)))
+    assert RECENCY_SIMILARITY_THRESHOLD <= similarity < MMR_SIMILARITY_THRESHOLD
+
+    results = await retriever.retrieve("vacation week Miami", peer.id)
+
+    by_id = {r.note.id: r for r in results}
+    assert by_id[old.id].composite_score > by_id[new.id].composite_score
+    assert [r.note.id for r in results] == [new.id, old.id]
 
 
 @pytest.mark.parametrize("memories", [2, 12])

@@ -263,3 +263,19 @@ class TestErrorHandling:
     def test_empty_query_routes_simple(self, router):
         """An empty query is structurally simple, leaving one signal."""
         assert router.classify("", _results(_NARROW_SPREAD)) == ROUTER_SIMPLE
+
+
+def test_distance_signal_reads_stored_vectors():
+    """Notes in the vector store are not embedded again."""
+    from tests.fakes import FakeEmbedder, FakeZvec
+
+    embedder, zvec = FakeEmbedder(), FakeZvec()
+    note = Note(id="n", peer_id="p", content="cats", created_at="2026-01-01", updated_at="2026-01-01")
+    result = RetrievalResult(
+        note=note, score=1.0, rrf_score=1.0, decay_strength=1.0, provenance_weight=1.0,
+        fatigue_factor=1.0, inference_discount=1.0, source="both",
+    )
+    # The stored vector is far from the query, the text itself is not.
+    zvec.insert("n", embedder.embed_document("something else entirely"))
+    assert RetrievalRouter(embedder)._distance_signal("cats", [result], embedder) is False
+    assert RetrievalRouter(embedder, zvec)._distance_signal("cats", [result], embedder) is True

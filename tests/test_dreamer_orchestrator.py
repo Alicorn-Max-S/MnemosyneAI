@@ -445,11 +445,11 @@ class TestDreamerOrchestrator:
     async def test_dedup_runs_before_batch(
         self, store, embedder, zvec, mock_gemini, mock_deriver
     ):
-        """Verify dedup merges near-duplicates before Gemini submission."""
+        """Verify dedup merges repeats before Gemini submission."""
         peer = await store.create_peer("Alice")
-        # Two very similar notes — should be merged by dedup
+        # The same words twice — should be merged by dedup
         await store.create_note(peer.id, "The cat sat on the mat", importance=0.5)
-        await store.create_note(peer.id, "The cat sat on the mat today", importance=0.3)
+        await store.create_note(peer.id, "the cat sat on the mat.", importance=0.3)
         # One different note
         await store.create_note(peer.id, "Quantum physics research", importance=0.4)
 
@@ -463,5 +463,5 @@ class TestDreamerOrchestrator:
         orch = DreamerOrchestrator(store, embedder, zvec, mock_gemini, mock_deriver)
         result = await orch.run_cycle(peer.id)
 
-        # The two similar notes should have been merged
-        assert result.notes_deduped >= 1
+        # The two repeats should have been merged
+        assert result.notes_deduped == 1

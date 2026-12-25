@@ -32,13 +32,14 @@ from mnemosyne.config import (
 logger = logging.getLogger(__name__)
 
 
-def compute_importance(emotional_weight: float, unique_sessions: int = 1) -> float:
-    """Compute importance from emotional weight and cross-session frequency.
+def compute_importance(emotional_weight: float, occasions: int = 1) -> float:
+    """Compute importance from emotional weight and how often it came up.
 
     A note always counts as mentioned at least once, so the result is above
-    zero even for a neutral note that has no session attached.
+    zero even for a neutral note that has no session attached. An occasion is a
+    distinct pair of session and day.
     """
-    frequency = 1 - exp(-IMPORTANCE_FREQUENCY_RATE * max(unique_sessions, 1))
+    frequency = 1 - exp(-IMPORTANCE_FREQUENCY_RATE * max(occasions, 1))
     return (
         emotional_weight * IMPORTANCE_EMOTIONAL_WEIGHT
         + frequency * IMPORTANCE_FREQUENCY_WEIGHT

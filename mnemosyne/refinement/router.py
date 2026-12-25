@@ -1,6 +1,6 @@
 """Adaptive retrieval routing — decides whether a query needs the MemR3 loop.
 
-Classification is pure local computation: no LLM call, no database access. Four
+Classification is pure local computation: no LLM call, no SQLite access. Four
 independent signals vote, and the query is routed to the expensive reflective
 loop only when at least ROUTER_COMPLEX_SIGNAL_COUNT of them fire. Any failure
 routes to "simple" — a misclassification must never cost the user an LLM round
@@ -24,6 +24,8 @@ from mnemosyne.config import (
 )
 from mnemosyne.models import RetrievalResult
 from mnemosyne.vectors.embedder import Embedder
+from mnemosyne.vectors.notes import note_vectors
+from mnemosyne.vectors.zvec_store import ZvecStore
 
 logger = logging.getLogger(__name__)
 
@@ -77,9 +79,15 @@ _DISTANCE_CUTOFF = ROUTER_DISTANCE_PERCENTILE / 100.0
 class RetrievalRouter:
     """Classifies queries as "simple" or "complex" for adaptive retrieval."""
 
-    def __init__(self, embedder: Embedder | None = None) -> None:
-        """Initialize with an optional embedder used by the distance signal."""
+    def __init__(
+        self, embedder: Embedder | None = None, zvec: ZvecStore | None = None
+    ) -> None:
+        """Initialize with an optional embedder used by the distance signal.
+
+        With `zvec`, that signal reads the notes' stored vectors.
+        """
         self._embedder = embedder
+        self._zvec = zvec
 
     # ── Signals ─────────────────────────────────────────────────────
 
@@ -131,9 +139,9 @@ class RetrievalRouter:
 
         top = candidates[:ROUTER_DISTANCE_TOP_K]
         query_vec = _unit(embedder.embed_query(query))
-        doc_vecs = embedder.embed_documents([c.note.content for c in top])
+        doc_vecs = note_vectors([c.note for c in top], embedder, self._zvec)
 
-        distances = [1.0 - float(np.dot(query_vec, _unit(v))) for v in doc_vecs]
+        distances = [1.0 - float(np.dot(query_vec, _unit(v))) for v in doc_vecs.values()]
         if not distances:
             return False
 

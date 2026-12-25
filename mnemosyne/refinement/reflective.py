@@ -204,7 +204,7 @@ class ReflectiveRetriever:
                 continue
             mask_ids.add(result.note.id)
             text = wording(result.note.content)
-            if text in mask_texts:
+            if text and text in mask_texts:
                 logger.debug("Masked repeated note %s", result.note.id)
                 continue
             mask_texts.add(text)

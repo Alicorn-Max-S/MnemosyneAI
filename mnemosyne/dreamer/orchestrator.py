@@ -69,7 +69,7 @@ class DreamerOrchestrator:
         self._zvec = zvec
         self._gemini = gemini_client
         self._deriver = deriver
-        self._dedup = DedupProcessor(db, embedder)
+        self._dedup = DedupProcessor(db)
         self._processor = DreamerProcessor(db, embedder, zvec, colbert_reranker)
         self._graph = MAGMAGraph(db)
 

@@ -4,6 +4,12 @@ __pycache__/
 *.egg-info/
 .venv/
 *.db
+*.db-wal
+*.db-shm
+*.bak
 data/
+mnemosyne_data/
+llm_settings.json
+access_token
 .api_key
 .env

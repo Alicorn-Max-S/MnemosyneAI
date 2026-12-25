@@ -62,6 +62,10 @@ class FakeZvec:
         for note_id, embedding in items:
             self.insert(note_id, embedding)
 
+    def fetch(self, note_ids: list[str]) -> dict[str, list[float]]:
+        """Return the stored embeddings of the given notes."""
+        return {i: self._vectors[i].tolist() for i in note_ids if i in self._vectors}
+
     def search(self, query_embedding: list[float], top_k: int) -> list[dict]:
         """Return the nearest embeddings, best first."""
         query = np.asarray(query_embedding)

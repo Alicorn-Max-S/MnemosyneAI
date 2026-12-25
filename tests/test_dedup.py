@@ -2,15 +2,10 @@
 
 import pytest
 
-from mnemosyne.db.sqlite_store import SQLiteStore
-from mnemosyne.dreamer.dedup import DedupProcessor, DedupResult, _UnionFind
-from mnemosyne.vectors.embedder import Embedder
-
-
-@pytest.fixture(scope="module")
-def embedder() -> Embedder:
-    """Module-scoped embedder — model loading is expensive."""
-    return Embedder()
+from mnemosyne.dreamer.dedup import DedupProcessor, DedupResult
+from mnemosyne.retrieval.scorer import compute_importance
+from mnemosyne.utils.text import wording
+from mnemosyne.utils.unionfind import UnionFind as _UnionFind
 
 
 # ── UnionFind ──────────────────────────────────────────────────────
@@ -43,84 +38,129 @@ class TestUnionFind:
         assert uf.find("a") == root_before
 
 
+# ── Wording ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    ("My sister is a vet", "my  sister is a VET."),
+    ("I said “no”, twice!", 'I said "no" twice'),
+    ("It’s Anna's", "It's Anna’s"),
+    ("Rent (now $900).", "Rent now $900"),
+])
+def test_same_wording(first, second):
+    assert wording(first) == wording(second) != ""
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    ("I use C#", "I use C++"),
+    ("I use C", "I use C++"),
+    ("It is -5 outside", "It is 5 outside"),
+    ("It weighs 5.5 kilos", "It weighs 55 kilos"),
+    ("It grew by 5%", "It grew by 5"),
+    ("The shelf is 5' long", 'The shelf is 5" long'),
+    ("I'm allergic to shellfish?", "I'm allergic to shellfish."),
+    ("👍", "👎"),
+])
+def test_different_wording(first, second):
+    assert wording(first) != wording(second)
+
+
 # ── DedupProcessor ─────────────────────────────────────────────────
 
 
 class TestDedupProcessor:
-    async def test_clusters_similar_notes(self, store, embedder):
+    async def test_merges_word_for_word_repeats(self, store):
         peer = await store.create_peer("Alice")
-        # Near-duplicate content
-        await store.create_note(peer.id, "The cat sat on the mat", importance=0.5)
-        await store.create_note(peer.id, "The cat sat on the mat today", importance=0.3)
-        # Different content
-        await store.create_note(peer.id, "Quantum computing breakthroughs in 2026", importance=0.4)
+        await store.create_note(peer.id, "The cat sat on the mat")
+        await store.create_note(peer.id, "the cat sat on the mat.")
+        await store.create_note(peer.id, "Quantum computing breakthroughs in 2026")
 
-        proc = DedupProcessor(store, embedder)
-        result = await proc.run(peer.id)
+        result = await DedupProcessor(store).run(peer.id)
 
-        assert isinstance(result, DedupResult)
-        assert result.notes_processed == 3
-        # The two cat notes should cluster
-        assert result.clusters_found >= 1
-        assert result.notes_merged >= 1
+        assert result == DedupResult(notes_processed=3, clusters_found=1, notes_merged=1)
 
-    async def test_canonical_has_highest_importance(self, store, embedder):
-        peer = await store.create_peer("CanonTest")
-        n1 = await store.create_note(peer.id, "Dogs are loyal companions", importance=0.3)
-        n2 = await store.create_note(peer.id, "Dogs are loyal and faithful companions", importance=0.9)
+    @pytest.mark.parametrize(("first", "second"), [
+        ("My rent is $900 a month", "My rent is $1400 a month"),
+        ("My sister is a vet", "My brother is a vet"),
+        ("I'm allergic to peanuts", "I'm allergic to shellfish"),
+        ("I love hiking in the mountains", "Mountain hikes are my favourite thing"),
+        ("I don't eat meat", "I'm a vegetarian"),
+        ("I live in Berlin", "I moved to Munich"),
+        ("...", "!!!"),
+    ])
+    async def test_similar_notes_stay_separate(self, store, first, second):
+        peer = await store.create_peer("Alice")
+        for content in (first, second):
+            await store.create_note(peer.id, content)
+        assert (await DedupProcessor(store).run(peer.id)).notes_merged == 0
+        assert len(await store.get_canonical_notes(peer.id)) == 2
 
-        proc = DedupProcessor(store, embedder)
-        await proc.run(peer.id)
+    async def test_the_earliest_note_is_canonical_and_sums_evidence(self, store):
+        peer = await store.create_peer("Alice")
+        ids = [
+            (await store.create_note(peer.id, "Dogs are loyal", importance=i / 10)).id
+            for i in range(3)
+        ]
+        await DedupProcessor(store).run(peer.id)
+        notes = [await store.get_note(i) for i in ids]
+        assert [n.canonical_note_id for n in notes] == [None, ids[0], ids[0]]
+        assert notes[0].evidence_count == 3
 
-        # n2 has higher importance, so should be canonical
-        note1 = await store.get_note(n1.id)
-        note2 = await store.get_note(n2.id)
-        # The lower-importance note should point to the higher one
-        if note1.canonical_note_id is not None:
-            assert note1.canonical_note_id == n2.id
-            assert note2.canonical_note_id is None
-        # If they didn't cluster (threshold edge case), both stay None
-        # which is also acceptable
+    async def test_a_correction_is_canonical_over_an_earlier_note(self, store):
+        peer = await store.create_peer("Alice")
+        wrong = await store.create_note(peer.id, "I live in Berlin")
+        early = await store.create_note(peer.id, "I live in Munich")
+        await DedupProcessor(store).run(peer.id)
+        fixed = await store.create_note(peer.id, "I live in Munich", correction_of=wrong.id)
+        await DedupProcessor(store).run(peer.id)
+        assert (await store.get_note(early.id)).canonical_note_id == fixed.id
+        assert (await store.get_note(fixed.id)).canonical_note_id is None
 
-    async def test_sums_evidence_count(self, store, embedder):
-        peer = await store.create_peer("EvidenceTest")
-        n1 = await store.create_note(peer.id, "The sky is blue and beautiful", importance=0.8)
-        n2 = await store.create_note(peer.id, "The sky is blue and very beautiful", importance=0.2)
+    async def test_said_again_after_a_correction_is_a_new_note(self, store):
+        peer = await store.create_peer("Alice")
+        old = await store.create_note(peer.id, "I live in Berlin")
+        await store.invalidate_note(old.id)
+        again = await store.create_note(peer.id, "I live in Berlin")
+        await DedupProcessor(store).run(peer.id)
+        assert [n.id for n in await store.get_canonical_notes(peer.id)] == [again.id]
 
-        proc = DedupProcessor(store, embedder)
-        result = await proc.run(peer.id)
+    async def test_importance_counts_the_days_of_one_long_session(self, store):
+        peer = await store.create_peer("Alice")
+        session = await store.create_session(peer.id)
+        for day in (1, 1, 2):
+            note = await store.create_note(peer.id, "I run", session_id=session.id)
+            await store.update_note(note.id, created_at=f"2026-01-0{day}T08:00:00.000Z")
+        await DedupProcessor(store).run(peer.id)
+        for note in await store.list_notes(peer.id):
+            assert note.importance == pytest.approx(compute_importance(0.5, 2))
 
-        if result.notes_merged > 0:
-            canonical = await store.get_note(n2.id)  # the newer wording
-            assert canonical.evidence_count >= 2
-
-    async def test_handles_no_buffered_notes(self, store, embedder):
+    async def test_handles_no_buffered_notes(self, store):
         peer = await store.create_peer("Empty")
-        proc = DedupProcessor(store, embedder)
+        proc = DedupProcessor(store)
         result = await proc.run(peer.id)
 
         assert result.notes_processed == 0
         assert result.clusters_found == 0
         assert result.notes_merged == 0
 
-    async def test_handles_single_note(self, store, embedder):
+    async def test_handles_single_note(self, store):
         peer = await store.create_peer("Single")
         await store.create_note(peer.id, "Just one note here")
 
-        proc = DedupProcessor(store, embedder)
+        proc = DedupProcessor(store)
         result = await proc.run(peer.id)
 
         assert result.notes_processed == 1
         assert result.clusters_found == 0
         assert result.notes_merged == 0
 
-    async def test_dissimilar_notes_stay_separate(self, store, embedder):
+    async def test_dissimilar_notes_stay_separate(self, store):
         peer = await store.create_peer("Dissimilar")
         await store.create_note(peer.id, "Python is a programming language for software development", importance=0.5)
         await store.create_note(peer.id, "The Eiffel Tower is located in Paris France", importance=0.5)
         await store.create_note(peer.id, "Chocolate cake recipe with vanilla frosting", importance=0.5)
 
-        proc = DedupProcessor(store, embedder)
+        proc = DedupProcessor(store)
         result = await proc.run(peer.id)
 
         assert result.notes_processed == 3

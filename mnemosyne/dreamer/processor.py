@@ -136,7 +136,7 @@ class DreamerProcessor:
                         i for i in pattern.get("supporting_note_ids") or []
                         if isinstance(i, str)
                     ]
-                    sessions = await self._db.get_unique_sessions_for_notes(supporting_ids)
+                    occasions = await self._db.count_occasions(supporting_ids)
 
                     # Create inference note
                     note = await self._db.create_note(
@@ -146,7 +146,7 @@ class DreamerProcessor:
                         note_type=NOTE_TYPE_INFERENCE,
                         provenance=PROVENANCE_INFERRED,
                         durability=DURABILITY_CONTEXTUAL,
-                        importance=compute_importance(DEFAULT_EMOTIONAL_WEIGHT, sessions),
+                        importance=compute_importance(DEFAULT_EMOTIONAL_WEIGHT, occasions),
                         confidence=DEFAULT_CONFIDENCE_INFERENCE,
                         is_buffered=False,
                     )

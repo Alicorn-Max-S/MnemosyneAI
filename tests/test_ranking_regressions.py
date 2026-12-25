@@ -1,10 +1,15 @@
 """Regression tests: corrections, feedback, and importance must reach the ranking."""
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mnemosyne.config import COLBERT_LOAD_RETRY_SECONDS, QVALUE_BOOST_CLAMP
+from mnemosyne.config import (
+    COLBERT_LOAD_RETRY_SECONDS,
+    QVALUE_BOOST_CLAMP,
+    RETRIEVAL_POOL_LIMIT,
+    RETRIEVAL_VECTOR_LIMIT,
+)
 from mnemosyne.dreamer.dedup import DedupProcessor
 from mnemosyne.intelligence.reranker import ColBERTReranker
 from mnemosyne.intelligence.tokens import store_note_tokens
@@ -101,7 +106,7 @@ class TestCorrections:
         new = await colbert_system.feedback.record_correction(
             peer.id, None, old.id, "I live in the very lovely old city of Munich"
         )
-        await DedupProcessor(store, colbert_system.embedder).run(peer.id)
+        await DedupProcessor(store).run(peer.id)
         new = await store.get_note(new.id)
         assert new.canonical_note_id is None
         assert new.is_buffered is False
@@ -160,7 +165,7 @@ class TestImportance:
         for content in contents + ["cats sleep all day"]:
             await store.create_note(peer.id, content)
 
-        result = await DedupProcessor(store, FakeEmbedder()).run(peer.id)
+        result = await DedupProcessor(store).run(peer.id)
 
         assert (result.notes_processed, result.clusters_found, result.notes_merged) == (4, 1, 1)
         for note in await store.list_notes(peer.id):
@@ -170,7 +175,7 @@ class TestImportance:
     async def test_dedup_finalizes_a_lone_note(self, store):
         peer = await store.create_peer("Max")
         note = await store.create_note(peer.id, "cats sleep all day")
-        await DedupProcessor(store, FakeEmbedder()).run(peer.id)
+        await DedupProcessor(store).run(peer.id)
         note = await store.get_note(note.id)
         assert note.is_buffered is False
         assert note.importance == pytest.approx(compute_importance(0.5))
@@ -178,7 +183,7 @@ class TestImportance:
     async def test_dedup_merges_repeats_across_runs(self, store):
         """A fact repeated in later sessions joins the note already kept for it."""
         peer = await store.create_peer("Max")
-        dedup = DedupProcessor(store, FakeEmbedder())
+        dedup = DedupProcessor(store)
         ids, importances = [], []
         for _ in range(3):
             session = await store.create_session(peer.id)
@@ -223,8 +228,14 @@ class TestScoring:
 
     def test_scale_colbert_keeps_near_ties_close(self):
         """The gap must stay below what feedback can overcome."""
-        scaled = scale_colbert({"a": 30.0, "b": 29.9})
+        scaled = scale_colbert({"a": 30.0, "b": 29.96})
         assert scaled["a"] - scaled["b"] < QVALUE_BOOST_CLAMP / 2
+
+    def test_scale_colbert_stretches_real_differences(self):
+        """Unrelated notes score only a few percent apart, which must still count."""
+        scaled = scale_colbert({"a": 30.0, "b": 29.7, "c": 29.4})
+        assert scaled["a"] - scaled["c"] == pytest.approx(1.0)
+        assert scaled["a"] - scaled["b"] == pytest.approx(0.5)
 
     def test_final_score_without_colbert_is_the_composite(self):
         assert compute_final_score(0.6, None, 0.1) == pytest.approx(0.7)
@@ -257,3 +268,79 @@ class TestFallbacks:
         reranker._retry_load_at -= COLBERT_LOAD_RETRY_SECONDS
         assert not reranker._ensure_loaded()
         assert loader.call_count == 2
+
+
+class TestCandidates:
+    async def test_all_are_compared_with_the_question(self, colbert_system):
+        """A note that metadata puts last must still win if it is the answer."""
+        peer = await colbert_system.store.create_peer("me")
+        target = await colbert_system.add(
+            peer.id, "I live in Munich", importance=0.4, provenance="inferred",
+            note_type="inference",
+        )
+        await colbert_system.store.update_note(target.id, times_surfaced=200)
+        for i in range(45):
+            # More keyword hits and closer vectors for one half each of the pool.
+            await colbert_system.add(peer.id, f"live project{i}", importance=0.4)
+            await colbert_system.add(peer.id, f"munich tool{i}", importance=0.4)
+
+        results = await colbert_system.retriever.retrieve("I live in Munich", peer.id, 50)
+        assert target.id in [r.note.id for r in results[:3]]
+        assert len(results) == RETRIEVAL_POOL_LIMIT
+
+    async def test_corrected_notes_do_not_use_up_vector_candidates(self, store):
+        system = _System(store, colbert=None)
+        peer = await store.create_peer("me")
+        for i in range(RETRIEVAL_VECTOR_LIMIT + 5):
+            wrong = await system.add(peer.id, f"where do I live place{i}")
+            await store.invalidate_note(wrong.id)
+        # Shares no keyword, so only the vector search can find it.
+        live = await system.add(peer.id, "where do I")
+        assert await system.ranking(peer.id, "where do I live") == [live.id]
+
+    async def test_a_question_of_stopwords_uses_vectors(self, system):
+        peer = await system.store.create_peer("me")
+        note = await system.add(peer.id, "who am I")
+        assert await system.ranking(peer.id, "Who am I?") == [note.id]
+        assert await system.ranking(peer.id, "?!") == []
+
+    async def test_stored_vectors_are_not_embedded_again(self, store):
+        system = _System(store, FakeColBERT())
+        system.retriever = Retriever(
+            store, system.zvec, system.embedder, colbert_reranker=system.colbert
+        )
+        peer = await store.create_peer("me")
+        for i in range(12):
+            await system.add(peer.id, f"I live near place{i}")
+        missing = await store.create_note(peer.id, "I live on a boat")  # not in Zvec
+        system.embedder.embed_documents = MagicMock(
+            side_effect=system.embedder.embed_documents
+        )
+        with patch("mnemosyne.refinement.antisycophancy.random.random", return_value=1.0):
+            await system.ranking(peer.id)
+        assert [c.args[0] for c in system.embedder.embed_documents.call_args_list] == [
+            [missing.content]
+        ]
+
+
+class TestCorrectionIsAtomic:
+    async def test_a_failure_leaves_the_old_note_alone(self, system, monkeypatch):
+        peer = await system.store.create_peer("me")
+        old = await system.add(peer.id, "I live in Berlin")
+        monkeypatch.setattr(
+            system.store, "create_feedback_event", AsyncMock(side_effect=RuntimeError)
+        )
+        with pytest.raises(RuntimeError):
+            await system.feedback.record_correction(peer.id, None, old.id, "I live in Munich")
+        notes = await system.store.list_notes(peer.id)
+        assert [(n.id, n.is_invalidated, n.q_value) for n in notes] == [(old.id, False, 0.0)]
+
+    async def test_an_inference_from_the_old_note_is_gone_too(self, system):
+        peer = await system.store.create_peer("me")
+        old = await system.add(peer.id, "I live in Berlin")
+        inference = await system.add(
+            peer.id, "The user lives in Germany", note_type="inference", is_buffered=False
+        )
+        await system.store.create_link(inference.id, old.id, "derived_from")
+        await system.feedback.record_correction(peer.id, None, old.id, "I live in Porto")
+        assert inference.id not in await system.ranking(peer.id, "the user lives in")

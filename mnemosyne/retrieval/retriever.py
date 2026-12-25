@@ -1,4 +1,4 @@
-"""8-step retrieval pipeline for Mnemosyne with link expansion and ColBERT reranking."""
+"""Retrieval pipeline for Mnemosyne with link expansion and ColBERT reranking."""
 
 import asyncio
 import logging
@@ -6,11 +6,11 @@ import re
 from datetime import datetime, timezone
 
 from mnemosyne.config import (
-    COLBERT_RERANK_CANDIDATES,
     LINK_EXPANSION_DEPTH,
     LINK_EXPANSION_MAX,
     LINK_EXPANSION_TOP_SEEDS,
     RETRIEVAL_FTS_LIMIT,
+    RETRIEVAL_POOL_LIMIT,
     RETRIEVAL_VECTOR_LIMIT,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
@@ -21,6 +21,7 @@ from mnemosyne.refinement.antisycophancy import (
     enforce_topic_diversity,
 )
 from mnemosyne.retrieval.fusion import mmr_dedup, prefer_newer, rrf_fuse
+from mnemosyne.retrieval.keywords import build_fts_query
 from mnemosyne.retrieval.scorer import (
     compute_agent_topic_penalty,
     compute_composite_score,
@@ -34,12 +35,10 @@ from mnemosyne.retrieval.scorer import (
     scale_colbert,
 )
 from mnemosyne.vectors.embedder import Embedder
+from mnemosyne.vectors.notes import note_vectors, search_live_notes
 from mnemosyne.vectors.zvec_store import ZvecStore
 
 logger = logging.getLogger(__name__)
-
-# Max FTS-only notes to embed on-the-fly for MMR dedup
-_MMR_EMBED_CAP = 10
 
 
 class Retriever:
@@ -73,62 +72,18 @@ class Retriever:
         # the AgentTopicTracker; empty means no note is penalized.
         self._flagged_note_ids: set[str] = set()
 
-    @staticmethod
-    def _sanitize_fts_query(query: str) -> str:
-        """Strip characters that are special in FTS5 query syntax."""
-        cleaned = re.sub(r"[^\w\s]", " ", query)
-        tokens = cleaned.split()
-        return " ".join(tokens) if tokens else ""
+    async def _vectors(self, results: list[RetrievalResult]) -> dict[str, list[float]]:
+        """Return the vectors by which results are compared with each other.
 
-    async def _mmr_dedup_results(
-        self,
-        results: list[RetrievalResult],
-        vec_set: set[str],
-    ) -> list[RetrievalResult]:
-        """Apply MMR dedup using embeddings, embedding FTS-only notes on the fly."""
-        sorted_ids = [r.note.id for r in results]
-
-        # Collect embeddings: vector-sourced notes already have them in Zvec,
-        # but we need to re-embed for MMR.  Batch-embed all candidate texts,
-        # capping FTS-only notes to _MMR_EMBED_CAP to limit latency.
-        fts_only_ids = [nid for nid in sorted_ids if nid not in vec_set]
-        ids_to_embed = list(vec_set & set(sorted_ids)) + fts_only_ids[:_MMR_EMBED_CAP]
-
-        texts = []
-        id_order = []
-        result_map = {r.note.id: r for r in results}
-        for nid in ids_to_embed:
-            r = result_map.get(nid)
-            if r is not None:
-                texts.append(r.note.content)
-                id_order.append(nid)
-
-        embeddings: dict[str, list[float]] = {}
-        if texts:
-            vecs = await asyncio.to_thread(self._embedder.embed_documents, texts)
-            for nid, vec in zip(id_order, vecs):
-                embeddings[nid] = vec
-
-        deduped_ids = mmr_dedup(sorted_ids, embeddings)
-        deduped_set = set(deduped_ids)
-        return [r for r in results if r.note.id in deduped_set]
-
-    async def _newest_first(
-        self, results: list[RetrievalResult]
-    ) -> list[RetrievalResult]:
-        """Order statements of the same thing newest first. Best-effort."""
-        if len(results) < 2:
-            return results
+        Best-effort: without them, the steps that compare notes change nothing.
+        """
         try:
-            vectors = await asyncio.to_thread(
-                self._embedder.embed_documents, [r.note.content for r in results]
-            )
-            return prefer_newer(
-                results, {r.note.id: v for r, v in zip(results, vectors)}
+            return await asyncio.to_thread(
+                note_vectors, [r.note for r in results], self._embedder, self._zvec
             )
         except Exception:
-            logger.warning("Recency ordering failed, keeping the relevance order")
-            return results
+            logger.warning("Reading note vectors failed, results stay uncompared")
+            return {}
 
     async def _colbert_scores(self, query: str, notes: list[Note]) -> dict[str, float]:
         """Return raw ColBERT scores for the notes that could be scored.
@@ -147,7 +102,7 @@ class Retriever:
                 query, note_ids, self._db, len(note_ids)
             )
         except Exception:
-            logger.warning("ColBERT reranking failed, falling back to MMR dedup")
+            logger.warning("ColBERT reranking failed, scoring without it")
             return {}
         # The reranker reports notes it could not score as 0.0.
         return {nid: score for nid, score in reranked if score > 0.0}
@@ -159,10 +114,11 @@ class Retriever:
         limit: int = 10,
     ) -> list[RetrievalResult]:
         """Execute the full retrieval pipeline with link expansion and optional ColBERT reranking."""
-        # 1. Sanitize query
-        sanitized = self._sanitize_fts_query(query)
-        if not sanitized:
+        # 1. Build the keyword query. It is empty for a question of stopwords
+        #    only ("who am I?"), which vectors can still answer.
+        if not re.search(r"\w", query):
             return []
+        fts_query = build_fts_query(query)
 
         # 2. Embed query
         query_embedding = await asyncio.to_thread(
@@ -171,9 +127,11 @@ class Retriever:
 
         # 3. Parallel search with graceful degradation
         async def _safe_fts_search() -> list[str]:
+            if not fts_query:
+                return []
             try:
                 return await self._db.fts_search_ranked(
-                    sanitized, peer_id, limit=RETRIEVAL_FTS_LIMIT
+                    fts_query, peer_id, limit=RETRIEVAL_FTS_LIMIT
                 )
             except Exception:
                 logger.warning("FTS search failed, degrading to vector-only")
@@ -181,10 +139,10 @@ class Retriever:
 
         async def _safe_vec_search() -> list[str]:
             try:
-                results = await asyncio.to_thread(
-                    self._zvec.search, query_embedding, RETRIEVAL_VECTOR_LIMIT
+                found = await search_live_notes(
+                    self._db, self._zvec, query_embedding, peer_id, RETRIEVAL_VECTOR_LIMIT
                 )
-                return [r["id"] for r in results]
+                return [note.id for note, _ in found]
             except Exception:
                 logger.warning("Vector search failed, degrading to FTS-only")
                 return []
@@ -330,27 +288,18 @@ class Retriever:
                 )
             )
 
-        # 10. Order by composite without the Q-value boost. The boost lives on the
-        #     [0, 1] scale of the final score, so on raw fused ranks (~0.03) it
-        #     would alone decide which candidates get reranked.
-        results.sort(key=lambda r: base_scores[r.note.id], reverse=True)
-
-        # 11. ColBERT reranking OR MMR dedup
+        # 10. ColBERT relevance for every candidate. Nothing is cut before the
+        #     question has been compared with the notes themselves.
         colbert_scores: dict[str, float] = {}
         if self._reranker is not None:
-            colbert_scores = await self._colbert_scores(
-                query, [r.note for r in results[:COLBERT_RERANK_CANDIDATES]]
-            )
-        if colbert_scores:
-            results = results[:COLBERT_RERANK_CANDIDATES]
-        else:
-            # Before dedup, which keeps whichever of two near-duplicates is first.
-            results = await self._newest_first(results)
-            results = await self._mmr_dedup_results(results, vec_set)
+            colbert_scores = await self._colbert_scores(query, [r.note for r in results])
 
-        # Final score: ColBERT relevance blended with the composite, plus the
-        # Q-value boost. A note ColBERT could not score keeps its composite.
-        scaled_base = scale_by_max({r.note.id: base_scores[r.note.id] for r in results})
+        # 11. Final score: ColBERT relevance blended with the composite, plus the
+        #     Q-value boost. The composite is scaled without the boost, which
+        #     lives on the [0, 1] scale of the final score and would drown raw
+        #     fused ranks (~0.03). A note ColBERT could not score keeps its
+        #     composite.
+        scaled_base = scale_by_max(base_scores)
         scaled_colbert = scale_colbert(colbert_scores)
         results = [
             r.model_copy(update={
@@ -364,16 +313,25 @@ class Retriever:
             for r in results
         ]
         results.sort(key=lambda r: r.score, reverse=True)
-        if colbert_scores:
-            results = await self._newest_first(results)
+        results = results[:RETRIEVAL_POOL_LIMIT]
 
-        # 12. Anti-sycophancy — topic diversity cap, then epsilon exploration.
-        #     Both are enhancements layered on top of a result set that is
-        #     already correct, so each runs under its own guard: if one throws,
-        #     the user still gets their memories.
+        # 12. Compare the results with each other: statements of the same thing
+        #     go newest first, then no topic may crowd out the rest. MMR drops
+        #     near-duplicates only where ColBERT did not judge them.
+        vectors = await self._vectors(results)
+        results = prefer_newer(results, vectors)
+        if not colbert_scores:
+            kept = set(mmr_dedup([r.note.id for r in results], vectors))
+            results = [r for r in results if r.note.id in kept]
+
+        # The anti-sycophancy guards are enhancements layered on top of a result
+        # set that is already correct, so each runs under its own guard: if one
+        # throws, the user still gets their memories.
         if self._antisycophancy:
             try:
-                results = await enforce_topic_diversity(results, self._embedder)
+                results = await enforce_topic_diversity(
+                    results, self._embedder, vectors=vectors
+                )
             except Exception:
                 logger.warning("Topic diversity cap failed, skipping it")
 

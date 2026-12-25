@@ -60,6 +60,15 @@ class ZvecStore:
             logger.exception("Vector search failed")
             return []
 
+    def fetch(self, note_ids: list[str]) -> dict[str, list[float]]:
+        """Return the stored vectors by note ID. IDs without one are left out."""
+        try:
+            docs = self._collection.fetch(note_ids)
+            return {nid: list(doc.vector("embedding")) for nid, doc in docs.items()}
+        except Exception:
+            logger.exception("Fetching %d vectors failed", len(note_ids))
+            return {}
+
     def delete(self, note_id: str) -> None:
         """Delete a document from the collection."""
         try:

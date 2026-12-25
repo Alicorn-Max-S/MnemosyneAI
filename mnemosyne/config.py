@@ -2,6 +2,7 @@ DEFAULT_DATA_DIR = "./mnemosyne_data"
 SQLITE_DB_NAME = "mnemosyne.db"
 ZVEC_COLLECTION_DIR = "zvec_notes"
 ZVEC_COLLECTION_NAME = "mnemosyne_notes"
+MIGRATION_BACKUP_DAYS = 14            # a backup older than this is deleted at startup
 
 EMBEDDING_MODEL = "nomic-ai/nomic-embed-text-v1.5"
 EMBEDDING_DIM = 384
@@ -9,7 +10,7 @@ EMBEDDING_QUERY_PREFIX = "search_query: "
 EMBEDDING_DOC_PREFIX = "search_document: "
 
 RRF_K = 60
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2                    # one step per entry in db/migrations.py
 
 PROVENANCE_ORGANIC = "organic"
 PROVENANCE_AGENT_PROMPTED = "agent_prompted"
@@ -148,12 +149,12 @@ RECENCY_FALLBACK_RATIO = 0.95         # same, on composite scores without ColBER
 RETRIEVAL_FTS_LIMIT = 30
 RETRIEVAL_VECTOR_LIMIT = 30
 RETRIEVAL_FINAL_LIMIT = 10
+RETRIEVAL_POOL_LIMIT = 30             # best candidates kept once relevance is known
 
 # --- Phase 4: Intelligence layer ---
 
 # ColBERT reranking
 COLBERT_MODEL = "answerdotai/answerai-colbert-small-v1"
-COLBERT_RERANK_CANDIDATES = 30
 COLBERT_TOP_N = 10
 COLBERT_LOAD_RETRY_SECONDS = 300.0    # wait before retrying a model that failed to load
 # Share of the final score taken by ColBERT relevance; the rest is the composite
@@ -161,7 +162,9 @@ COLBERT_LOAD_RETRY_SECONDS = 300.0    # wait before retrying a model that failed
 COLBERT_BLEND_WEIGHT = 0.7
 # Smallest ColBERT spread, as a fraction of the best score, stretched to the full
 # [0, 1] range. Keeps near-ties near-tied so that feedback can still reorder them.
-COLBERT_MIN_SPREAD = 0.1
+# This model puts 30 unrelated notes within 0.01 to 0.04 of the best score, so a
+# larger value would flatten real differences and let surfacing fatigue decide.
+COLBERT_MIN_SPREAD = 0.02
 
 # A-MEM link generation
 LINK_SIMILARITY_THRESHOLD = 0.75
@@ -186,11 +189,7 @@ PROFILE_REGENERATE_INTERVAL_HOURS = 24
 # ColBERT token dimensions
 COLBERT_TOKEN_DIM = 96
 
-# Batch dedup
-DEDUP_COSINE_THRESHOLD = 0.85
-DEDUP_MIN_CLUSTER_SIZE = 2
-
-# Importance = emotional weight and cross-session frequency
+# Importance = emotional weight and how often it came up
 IMPORTANCE_EMOTIONAL_WEIGHT = 0.6
 IMPORTANCE_FREQUENCY_WEIGHT = 0.4
 IMPORTANCE_FREQUENCY_RATE = 0.15

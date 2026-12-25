@@ -4,6 +4,7 @@ import random
 
 import pytest
 
+from mnemosyne.config import EMBEDDING_DIM
 from mnemosyne.vectors.zvec_store import ZvecStore
 
 
@@ -72,3 +73,11 @@ def test_stats(store: ZvecStore) -> None:
     """stats() should return a dict with path info."""
     info = store.stats()
     assert "path" in info
+
+
+def test_fetch_returns_stored_vectors(tmp_path):
+    store = ZvecStore(str(tmp_path))
+    vectors = {f"n{i}": [float(i == j) for j in range(EMBEDDING_DIM)] for i in range(3)}
+    store.insert_batch(list(vectors.items()))
+    assert store.fetch(["n0", "n2", "missing"]) == {"n0": vectors["n0"], "n2": vectors["n2"]}
+    assert store.fetch([]) == {}

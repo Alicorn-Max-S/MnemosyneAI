@@ -189,3 +189,30 @@ async def test_add_message(api: MemoryAPI) -> None:
     assert msg.content == "Hello!"
     assert msg.role == "user"
     assert msg.session_id == session.id
+
+
+# ── Corrected and deleted notes ────────────────────────────────
+
+
+async def test_search_vector_fills_up_past_corrected_notes(api: MemoryAPI) -> None:
+    """Corrected notes nearest to the query must not use up the results."""
+    peer = await api.create_peer("Gina")
+    corrected = [await api.add_note(peer.id, f"I live in Berlin, flat {i}") for i in range(6)]
+    live = [await api.add_note(peer.id, t) for t in ("I play the cello", "Rent is due", "I run")]
+    for note in corrected:
+        await api._sqlite.invalidate_note(note.id)
+    found = await api.search_vector("Where in Berlin do I live?", peer.id, top_k=3)
+    assert {n.id for n, _ in found} == {n.id for n in live}
+    assert len(await api.search_vector("Berlin", peer.id, top_k=2)) == 2
+    assert len(await api.search_vector("Berlin", peer.id, top_k=50)) == 3
+
+
+async def test_delete_note_removes_the_vector(api: MemoryAPI) -> None:
+    peer = await api.create_peer("Hugo")
+    note = await api.add_note(peer.id, "I play the cello")
+    other = await api.add_note(peer.id, "I play the violin")
+    await api._sqlite.create_link(other.id, note.id, "semantic")
+    assert await api.delete_note(note.id) is True
+    assert api._zvec.fetch([note.id, other.id]).keys() == {other.id}
+    assert [n.id for n, _ in await api.search_hybrid("cello", peer.id)] == [other.id]
+    assert await api.delete_note(note.id) is False

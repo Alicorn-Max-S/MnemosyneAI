@@ -1,11 +1,22 @@
 """SQLite store with FTS5 for Mnemosyne."""
 
+import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 import aiosqlite
 
+from mnemosyne.config import NOTE_TYPE_INFERENCE, SCHEMA_VERSION
+from mnemosyne.db.migrations import (
+    delete_old_backups,
+    execute_script,
+    migrate,
+    read_version,
+    write_version,
+)
 from mnemosyne.models import (
     FeedbackEvent,
     Link,
@@ -19,24 +30,6 @@ from mnemosyne.models import (
 from mnemosyne.utils.ids import generate_id
 
 logger = logging.getLogger(__name__)
-
-# Columns added after the initial schema, applied to pre-existing databases by
-# _migrate_columns().  Values are literal DDL fragments — no caller input.
-_ADDED_COLUMNS: dict[str, dict[str, str]] = {
-    "notes": {
-        "is_invalidated": "is_invalidated INTEGER NOT NULL DEFAULT 0",
-        "invalidated_by": "invalidated_by TEXT",
-        "correction_of": "correction_of TEXT",
-        "dreamed_at": "dreamed_at TEXT",
-    },
-    "feedback_events": {
-        "query": "query TEXT",
-    },
-    "task_queue": {
-        "next_attempt_at": "next_attempt_at TEXT",
-    },
-}
-
 
 # Columns update_agent_topic() is allowed to set.  Keys are validated against
 # this set before any SQL is built.
@@ -67,13 +60,28 @@ class SQLiteStore:
         """Initialize with database file path."""
         self.db_path = db_path
         self._db: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
+        self._writer: asyncio.Task | None = None  # the task inside transaction()
 
     async def initialize(self) -> None:
-        """Connect to database, apply PRAGMAs, create schema."""
-        self._db = await aiosqlite.connect(self.db_path)
-        self._db.row_factory = aiosqlite.Row
+        """Connect to the database, apply PRAGMAs, and create or upgrade the schema.
 
-        # PRAGMAs
+        Raises:
+            SchemaVersionError: If a newer version of Mnemosyne wrote the database.
+        """
+        # Autocommit mode: transactions begin and end only in transaction().
+        self._db = await aiosqlite.connect(self.db_path, isolation_level=None)
+        self._db.row_factory = aiosqlite.Row
+        try:
+            await self._open_schema()
+        except BaseException:
+            await self.close()
+            raise
+        delete_old_backups(self.db_path)
+        logger.info("SQLiteStore initialized at %s", self.db_path)
+
+    async def _open_schema(self) -> None:
+        """Apply PRAGMAs and bring the schema to the current version."""
         await self._db.execute("PRAGMA journal_mode = WAL")
         await self._db.execute("PRAGMA synchronous = NORMAL")
         await self._db.execute("PRAGMA cache_size = -8000")
@@ -82,18 +90,15 @@ class SQLiteStore:
         await self._db.execute("PRAGMA temp_store = MEMORY")
         await self._db.execute("PRAGMA foreign_keys = ON")
 
-        await self._create_tables()
-        await self._migrate_columns()
-        await self._create_fts()
-        await self._create_indexes()
-
-        # Insert schema version
-        await self._db.execute(
-            """INSERT OR IGNORE INTO config (key, value, updated_at)
-               VALUES ('schema_version', '1', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"""
-        )
-        await self._db.commit()
-        logger.info("SQLiteStore initialized at %s", self.db_path)
+        await migrate(self._db, self.db_path)
+        # Creates a new database, or whatever an old one never had.
+        async with self.transaction():
+            is_new = await read_version(self._db) is None
+            await self._create_tables()
+            await self._create_fts()
+            await self._create_indexes()
+            if is_new:
+                await write_version(self._db, SCHEMA_VERSION)
 
     async def close(self) -> None:
         """Close the database connection."""
@@ -101,11 +106,51 @@ class SQLiteStore:
             await self._db.close()
             self._db = None
 
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[None]:
+        """Run a block of writes that is saved whole or not at all.
+
+        All coroutines share one connection, so only one task may write at a
+        time: others wait here until it is done. Commits when the block ends and
+        rolls back if it raises or its task is cancelled. Used again inside the
+        block by the same task, it joins the outer transaction; if the inner
+        block raises, only its own writes are undone, and the outer one decides
+        what to do with the error.
+
+        Do no slow work inside, such as embedding. asyncio.gather() inside a
+        transaction must not write: it starts new tasks, which would wait for
+        this one forever.
+        """
+        task = asyncio.current_task()
+        if self._writer is task:
+            await self._db.execute("SAVEPOINT nested")
+            try:
+                yield
+            except BaseException:
+                await self._db.execute("ROLLBACK TO nested")
+                await self._db.execute("RELEASE nested")
+                raise
+            await self._db.execute("RELEASE nested")
+            return
+
+        async with self._write_lock:
+            self._writer = task
+            try:
+                await self._db.execute("BEGIN IMMEDIATE")
+                yield
+                await self._db.execute("COMMIT")
+            except BaseException:
+                # Does nothing when no transaction is open.
+                await asyncio.shield(self._db.rollback())
+                raise
+            finally:
+                self._writer = None
+
     # ── Schema ──────────────────────────────────────────────────────
 
     async def _create_tables(self) -> None:
         """Create all tables."""
-        await self._db.executescript("""
+        await execute_script(self._db, """
             CREATE TABLE IF NOT EXISTS config (
                 key TEXT PRIMARY KEY,
                 value TEXT,
@@ -249,31 +294,13 @@ class SQLiteStore:
             );
         """)
 
-    async def _migrate_columns(self) -> None:
-        """Add columns introduced after the initial schema to pre-existing tables.
-
-        ``CREATE TABLE IF NOT EXISTS`` is a no-op on databases created by an
-        earlier version, so newer columns are added here with ALTER TABLE.
-        Column names and DDL fragments come from the module-level
-        ``_ADDED_COLUMNS`` constant — never from caller input.
-        """
-        for table, columns in _ADDED_COLUMNS.items():
-            cursor = await self._db.execute(f"PRAGMA table_info({table})")
-            rows = await cursor.fetchall()
-            existing = {row["name"] for row in rows}
-            for column, ddl in columns.items():
-                if column in existing:
-                    continue
-                await self._db.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
-                logger.info("Migrated %s: added column %s", table, column)
-        await self._db.commit()
-
     async def _create_fts(self) -> None:
         """Create FTS5 virtual table and sync triggers."""
-        await self._db.executescript("""
+        await execute_script(self._db, """
             CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
                 content, context_description, keywords, tags,
-                content='notes', content_rowid='rowid'
+                content='notes', content_rowid='rowid',
+                tokenize='porter unicode61'
             );
 
             CREATE TRIGGER IF NOT EXISTS notes_ai AFTER INSERT ON notes BEGIN
@@ -296,7 +323,7 @@ class SQLiteStore:
 
     async def _create_indexes(self) -> None:
         """Create all indexes."""
-        await self._db.executescript("""
+        await execute_script(self._db, """
             CREATE INDEX IF NOT EXISTS idx_sessions_peer_id ON sessions(peer_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at);
             CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id);
@@ -336,12 +363,12 @@ class SQLiteStore:
         peer_id = generate_id()
         profile_json = json.dumps(static_profile) if static_profile else None
         meta_json = json.dumps(metadata or {})
-        await self._db.execute(
-            """INSERT INTO peers (id, name, peer_type, static_profile, metadata)
-               VALUES (?, ?, ?, ?, ?)""",
-            (peer_id, name, peer_type, profile_json, meta_json),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                """INSERT INTO peers (id, name, peer_type, static_profile, metadata)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (peer_id, name, peer_type, profile_json, meta_json),
+            )
         return await self.get_peer(peer_id)
 
     async def get_peer(self, peer_id: str) -> Peer | None:
@@ -373,8 +400,8 @@ class SQLiteStore:
 
         values.append(peer_id)
         sql = f"UPDATE peers SET {', '.join(sets)} WHERE id = ?"
-        await self._db.execute(sql, values)
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(sql, values)
         return await self.get_peer(peer_id)
 
     async def list_peers(self) -> list[Peer]:
@@ -391,12 +418,12 @@ class SQLiteStore:
         """Create a new session."""
         session_id = generate_id()
         meta_json = json.dumps(metadata or {})
-        await self._db.execute(
-            """INSERT INTO sessions (id, peer_id, metadata)
-               VALUES (?, ?, ?)""",
-            (session_id, peer_id, meta_json),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                """INSERT INTO sessions (id, peer_id, metadata)
+                   VALUES (?, ?, ?)""",
+                (session_id, peer_id, meta_json),
+            )
         return await self.get_session(session_id)
 
     async def get_session(self, session_id: str) -> Session | None:
@@ -413,13 +440,13 @@ class SQLiteStore:
         self, session_id: str, summary: str | None = None
     ) -> Session | None:
         """End a session by setting ended_at."""
-        await self._db.execute(
-            """UPDATE sessions
-               SET ended_at = ?, summary = ?
-               WHERE id = ?""",
-            (_utcnow(), summary, session_id),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                """UPDATE sessions
+                   SET ended_at = ?, summary = ?
+                   WHERE id = ?""",
+                (_utcnow(), summary, session_id),
+            )
         return await self.get_session(session_id)
 
     async def list_sessions(self, peer_id: str) -> list[Session]:
@@ -444,12 +471,12 @@ class SQLiteStore:
         """Add a message to a session."""
         msg_id = generate_id()
         meta_json = json.dumps(metadata or {})
-        await self._db.execute(
-            """INSERT INTO messages (id, session_id, peer_id, role, content, metadata)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (msg_id, session_id, peer_id, role, content, meta_json),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                """INSERT INTO messages (id, session_id, peer_id, role, content, metadata)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (msg_id, session_id, peer_id, role, content, meta_json),
+            )
         cursor = await self._db.execute(
             "SELECT * FROM messages WHERE id = ?", (msg_id,)
         )
@@ -508,24 +535,24 @@ class SQLiteStore:
     ) -> Note:
         """Create a new note."""
         note_id = generate_id()
-        await self._db.execute(
-            """INSERT INTO notes (
-                   id, peer_id, session_id, source_message_id, content,
-                   context_description, keywords, tags, note_type, provenance,
-                   durability, emotional_weight, importance, confidence,
-                   is_buffered, zvec_id, correction_of
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                note_id, peer_id, session_id, source_message_id, content,
-                context_description,
-                json.dumps(keywords or []),
-                json.dumps(tags or []),
-                note_type, provenance, durability,
-                emotional_weight, importance, confidence,
-                int(is_buffered), zvec_id, correction_of,
-            ),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                """INSERT INTO notes (
+                       id, peer_id, session_id, source_message_id, content,
+                       context_description, keywords, tags, note_type, provenance,
+                       durability, emotional_weight, importance, confidence,
+                       is_buffered, zvec_id, correction_of
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    note_id, peer_id, session_id, source_message_id, content,
+                    context_description,
+                    json.dumps(keywords or []),
+                    json.dumps(tags or []),
+                    note_type, provenance, durability,
+                    emotional_weight, importance, confidence,
+                    int(is_buffered), zvec_id, correction_of,
+                ),
+            )
         return await self.get_note(note_id)
 
     async def get_note(self, note_id: str) -> Note | None:
@@ -557,16 +584,46 @@ class SQLiteStore:
         values.append(_utcnow())
         values.append(note_id)
         sql = f"UPDATE notes SET {', '.join(sets)} WHERE id = ?"
-        await self._db.execute(sql, values)
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(sql, values)
         return await self.get_note(note_id)
 
     async def delete_note(self, note_id: str) -> bool:
-        """Delete a note by ID."""
-        cursor = await self._db.execute(
-            "DELETE FROM notes WHERE id = ?", (note_id,)
-        )
-        await self._db.commit()
+        """Delete a note with its links, ColBERT tokens and entity mentions.
+
+        Inferences drawn from it are retired. Copies that were merged into it
+        return to dedup and the Dreamer, which knew only this one. Its vector is
+        removed by MemoryAPI.delete_note().
+        """
+        async with self.transaction():
+            await self.retire_dependents([note_id])  # follows links, so it goes first
+            await self._db.execute(
+                "DELETE FROM links WHERE source_note_id = ? OR target_note_id = ?",
+                (note_id, note_id),
+            )
+            await self._db.execute(
+                "DELETE FROM colbert_tokens WHERE note_id = ?", (note_id,)
+            )
+            await self._db.execute(
+                "DELETE FROM entity_mentions WHERE note_id = ?", (note_id,)
+            )
+            await self._db.execute(
+                """UPDATE notes
+                   SET canonical_note_id = NULL, is_buffered = 1, dreamed_at = NULL
+                   WHERE canonical_note_id = ?""",
+                (note_id,),
+            )
+            await self._db.execute(
+                "UPDATE notes SET invalidated_by = NULL WHERE invalidated_by = ?",
+                (note_id,),
+            )
+            await self._db.execute(
+                "UPDATE notes SET correction_of = NULL WHERE correction_of = ?",
+                (note_id,),
+            )
+            cursor = await self._db.execute(
+                "DELETE FROM notes WHERE id = ?", (note_id,)
+            )
         return cursor.rowcount > 0
 
     async def list_notes(
@@ -631,11 +688,11 @@ class SQLiteStore:
     async def mark_notes_dreamed(self, note_ids: list[str]) -> None:
         """Record that the Dreamer has processed the given notes."""
         now = _utcnow()
-        await self._db.executemany(
-            "UPDATE notes SET dreamed_at = ? WHERE id = ?",
-            [(now, note_id) for note_id in note_ids],
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.executemany(
+                "UPDATE notes SET dreamed_at = ? WHERE id = ?",
+                [(now, note_id) for note_id in note_ids],
+            )
 
     async def fts_search_ranked(
         self, query: str, peer_id: str, limit: int = 30
@@ -646,6 +703,7 @@ class SQLiteStore:
                FROM notes_fts
                JOIN notes ON notes.rowid = notes_fts.rowid
                WHERE notes_fts MATCH ? AND notes.peer_id = ?
+                 AND notes.is_invalidated = 0
                ORDER BY -rank DESC
                LIMIT ?""",
             (query, peer_id, limit),
@@ -671,21 +729,23 @@ class SQLiteStore:
             return
         placeholders = ", ".join("?" for _ in note_ids)
         now = _utcnow()
-        await self._db.execute(
-            f"""UPDATE notes
-                SET access_count = access_count + 1,
-                    times_surfaced = times_surfaced + 1,
-                    last_accessed_at = ?,
-                    updated_at = ?
-                WHERE id IN ({placeholders})""",
-            [now, now, *note_ids],
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                f"""UPDATE notes
+                    SET access_count = access_count + 1,
+                        times_surfaced = times_surfaced + 1,
+                        last_accessed_at = ?,
+                        updated_at = ?
+                    WHERE id IN ({placeholders})""",
+                [now, now, *note_ids],
+            )
 
     async def count_notes(self, peer_id: str) -> int:
-        """Count total notes for a peer."""
+        """Count a peer's distinct live notes: neither invalidated nor merged."""
         cursor = await self._db.execute(
-            "SELECT COUNT(*) FROM notes WHERE peer_id = ?",
+            """SELECT COUNT(*) FROM notes
+               WHERE peer_id = ? AND is_invalidated = 0
+                 AND canonical_note_id IS NULL""",
             (peer_id,),
         )
         row = await cursor.fetchone()
@@ -704,12 +764,12 @@ class SQLiteStore:
         """Create a link between two notes."""
         link_id = generate_id()
         meta_json = json.dumps(metadata or {})
-        await self._db.execute(
-            """INSERT INTO links (id, source_note_id, target_note_id, link_type, strength, metadata)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (link_id, source_note_id, target_note_id, link_type, strength, meta_json),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                """INSERT INTO links (id, source_note_id, target_note_id, link_type, strength, metadata)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (link_id, source_note_id, target_note_id, link_type, strength, meta_json),
+            )
         cursor = await self._db.execute(
             "SELECT * FROM links WHERE id = ?", (link_id,)
         )
@@ -729,16 +789,16 @@ class SQLiteStore:
 
     async def delete_link(self, link_id: str) -> bool:
         """Delete a link by ID."""
-        cursor = await self._db.execute(
-            "DELETE FROM links WHERE id = ?", (link_id,)
-        )
-        await self._db.commit()
+        async with self.transaction():
+            cursor = await self._db.execute(
+                "DELETE FROM links WHERE id = ?", (link_id,)
+            )
         return cursor.rowcount > 0
 
     async def get_linked_notes(
         self, note_ids: list[str], depth: int = 1, max_per_seed: int = 5
     ) -> list[Note]:
-        """Get notes linked to the given seed IDs, excluding the seeds themselves.
+        """Get live notes linked to the given seed IDs, excluding the seeds themselves.
 
         Traverses the link graph up to `depth` hops, returning at most
         `max_per_seed` neighbors per seed note. Results are deduplicated.
@@ -758,8 +818,12 @@ class SQLiteStore:
             cursor = await self._db.execute(
                 f"""SELECT source_note_id, target_note_id
                     FROM links
-                    WHERE source_note_id IN ({placeholders})
-                       OR target_note_id IN ({placeholders})""",
+                    JOIN notes AS source ON source.id = source_note_id
+                    JOIN notes AS target ON target.id = target_note_id
+                    WHERE (source_note_id IN ({placeholders})
+                           AND target.is_invalidated = 0)
+                       OR (target_note_id IN ({placeholders})
+                           AND source.is_invalidated = 0)""",
                 frontier + frontier,
             )
             rows = await cursor.fetchall()
@@ -803,12 +867,12 @@ class SQLiteStore:
         """Add a task to the queue."""
         task_id = generate_id()
         payload_json = json.dumps(payload or {})
-        await self._db.execute(
-            """INSERT INTO task_queue (id, task_type, payload, priority, max_attempts)
-               VALUES (?, ?, ?, ?, ?)""",
-            (task_id, task_type, payload_json, priority, max_attempts),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                """INSERT INTO task_queue (id, task_type, payload, priority, max_attempts)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (task_id, task_type, payload_json, priority, max_attempts),
+            )
         cursor = await self._db.execute(
             "SELECT * FROM task_queue WHERE id = ?", (task_id,)
         )
@@ -821,37 +885,37 @@ class SQLiteStore:
         Tasks waiting out a retry delay are skipped until the delay has passed.
         """
         now = _utcnow()
-        cursor = await self._db.execute(
-            """UPDATE task_queue
-               SET status = 'processing',
-                   started_at = ?,
-                   attempts = attempts + 1
-               WHERE id = (
-                   SELECT id FROM task_queue
-                   WHERE task_type = ? AND status = 'pending'
-                     AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-                   ORDER BY priority DESC, created_at ASC
-                   LIMIT 1
-               )
-               RETURNING *""",
-            (now, task_type, now),
-        )
-        row = await cursor.fetchone()
-        await self._db.commit()
+        async with self.transaction():
+            cursor = await self._db.execute(
+                """UPDATE task_queue
+                   SET status = 'processing',
+                       started_at = ?,
+                       attempts = attempts + 1
+                   WHERE id = (
+                       SELECT id FROM task_queue
+                       WHERE task_type = ? AND status = 'pending'
+                         AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                       ORDER BY priority DESC, created_at ASC
+                       LIMIT 1
+                   )
+                   RETURNING *""",
+                (now, task_type, now),
+            )
+            row = await cursor.fetchone()
         if row is None:
             return None
         return TaskItem.from_row(dict(row))
 
     async def complete_task(self, task_id: str) -> TaskItem | None:
         """Mark a task as completed."""
-        await self._db.execute(
-            """UPDATE task_queue
-               SET status = 'completed',
-                   completed_at = ?
-               WHERE id = ?""",
-            (_utcnow(), task_id),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                """UPDATE task_queue
+                   SET status = 'completed',
+                       completed_at = ?
+                   WHERE id = ?""",
+                (_utcnow(), task_id),
+            )
         cursor = await self._db.execute(
             "SELECT * FROM task_queue WHERE id = ?", (task_id,)
         )
@@ -868,29 +932,29 @@ class SQLiteStore:
         A retryable task becomes available again after `retry_delay` seconds.
         """
         now = _utcnow()
-        await self._db.execute(
-            """UPDATE task_queue
-               SET error = ?,
-                   status = CASE
-                       WHEN attempts >= max_attempts THEN 'dead_letter'
-                       ELSE 'pending'
-                   END,
-                   started_at = CASE
-                       WHEN attempts >= max_attempts THEN started_at
-                       ELSE NULL
-                   END,
-                   completed_at = CASE
-                       WHEN attempts >= max_attempts THEN ?
-                       ELSE NULL
-                   END,
-                   next_attempt_at = CASE
-                       WHEN attempts >= max_attempts THEN NULL
-                       ELSE ?
-                   END
-               WHERE id = ?""",
-            (error, now, _utcnow(retry_delay), task_id),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                """UPDATE task_queue
+                   SET error = ?,
+                       status = CASE
+                           WHEN attempts >= max_attempts THEN 'dead_letter'
+                           ELSE 'pending'
+                       END,
+                       started_at = CASE
+                           WHEN attempts >= max_attempts THEN started_at
+                           ELSE NULL
+                       END,
+                       completed_at = CASE
+                           WHEN attempts >= max_attempts THEN ?
+                           ELSE NULL
+                       END,
+                       next_attempt_at = CASE
+                           WHEN attempts >= max_attempts THEN NULL
+                           ELSE ?
+                       END
+                   WHERE id = ?""",
+                (error, now, _utcnow(retry_delay), task_id),
+            )
         cursor = await self._db.execute(
             "SELECT * FROM task_queue WHERE id = ?", (task_id,)
         )
@@ -933,14 +997,14 @@ class SQLiteStore:
 
     async def requeue_dead_letter_tasks(self, task_type: str | None = None) -> int:
         """Give dead-lettered tasks a fresh set of attempts. Returns how many."""
-        cursor = await self._db.execute(
-            """UPDATE task_queue
-               SET status = 'pending', attempts = 0, started_at = NULL,
-                   completed_at = NULL, next_attempt_at = NULL
-               WHERE status = 'dead_letter' AND (? IS NULL OR task_type = ?)""",
-            (task_type, task_type),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            cursor = await self._db.execute(
+                """UPDATE task_queue
+                   SET status = 'pending', attempts = 0, started_at = NULL,
+                       completed_at = NULL, next_attempt_at = NULL
+                   WHERE status = 'dead_letter' AND (? IS NULL OR task_type = ?)""",
+                (task_type, task_type),
+            )
         logger.info("Requeued %d dead-lettered tasks", cursor.rowcount)
         return cursor.rowcount
 
@@ -955,6 +1019,7 @@ class SQLiteStore:
                FROM notes_fts
                JOIN notes ON notes.rowid = notes_fts.rowid
                WHERE notes_fts MATCH ? AND notes.peer_id = ?
+                 AND notes.is_invalidated = 0
                ORDER BY score DESC
                LIMIT ?""",
             (query, peer_id, limit),
@@ -978,19 +1043,19 @@ class SQLiteStore:
     ) -> PeerProfile:
         """Insert or replace a peer profile."""
         now = _utcnow()
-        await self._db.execute(
-            """INSERT OR REPLACE INTO peer_profiles
-               (peer_id, sections, fact_count, generated_at, source_note_ids)
-               VALUES (?, ?, ?, ?, ?)""",
-            (
-                peer_id,
-                json.dumps(sections),
-                fact_count,
-                now,
-                json.dumps(source_note_ids),
-            ),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                """INSERT OR REPLACE INTO peer_profiles
+                   (peer_id, sections, fact_count, generated_at, source_note_ids)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    peer_id,
+                    json.dumps(sections),
+                    fact_count,
+                    now,
+                    json.dumps(source_note_ids),
+                ),
+            )
         return await self.get_profile(peer_id)
 
     async def get_profile(self, peer_id: str) -> PeerProfile | None:
@@ -1015,12 +1080,12 @@ class SQLiteStore:
     ) -> dict:
         """Insert an entity mention and return the row as a dict."""
         mention_id = generate_id()
-        await self._db.execute(
-            """INSERT INTO entity_mentions (id, note_id, peer_id, entity_name, entity_type, mention_context)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (mention_id, note_id, peer_id, entity_name, entity_type, mention_context),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                """INSERT INTO entity_mentions (id, note_id, peer_id, entity_name, entity_type, mention_context)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (mention_id, note_id, peer_id, entity_name, entity_type, mention_context),
+            )
         cursor = await self._db.execute(
             "SELECT * FROM entity_mentions WHERE id = ?", (mention_id,)
         )
@@ -1058,12 +1123,12 @@ class SQLiteStore:
         self, note_id: str, token_embeddings_blob: bytes, num_tokens: int
     ) -> None:
         """Store or replace ColBERT token embeddings for a note."""
-        await self._db.execute(
-            """INSERT OR REPLACE INTO colbert_tokens (note_id, token_embeddings, num_tokens)
-               VALUES (?, ?, ?)""",
-            (note_id, token_embeddings_blob, num_tokens),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                """INSERT OR REPLACE INTO colbert_tokens (note_id, token_embeddings, num_tokens)
+                   VALUES (?, ?, ?)""",
+                (note_id, token_embeddings_blob, num_tokens),
+            )
 
     async def get_colbert_tokens(self, note_ids: list[str]) -> dict[str, bytes]:
         """Batch fetch ColBERT token blobs by note IDs. Missing IDs are omitted."""
@@ -1104,56 +1169,54 @@ class SQLiteStore:
         placeholders = ", ".join("?" for _ in merged_ids)
 
         # Sum evidence_count from merged notes
-        cursor = await self._db.execute(
-            f"SELECT COALESCE(SUM(evidence_count), 0) FROM notes WHERE id IN ({placeholders})",
-            merged_ids,
-        )
-        row = await cursor.fetchone()
-        merged_evidence = row[0]
+        async with self.transaction():
+            cursor = await self._db.execute(
+                f"SELECT COALESCE(SUM(evidence_count), 0) FROM notes WHERE id IN ({placeholders})",
+                merged_ids,
+            )
+            row = await cursor.fetchone()
+            merged_evidence = row[0]
 
-        # Set canonical_note_id on merged notes
-        await self._db.execute(
-            f"UPDATE notes SET canonical_note_id = ?, is_buffered = 0, updated_at = ? WHERE id IN ({placeholders})",
-            [canonical_id, _utcnow(), *merged_ids],
-        )
+            # Set canonical_note_id on merged notes
+            await self._db.execute(
+                f"UPDATE notes SET canonical_note_id = ?, is_buffered = 0, updated_at = ? WHERE id IN ({placeholders})",
+                [canonical_id, _utcnow(), *merged_ids],
+            )
 
-        # Duplicates of the merged notes now belong to the canonical too
-        await self._db.execute(
-            f"UPDATE notes SET canonical_note_id = ? WHERE canonical_note_id IN ({placeholders})",
-            [canonical_id, *merged_ids],
-        )
+            # Duplicates of the merged notes now belong to the canonical too
+            await self._db.execute(
+                f"UPDATE notes SET canonical_note_id = ? WHERE canonical_note_id IN ({placeholders})",
+                [canonical_id, *merged_ids],
+            )
 
-        # Add merged evidence to canonical and unbuffer it
-        await self._db.execute(
-            """UPDATE notes
-               SET evidence_count = evidence_count + ?,
-                   is_buffered = 0,
-                   updated_at = ?
-               WHERE id = ?""",
-            (merged_evidence, _utcnow(), canonical_id),
-        )
+            # Add merged evidence to canonical and unbuffer it
+            await self._db.execute(
+                """UPDATE notes
+                   SET evidence_count = evidence_count + ?,
+                       is_buffered = 0,
+                       updated_at = ?
+                   WHERE id = ?""",
+                (merged_evidence, _utcnow(), canonical_id),
+            )
 
-        await self._db.commit()
+    async def count_occasions(self, note_ids: list[str]) -> int:
+        """Count the occasions on which the given notes were said.
 
-    async def get_unique_sessions_for_notes(self, note_ids: list[str]) -> int:
-        """Count distinct non-NULL session_ids across the given notes."""
+        An occasion is a distinct pair of session and UTC day, because one
+        session can stay open for weeks. Copies merged into the notes count too.
+        Notes without a session are not counted.
+        """
         if not note_ids:
             return 0
         placeholders = ", ".join("?" for _ in note_ids)
         cursor = await self._db.execute(
-            f"""SELECT COUNT(DISTINCT session_id) FROM notes
-                WHERE id IN ({placeholders}) AND session_id IS NOT NULL""",
-            note_ids,
-        )
-        row = await cursor.fetchone()
-        return row[0]
-
-    async def count_cluster_sessions(self, canonical_id: str) -> int:
-        """Count distinct sessions across a canonical note and its duplicates."""
-        cursor = await self._db.execute(
-            """SELECT COUNT(DISTINCT session_id) FROM notes
-               WHERE (id = ? OR canonical_note_id = ?) AND session_id IS NOT NULL""",
-            (canonical_id, canonical_id),
+            f"""SELECT COUNT(*) FROM (
+                    SELECT DISTINCT session_id, date(created_at) FROM notes
+                    WHERE (id IN ({placeholders})
+                           OR canonical_note_id IN ({placeholders}))
+                      AND session_id IS NOT NULL
+                )""",
+            [*note_ids, *note_ids],
         )
         row = await cursor.fetchone()
         return row[0]
@@ -1162,33 +1225,33 @@ class SQLiteStore:
 
     async def update_qvalue(self, note_id: str, q_value: float) -> None:
         """Set the Q-value for a single note."""
-        await self._db.execute(
-            "UPDATE notes SET q_value = ?, updated_at = ? WHERE id = ?",
-            (q_value, _utcnow(), note_id),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                "UPDATE notes SET q_value = ?, updated_at = ? WHERE id = ?",
+                (q_value, _utcnow(), note_id),
+            )
 
     async def batch_update_qvalues(self, updates: dict[str, float]) -> None:
         """Set Q-values for multiple notes in a single transaction."""
         if not updates:
             return
         now = _utcnow()
-        await self._db.executemany(
-            "UPDATE notes SET q_value = ?, updated_at = ? WHERE id = ?",
-            [(q_value, now, note_id) for note_id, q_value in updates.items()],
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.executemany(
+                "UPDATE notes SET q_value = ?, updated_at = ? WHERE id = ?",
+                [(q_value, now, note_id) for note_id, q_value in updates.items()],
+            )
 
     async def get_qvalues(
         self, peer_id: str, limit: int = 100
     ) -> dict[str, float]:
-        """Return {note_id: q_value} for a peer's most recent notes.
+        """Return {note_id: q_value} for a peer's most recent live notes.
 
         Ordered by created_at descending; dict insertion order preserves it.
         """
         cursor = await self._db.execute(
             """SELECT id, q_value FROM notes
-               WHERE peer_id = ?
+               WHERE peer_id = ? AND is_invalidated = 0
                ORDER BY created_at DESC
                LIMIT ?""",
             (peer_id, limit),
@@ -1199,10 +1262,10 @@ class SQLiteStore:
     async def get_notes_by_qvalue(
         self, peer_id: str, limit: int = 10
     ) -> list[Note]:
-        """Return a peer's notes sorted by q_value descending."""
+        """Return a peer's live notes sorted by q_value descending."""
         cursor = await self._db.execute(
             """SELECT * FROM notes
-               WHERE peer_id = ?
+               WHERE peer_id = ? AND is_invalidated = 0
                ORDER BY q_value DESC, created_at DESC
                LIMIT ?""",
             (peer_id, limit),
@@ -1213,18 +1276,78 @@ class SQLiteStore:
     async def invalidate_note(
         self, note_id: str, invalidated_by: str | None = None
     ) -> Note | None:
-        """Mark a note invalidated, recording the note that replaced it.
+        """Mark a note and every note merged with it as wrong.
 
-        The note is never deleted — it is excluded from retrieval instead.
+        Records the note that replaced them, and retires the inferences drawn
+        from any of them. Nothing is deleted: invalidated notes are left out of
+        every search, count and Dreamer request instead.
         """
-        await self._db.execute(
-            """UPDATE notes
-               SET is_invalidated = 1, invalidated_by = ?, updated_at = ?
-               WHERE id = ?""",
-            (invalidated_by, _utcnow(), note_id),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            cursor = await self._db.execute(
+                """WITH root(id) AS (
+                       SELECT COALESCE(canonical_note_id, id) FROM notes WHERE id = ?
+                   )
+                   SELECT id FROM notes
+                   WHERE (id IN (SELECT id FROM root)
+                          OR canonical_note_id IN (SELECT id FROM root))
+                     AND (id = ? OR is_invalidated = 0)
+                     AND id IS NOT ?""",
+                (note_id, note_id, invalidated_by),
+            )
+            note_ids = [row["id"] for row in await cursor.fetchall()]
+            now = _utcnow()
+            await self._db.executemany(
+                """UPDATE notes
+                   SET is_invalidated = 1, invalidated_by = ?, updated_at = ?
+                   WHERE id = ?""",
+                [(invalidated_by, now, nid) for nid in note_ids],
+            )
+            await self.retire_dependents(note_ids)
         return await self.get_note(note_id)
+
+    async def retire_dependents(self, note_ids: list[str]) -> list[str]:
+        """Invalidate the inferences that rest on any of the given notes.
+
+        The other notes they rested on go back to the Dreamer, which can then
+        conclude again from what is left. Returns the retired inferences.
+
+        Only inferences are followed: the Dreamer may also put a `derived_from`
+        link between two things the user said, and those stand on their own.
+        """
+        retired: list[str] = []
+        async with self.transaction():
+            fallen = list(note_ids)
+            while fallen:
+                placeholders = ", ".join("?" for _ in fallen)
+                cursor = await self._db.execute(
+                    f"""UPDATE notes SET is_invalidated = 1, updated_at = ?
+                        WHERE note_type = ? AND is_invalidated = 0 AND id IN (
+                            SELECT source_note_id FROM links
+                            WHERE link_type = 'derived_from'
+                              AND target_note_id IN ({placeholders})
+                        )
+                        RETURNING id""",
+                    [_utcnow(), NOTE_TYPE_INFERENCE, *fallen],
+                )
+                fallen = [row["id"] for row in await cursor.fetchall()]
+                retired.extend(fallen)
+
+            if retired:
+                sources = ", ".join("?" for _ in retired)
+                excluded = ", ".join("?" for _ in note_ids)
+                # The Dreamer sees a merged note only through its canonical one.
+                await self._db.execute(
+                    f"""UPDATE notes SET dreamed_at = NULL
+                        WHERE is_invalidated = 0 AND id NOT IN ({excluded}) AND id IN (
+                            SELECT COALESCE(notes.canonical_note_id, notes.id)
+                            FROM links JOIN notes ON notes.id = links.target_note_id
+                            WHERE links.link_type = 'derived_from'
+                              AND links.source_note_id IN ({sources})
+                        )""",
+                    [*note_ids, *retired],
+                )
+                logger.info("Retired %d inferences with their evidence", len(retired))
+        return retired
 
     async def create_feedback_event(
         self,
@@ -1240,21 +1363,21 @@ class SQLiteStore:
         `query` is the question the notes were surfaced for, if there was one.
         """
         event_id = generate_id()
-        await self._db.execute(
-            """INSERT INTO feedback_events
-               (id, peer_id, session_id, note_ids, feedback_type, correction_text, query)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (
-                event_id,
-                peer_id,
-                session_id,
-                json.dumps(note_ids or []),
-                feedback_type,
-                correction_text,
-                query,
-            ),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                """INSERT INTO feedback_events
+                   (id, peer_id, session_id, note_ids, feedback_type, correction_text, query)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    event_id,
+                    peer_id,
+                    session_id,
+                    json.dumps(note_ids or []),
+                    feedback_type,
+                    correction_text,
+                    query,
+                ),
+            )
         cursor = await self._db.execute(
             "SELECT * FROM feedback_events WHERE id = ?", (event_id,)
         )
@@ -1325,17 +1448,17 @@ class SQLiteStore:
     ) -> dict:
         """Start tracking an agent-introduced topic, returning the new row."""
         topic_id = generate_id()
-        await self._db.execute(
-            """INSERT INTO agent_topic_tracker (
-                   id, peer_id, topic_cluster, consecutive_agent_sessions,
-                   last_organic_session_id, last_seen_session_id, flagged_for_decay
-               ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (
-                topic_id, peer_id, topic_cluster, consecutive_agent_sessions,
-                last_organic_session_id, last_seen_session_id, int(flagged_for_decay),
-            ),
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                """INSERT INTO agent_topic_tracker (
+                       id, peer_id, topic_cluster, consecutive_agent_sessions,
+                       last_organic_session_id, last_seen_session_id, flagged_for_decay
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    topic_id, peer_id, topic_cluster, consecutive_agent_sessions,
+                    last_organic_session_id, last_seen_session_id, int(flagged_for_decay),
+                ),
+            )
         cursor = await self._db.execute(
             "SELECT * FROM agent_topic_tracker WHERE id = ?", (topic_id,)
         )
@@ -1390,10 +1513,10 @@ class SQLiteStore:
         sets.append("updated_at = ?")
         values.append(_utcnow())
         values.append(topic_id)
-        await self._db.execute(
-            f"UPDATE agent_topic_tracker SET {', '.join(sets)} WHERE id = ?", values
-        )
-        await self._db.commit()
+        async with self.transaction():
+            await self._db.execute(
+                f"UPDATE agent_topic_tracker SET {', '.join(sets)} WHERE id = ?", values
+            )
         return await self.get_agent_topic(topic_id)
 
     async def get_agent_topic(self, topic_id: str) -> dict | None:
@@ -1407,10 +1530,10 @@ class SQLiteStore:
     async def get_permanent_notes(
         self, peer_id: str, limit: int = 50
     ) -> list[Note]:
-        """Get permanent notes for a peer, sorted by importance DESC."""
+        """Get live permanent notes for a peer, sorted by importance DESC."""
         cursor = await self._db.execute(
             """SELECT * FROM notes
-               WHERE peer_id = ? AND durability = 'permanent'
+               WHERE peer_id = ? AND durability = 'permanent' AND is_invalidated = 0
                ORDER BY importance DESC, created_at DESC
                LIMIT ?""",
             (peer_id, limit),
