@@ -27,30 +27,30 @@ def make_chat_response(content_dict: dict, status_code: int = 200) -> httpx.Resp
 
 EXTRACT_2_NOTES = {
     "notes": [
-        {"text": "User has a golden retriever named Max", "is_confirmation": False},
-        {"text": "User enjoys morning runs in the park", "is_confirmation": False},
+        {"n": 1, "quote": "I have a golden retriever named Max"},
+        {"n": 2, "quote": "I run in the park every morning"},
     ]
 }
 
 SCORE_2_NOTES = {
-    "scored_notes": [
+    "labels": [
         {
-            "text": "User has a golden retriever named Max",
+            "n": 1,
             "emotional_weight": 0.7,
             "provenance": "organic",
             "durability": "permanent",
             "keywords": ["dog", "golden retriever", "Max"],
             "tags": ["pets"],
-            "context_description": "User's pet information",
+            "when": "User's pet information",
         },
         {
-            "text": "User enjoys morning runs in the park",
+            "n": 2,
             "emotional_weight": 0.4,
             "provenance": "organic",
             "durability": "contextual",
             "keywords": ["running", "morning", "park"],
             "tags": ["exercise"],
-            "context_description": "User's exercise habits",
+            "when": "User's exercise habits",
         },
     ]
 }

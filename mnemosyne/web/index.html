@@ -49,6 +49,7 @@ h2 { font: 600 20px/1.3 Georgia, "Times New Roman", serif; margin: 28px 0 4px; }
 .note label.check { font-weight: 400; display: flex; margin: 8px 0 0; }
 select { min-height: 44px; }
 .meta { font-size: 14px; color: var(--soft); margin-top: 6px; }
+.around { white-space: pre-wrap; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .row button { flex: 1 1 auto; }
 details { margin-top: 10px; font-size: 14px; color: var(--soft); }
@@ -79,7 +80,7 @@ nav button[aria-current=page] { color: var(--accent); border-top-color: var(--ac
     <h1>Tell it something</h1>
     <form>
       <textarea id="text" maxlength="4000" aria-label="Something to remember" placeholder="My sister Ana moved to Denver last week"></textarea>
-      <label class="check" id="verbatim-row" hidden><input type="checkbox" id="verbatim"> Save word for word, without splitting into facts</label>
+      <label class="check" id="verbatim-row" hidden><input type="checkbox" id="verbatim"> Save word for word, without picking out the facts</label>
       <button class="main">Remember</button>
     </form>
     <div class="msg" role="status"></div>
@@ -110,6 +111,7 @@ nav button[aria-current=page] { color: var(--accent); border-top-color: var(--ac
   <section id="settings" hidden>
     <h1>Settings</h1>
     <div class="msg" role="status"></div>
+    <div class="msg bad" id="paused" role="status" hidden></div>
     <h2>API keys</h2>
     <div class="meta">Stored only on your server, and never shown again. One key is enough.</div>
     <div id="keys"></div>
@@ -201,8 +203,17 @@ function noteCard(note, hit) {
   const bits = [when, note.provenance.replaceAll("_", " "), note.durability];
   if (hit) bits.push("found by " + hit.source);
   if (note.is_invalidated) bits.push("corrected");
+  const around = [];
+  if (hit) {
+    if (hit.context) around.push("Answering: “" + hit.context + "”");
+    if (hit.about_pasted) around.push("About text you pasted: “" + hit.about_pasted + "”");
+    if (hit.passage) around.push("In full: “" + hit.passage + "”");
+    if (hit.passage_corrected_on) around.push("Part of that was corrected on " + hit.passage_corrected_on + ".");
+    if (hit.event) around.push("When: " + hit.event);
+  }
   const card = el("article", { className: "note" + (note.is_invalidated ? " old" : "") },
     el("p", { textContent: note.content }),
+    ...around.map(text => el("div", { className: "meta around", textContent: text })),
     el("div", { className: "meta", textContent: bits.join(" · ") }));
   if (!hit) return card;
 
@@ -239,6 +250,7 @@ function noteCard(note, hit) {
       save.disabled = true;
       if (await send({ kind: "correction", correction: box.value }, () => "Corrected. The old version is kept but no longer recalled.")) {
         $("p", card).textContent = box.value.trim();
+        for (const old of card.querySelectorAll(".around")) old.remove();
         editor.remove();
         row.remove();
       }
@@ -281,16 +293,26 @@ function onSubmit(tab, handler) {
   });
 }
 
-onSubmit("remember", async () => {
-  const text = $("#text").value.trim();
-  if (!text) return;
-  $("#remember .list").replaceChildren();
-  say("remember", "Working on it…");
-  const { message_id } = await call("/remember", { text, verbatim: $("#verbatim").checked,
-    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
-  $("#text").value = "";
+const PAUSE_REASONS = {
+  401: name => `${name} didn't accept the key.`,
+  402: name => `Your ${name} credits are used up.`,
+  403: name => `${name} refused the request.`,
+  429: name => `${name} is getting too many requests.`,
+};
+function pauseText({ status, provider, seconds }, where = "under Settings") {
+  const name = PROVIDERS[provider]?.name || "The model provider";
+  const when = seconds > 60 ? `in about ${Math.ceil(seconds / 60)} minutes` : "in a moment";
+  return `${PAUSE_REASONS[status](name)} It is tried again ${when}, or as soon as you save a key ${where}.`;
+}
+
+// Follows a message until it is done. While a provider refuses, `letGo` frees the
+// form and the page keeps looking, so the notes still appear once it works again.
+let following = 0;
+async function follow(id, text, mine, letGo) {
+  let paused = false;
   for (let i = 0; i < 180; i++) {
-    const out = await call("/remember/" + message_id);
+    const out = await call("/remember/" + id);
+    if (mine !== following) return;
     if (out.status === "completed") {
       const n = out.notes.length;
       say("remember", n ? (n === 1 ? "Saved as 1 memory." : `Saved as ${n} memories.`)
@@ -303,13 +325,34 @@ onSubmit("remember", async () => {
       $("#text").value ||= text;
       throw new Error("Saving failed after several tries. Your text is back in the box.");
     }
-    if (out.error) {
+    if (out.paused) {
+      paused = true;
+      letGo();
+      say("remember", "Your text is stored and waits for its facts to be picked out. " + pauseText(out.paused), true);
+    } else if (paused) {
+      say("remember", "Working on it…");
+    } else if (out.error) {
       say("remember", `The model call failed: ${out.error}. Your text is stored and will be retried automatically.`, true);
       return;
     }
-    await new Promise(r => setTimeout(r, 700));
+    await new Promise(r => setTimeout(r, paused ? 3000 : 700));
   }
   say("remember", "Still processing. It will show up under Memories.");
+}
+
+onSubmit("remember", async () => {
+  const text = $("#text").value.trim();
+  if (!text) return;
+  $("#remember .list").replaceChildren();
+  say("remember", "Working on it…");
+  const mine = ++following;
+  const { message_id } = await call("/remember", { text, verbatim: $("#verbatim").checked,
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
+  $("#text").value = "";
+  await new Promise((done, fail) => follow(message_id, text, mine, done).then(done, e => {
+    if (mine === following) say("remember", e.message, true);
+    fail(e);
+  }));
 });
 
 onSubmit("recall", async () => {
@@ -344,7 +387,7 @@ const PROVIDERS = {
   tinker: { name: "Tinker", where: "the Tinker console, under API keys." },
 };
 const JOBS = {
-  extract: ["Splitting messages into facts", "Runs on everything you save. Mistakes here stay in memory."],
+  extract: ["Picking facts out of messages", "Runs on everything you save. Mistakes here stay in memory."],
   score: ["Rating and tagging facts", "Runs on everything you save. Simple work, so a small model does fine."],
   reflect: ["Working through hard questions", "Runs while you wait, when a question needs several memories."],
   dream: ["Daily tidy-up", "Runs in the background and thinks before it answers."],
@@ -452,6 +495,10 @@ function drawSettings(s) {
   $("#nightly").checked = s.nightly;
   $("#dream").hidden = !hasKey;
   $("#verbatim-row").hidden = !hasKey;
+  const { paused, waiting } = s.extraction;
+  $("#paused").hidden = !paused;
+  if (paused) $("#paused").textContent = pauseText(paused, "below")
+    + (waiting ? ` ${waiting} ${waiting === 1 ? "message waits" : "messages wait"} until then.` : "");
   drawDream(s.dream);
 }
 
@@ -485,7 +532,7 @@ async function open() {
   $("#verbatim-row").hidden = !status.can_extract;
   say("login", "");
   show("remember");
-  if (!status.can_extract) say("remember", "Saving word for word for now. Add an API key under Settings to have messages split into facts.");
+  if (!status.can_extract) say("remember", "Saving word for word for now. Add an API key under Settings to have the facts picked out of messages.");
 }
 
 onSubmit("login", async () => {

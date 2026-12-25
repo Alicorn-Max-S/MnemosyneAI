@@ -3,7 +3,9 @@
 import logging
 
 from mnemosyne.config import (
+    CONTEXT_TURN_MAX_CHARS,
     DERIVE_MAX_ATTEMPTS,
+    EXTRACT_MAX_CHARS,
     TASK_DERIVE,
     TASK_DERIVE_VERBATIM,
     TASK_INDEX_MESSAGE,
@@ -11,6 +13,7 @@ from mnemosyne.config import (
     TRUST_EXTERNAL,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
+from mnemosyne.utils.text import shorten
 
 logger = logging.getLogger(__name__)
 
@@ -54,12 +57,15 @@ async def ingest_message(
                         "message_id": message.id,
                         "session_id": session_id,
                         "peer_id": peer_id,
-                        "content": content,
+                        "content": shorten(content, EXTRACT_MAX_CHARS),
                         "created_at": message.created_at,
                         "timezone": timezone,
                         # The message itself is the last of them.
                         "preceding_turns": [
-                            {"id": m.id, "role": m.role, "content": m.content}
+                            {
+                                "id": m.id, "role": m.role,
+                                "content": shorten(m.content, CONTEXT_TURN_MAX_CHARS),
+                            }
                             for m in preceding if m.id != message.id
                         ],
                     },

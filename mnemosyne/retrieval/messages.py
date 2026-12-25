@@ -13,7 +13,6 @@ import numpy as np
 
 from mnemosyne.config import (
     CORRECTED_MIN_WORDS,
-    FOLLOW_UP_OPENINGS,
     FOLLOW_UP_WINDOW,
     RAW_MESSAGE_RESULTS,
     RECENCY_SIMILARITY_THRESHOLD,
@@ -26,6 +25,7 @@ from mnemosyne.models import Message, MessageResult, Note
 from mnemosyne.pipeline.message_index import chunk_id, chunk_spans
 from mnemosyne.retrieval.fusion import rrf_fuse
 from mnemosyne.retrieval.keywords import build_fts_query
+from mnemosyne.utils.quotes import opens_like_a_correction
 from mnemosyne.utils.text import wording
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.zvec_store import ZvecStore
@@ -33,18 +33,6 @@ from mnemosyne.vectors.zvec_store import ZvecStore
 logger = logging.getLogger(__name__)
 
 _Chunk = tuple[str, int, int]  # message ID, start, end
-
-_FOLLOW_UP = re.compile(
-    r"\W*(?:%s)" % "|".join(
-        re.escape(phrase) + (r"\b" if phrase[-1].isalnum() else "")
-        for phrase in FOLLOW_UP_OPENINGS
-    )
-)
-
-
-def opens_like_a_correction(text: str) -> bool:
-    """Whether a message starts the way people take something back."""
-    return _FOLLOW_UP.match(text.replace("’", "'").lower()) is not None
 
 
 def _holds(text: str, words: str) -> bool:

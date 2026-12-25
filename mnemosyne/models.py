@@ -239,6 +239,10 @@ class RetrievalResult(BaseModel):
     q_value_boost: float = 0.0
     agent_topic_penalty: float = 1.0
     source: str
+    # Read from the source message; see retrieval/render.py.
+    said_on: str | None = None
+    passage: str | None = None
+    passage_corrected_on: str | None = None
 
 
 class MessageResult(BaseModel):

@@ -3,6 +3,9 @@
 import asyncio
 import logging
 import os
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from functools import partial
 
 from mnemosyne.config import (
     BACKFILL_PRIORITY,
@@ -46,7 +49,8 @@ from mnemosyne.dreamer import (
 )
 from mnemosyne.graph import MAGMAGraph, create_magma_graph
 from mnemosyne.intelligence import create_linker, create_reranker
-from mnemosyne.llm import LLMSettings, provider_from_env
+from mnemosyne.llm import LLMProvider, LLMSettings, provider_from_env
+from mnemosyne.llm.gate import RequestGate
 from mnemosyne.models import (
     FeedbackEvent,
     Message,
@@ -64,7 +68,7 @@ from mnemosyne.pipeline.handlers import handle_derive, handle_index_notes
 from mnemosyne.pipeline.intake import ingest_message
 from mnemosyne.pipeline.message_index import handle_index_message
 from mnemosyne.pipeline.note_writer import NoteWriter
-from mnemosyne.pipeline.worker import HandlerFn, Worker
+from mnemosyne.pipeline.worker import HandlerFn, Pause, Worker
 from mnemosyne.refinement import (
     create_agent_topic_tracker,
     create_feedback_processor,
@@ -109,6 +113,8 @@ class MemoryAPI:
         self._llm_settings = llm_settings
         self._llm_clients: list[Deriver | ChatBatchClient] = []
         self._workers: list[Worker] = []
+        self._gates: dict[str, RequestGate] = {}  # by provider, for all its clients
+        self._llm_slots = 1
         self._sqlite: SQLiteStore | None = None
         self._zvec: ZvecStore | None = None
         self._zvec_messages: ZvecStore | None = None
@@ -193,18 +199,27 @@ class MemoryAPI:
         if self._llm_settings is not None:
             self.configure_llms(self._llm_settings)
         elif llm_provider.api_key():
-            self._deriver = Deriver.from_provider(llm_provider)
-            self._llm_clients.append(self._deriver)
+            self._deriver = Deriver.from_provider(
+                llm_provider, slot=self._gate(llm_provider).message
+            )
+            self._llm_slots = llm_provider.max_concurrency
+            # Someone waits for this one's answers, so it does not queue behind messages.
+            reflect_client = Deriver.from_provider(llm_provider)
+            self._llm_clients += [self._deriver, reflect_client]
             logger.info(
                 "LLM client uses %s (%s)", llm_provider.name, llm_provider.model
             )
-            self._connect(self._deriver, create_dreamer_backend(llm_provider))
+            self._connect(reflect_client, create_dreamer_backend(
+                llm_provider, lambda provider: self._gate(provider).background
+            ))
         else:
             logger.warning(
                 "%s is not set, so %s cannot be used for reflective retrieval",
                 llm_provider.api_key_env, llm_provider.name,
             )
-            self._connect(None, create_dreamer_backend(llm_provider))
+            self._connect(None, create_dreamer_backend(
+                llm_provider, lambda provider: self._gate(provider).background
+            ))
 
         logger.info("MemoryAPI initialized at %s", self.data_dir)
 
@@ -231,35 +246,52 @@ class MemoryAPI:
                 max_attempts=DERIVE_MAX_ATTEMPTS,
             )
 
+    def _gate(self, provider: LLMProvider) -> RequestGate:
+        """Return the gate that everything using a provider shares."""
+        return self._gates.setdefault(provider.name, RequestGate(provider.max_concurrency))
+
     def configure_llms(self, settings: LLMSettings) -> None:
         """Switch to other API keys or models, also for workers already running.
 
-        Work in progress finishes on the client it started with.
+        Work in progress finishes on the client it started with. Messages that
+        wait because a provider refused the old key are tried again at once.
         """
         self._llm_settings = settings
 
-        def _client(job: str, timeout: float = LLM_REQUEST_TIMEOUT) -> Deriver | None:
+        def _client(
+            job: str, kind: Callable[..., AbstractAsyncContextManager] | None = RequestGate.message,
+            timeout: float = LLM_REQUEST_TIMEOUT,
+        ) -> Deriver | None:
             """Create the client for one job, or None if no provider has a key."""
             resolved = settings.resolve(job)
             if resolved is None:
                 return None
             provider, key = resolved
             logger.info("LLM job %s uses %s (%s)", job, provider.name, provider.model)
-            client = Deriver.from_provider(provider, api_key=key, timeout=timeout)
+            client = Deriver.from_provider(
+                provider, api_key=key, timeout=timeout,
+                slot=kind and partial(kind, self._gate(provider)),
+            )
             self._llm_clients.append(client)
             return client
 
         extractor, scorer = _client(LLM_JOB_EXTRACT), _client(LLM_JOB_SCORE)
         self._deriver = SplitDeriver(extractor, scorer) if extractor and scorer else None
-        dream = _client(LLM_JOB_DREAM, DREAMER_REQUEST_TIMEOUT)
+        if self._deriver is not None:
+            self._llm_slots = min(
+                settings.resolve(job)[0].max_concurrency
+                for job in (LLM_JOB_EXTRACT, LLM_JOB_SCORE)
+            )
+        dream = _client(LLM_JOB_DREAM, RequestGate.background, DREAMER_REQUEST_TIMEOUT)
         self._connect(
-            _client(LLM_JOB_REFLECT),
+            # Someone waits for this answer, so it does not queue behind messages.
+            _client(LLM_JOB_REFLECT, None),
             dream and ChatBatchClient(
                 dream, max_concurrency=settings.resolve(LLM_JOB_DREAM)[0].max_concurrency
             ),
         )
         for worker in self._workers:
-            worker.handler_map = self._task_handlers()
+            worker.update(self._task_handlers(), self._llm_slots)
 
     def _connect(
         self,
@@ -285,11 +317,14 @@ class MemoryAPI:
             )
 
     async def close(self) -> None:
-        """Shut down the SQLite connection and release references."""
+        """Close both stores and the LLM clients, and release references."""
         if self._sqlite:
             await self._sqlite.close()
         for client in self._llm_clients:
             await client.close()
+        for vectors in (self._zvec, self._zvec_messages):
+            if vectors is not None:
+                await asyncio.to_thread(vectors.close)
         self._llm_clients = []
         self._workers = []
         self._deriver = None
@@ -371,6 +406,15 @@ class MemoryAPI:
         """Whether LLM fact extraction is available (the LLM provider's key is set)."""
         return self._deriver is not None
 
+    @property
+    def extraction_pause(self) -> Pause | None:
+        """Why messages wait to be extracted, or None while a provider answers."""
+        return next((w.pause for w in self._workers if w.pause is not None), None)
+
+    async def count_waiting_messages(self) -> int:
+        """Count the messages that still have to be turned into notes."""
+        return await self._sqlite.count_pending_tasks(TASK_DERIVE)
+
     async def submit_message(
         self,
         session_id: str,
@@ -384,7 +428,7 @@ class MemoryAPI:
         """Store a user message and queue it for the worker; returns its message ID.
 
         With `verbatim` the message becomes one note as written. Otherwise the
-        LLM splits it into atomic facts. `created_at` is when it was said, by default
+        LLM picks the quotes worth keeping. `created_at` is when it was said, by default
         now, and `timezone` the sender's, such as "Europe/Oslo". Text whose `trust`
         is "external" can be found by search_messages() but makes no notes.
 
@@ -406,7 +450,10 @@ class MemoryAPI:
 
     def create_worker(self) -> Worker:
         """Create the background worker that turns submitted messages into notes."""
-        worker = Worker(self._sqlite, self._task_handlers(), retry_delays=TASK_RETRY_DELAYS)
+        worker = Worker(
+            self._sqlite, self._task_handlers(),
+            retry_delays=TASK_RETRY_DELAYS, llm_slots=self._llm_slots,
+        )
         self._workers.append(worker)
         return worker
 

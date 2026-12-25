@@ -26,7 +26,8 @@ from mnemosyne.config import (
     SCHEMA_VERSION,
 )
 from mnemosyne.utils.ids import generate_id
-from mnemosyne.utils.text import find_exact, wording
+from mnemosyne.utils.quotes import find_quotes, passage_around
+from mnemosyne.utils.text import wording
 
 logger = logging.getLogger(__name__)
 
@@ -327,7 +328,7 @@ async def _enqueue_backfill(db: aiosqlite.Connection, task_type: str, payload: d
 
 
 async def _tie_notes_to_messages(db: aiosqlite.Connection) -> None:
-    """Date each note by its message and find its words there.
+    """Date each note by its message, and find its words and their passage there.
 
     A note whose words are not in its message was rewritten by the old Extractor.
     Its message is queued again, and the note stays until the task saves the exact
@@ -345,11 +346,15 @@ async def _tie_notes_to_messages(db: aiosqlite.Connection) -> None:
     rewritten: set[str] = set()
     invalidated: set[str] = set()
     for note_id, content, is_invalidated, message_id, text, said_at in await cursor.fetchall():
-        span = find_exact(text, content)
+        # Here the note has to be the same to the letter: its text is kept.
+        span = next((s for s in find_quotes(text, content) if text[slice(*s)] == content), None)
+        # A note that is the whole message is its own passage.
+        passage = passage_around(text, *span) if span and span != (0, len(text)) else None
         await db.execute(
-            """UPDATE notes SET source_start = ?, source_end = ?, created_at = ?
+            """UPDATE notes SET source_start = ?, source_end = ?,
+                                passage_start = ?, passage_end = ?, created_at = ?
                WHERE id = ?""",
-            (*(span or (None, None)), said_at, note_id),
+            (*(span or (None, None)), *(passage or (None, None)), said_at, note_id),
         )
         notes_of[message_id].append(note_id)
         if is_invalidated:

@@ -8,15 +8,19 @@ from mnemosyne.config import (
     DURABILITY_CONTEXTUAL,
     DURABILITY_EPHEMERAL,
     DURABILITY_PERMANENT,
+    PROVENANCE_AGENT_PROMPTED,
     PROVENANCE_ORGANIC,
-    PROVENANCE_WEIGHTS,
+    PROVENANCE_USER_CONFIRMED,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import Message, NewNote, Note, TaskItem
 from mnemosyne.pipeline.deriver import Deriver, SplitDeriver, VerbatimDeriver
+from mnemosyne.pipeline.extraction import Excerpt, Source, Turn
 from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.retrieval.scorer import compute_importance
-from mnemosyne.utils.text import find_exact, wording
+from mnemosyne.utils.dates import event_in_words, local_time
+from mnemosyne.utils.quotes import is_correction, widen_quote
+from mnemosyne.utils.text import wording
 
 logger = logging.getLogger(__name__)
 
@@ -25,8 +29,8 @@ _DURABILITIES = frozenset(
 )
 
 
-def _clean_metadata(note: dict) -> dict:
-    """Coerce LLM-written note metadata to storable values, defaulting bad ones.
+def _clean_labels(note: dict) -> dict:
+    """Coerce the Scorer's labels to storable values, defaulting bad ones.
 
     Not every provider enforces a reply schema, and one mistyped field must not
     fail the write halfway through a message's notes.
@@ -44,31 +48,72 @@ def _clean_metadata(note: dict) -> dict:
 
     provenance = note.get("provenance")
     durability = note.get("durability")
-    context = note.get("context_description")
+    when = note.get("when")
     return {
-        "provenance": provenance
-        if isinstance(provenance, str) and provenance in PROVENANCE_WEIGHTS
-        else PROVENANCE_ORGANIC,
+        "provenance": PROVENANCE_AGENT_PROMPTED
+        if provenance == PROVENANCE_AGENT_PROMPTED else PROVENANCE_ORGANIC,
         "durability": durability
         if isinstance(durability, str) and durability in _DURABILITIES
         else DURABILITY_CONTEXTUAL,
         "emotional_weight": weight,
         "keywords": _strings(note.get("keywords")),
         "tags": _strings(note.get("tags")),
-        "context_description": context if isinstance(context, str) else None,
+        "context_description": when.strip() or None if isinstance(when, str) else None,
     }
 
 
-def _new_note(scored: dict, message: Message) -> NewNote:
-    """Turn a scored note into one to store, with its place in the message if exact."""
-    metadata = _clean_metadata(scored)
-    start, end = find_exact(message.content, scored["text"]) or (None, None)
+def _new_note(source: Source, excerpt: Excerpt, labels: dict) -> NewNote:
+    """Turn a part of a message and its labels into a note to store."""
+    fields = _clean_labels(labels)
+    answers = excerpt.context_message_id in {
+        turn.message_id for turn in source.turns if turn.role == "assistant"
+    }
+    if not answers or is_correction(source.text, excerpt.start, excerpt.end):
+        fields["provenance"] = PROVENANCE_ORGANIC  # nobody put it in their mouth
+    if excerpt.is_confirmation:
+        fields["provenance"] = PROVENANCE_USER_CONFIRMED
+    event = excerpt.event
+    if event is not None:
+        # So that a question about that day finds a note that only says "Monday".
+        date = event_in_words(event.start, event.end)
+        line = fields["context_description"]
+        fields["context_description"] = f"{line.rstrip('.')}. {date}" if line else date
+        fields |= {
+            "event_start": event.start, "event_end": event.end, "event_quote": event.quote,
+        }
     return NewNote(
-        content=scored["text"],
-        source_start=start,
-        source_end=end,
-        importance=compute_importance(metadata["emotional_weight"]),
-        **metadata,
+        content=source.text[excerpt.start:excerpt.end],
+        source_start=excerpt.start,
+        source_end=excerpt.end,
+        passage_start=excerpt.passage[0],
+        passage_end=excerpt.passage[1],
+        context_message_id=excerpt.context_message_id,
+        context_quote=excerpt.context_quote,
+        importance=compute_importance(fields["emotional_weight"]),
+        **fields,
+    )
+
+
+async def _read_source(db: SQLiteStore, task: TaskItem, message: Message) -> Source:
+    """Gather what is needed to understand a message.
+
+    Everything is read from the stored messages, since the payload holds long
+    ones cut. A turn that is gone by now is left out.
+    """
+    earlier = await db.get_messages_by_ids(
+        [turn["id"] for turn in task.payload["preceding_turns"]]
+    )
+    return Source(
+        message_id=message.id,
+        text=message.content,
+        sent_at=local_time(
+            message.created_at,
+            task.payload.get("timezone") or message.metadata.get("timezone"),
+        ),
+        turns=tuple(
+            Turn(turn["id"], turn["role"], earlier[turn["id"]].content)
+            for turn in task.payload["preceding_turns"] if turn["id"] in earlier
+        ),
     )
 
 
@@ -80,6 +125,14 @@ def _may_redo(existing: list[Note], earlier_ids: set[str]) -> bool:
     """
     live = {note.id for note in existing if not note.is_invalidated}
     return earlier_ids <= live
+
+
+def _is_outdated(note: Note, text: str) -> bool:
+    """Whether an earlier note holds a model's words, or too few of the user's."""
+    if note.source_start is None:
+        return True
+    start, end = widen_quote(text, note.source_start, note.source_end)
+    return start < note.source_start or note.source_end < end
 
 
 async def handle_derive(
@@ -95,10 +148,12 @@ async def handle_derive(
     the indexing is finished.
 
     A task with `earlier_note_ids` extracts a message again. Those are the notes
-    it had when the task was queued. Ones in the exact words stay, and the others
-    are invalidated in the transaction that stores their replacements.
+    it had when the task was queued. Ones in the exact words stay. Those in a
+    model's words, or whose words mislead without the rest of the sentence, are
+    invalidated in the transaction that stores their replacements.
 
     Raises:
+        ValueError: If the message does not exist.
         DeriverError: If extraction or scoring fails. Nothing has been stored at
             that point, so the worker can safely retry the task.
     """
@@ -115,31 +170,34 @@ async def handle_derive(
         logger.info("Task %s: an earlier note was corrected, message left as it is", task.id)
         return
 
+    message = await db.get_message(message_id)
+    if message is None:
+        raise ValueError(f"Message {message_id} does not exist")
+    source = await _read_source(db, task, message)
+
     t0 = time.monotonic()
-    extracted = await deriver.extract(
-        task.payload["content"], task.payload["preceding_turns"]
-    )
+    excerpts = (await deriver.extract(source)).excerpts
     t_extract = time.monotonic()
-    scored = await deriver.score(extracted) if extracted else []
+    labels = await deriver.score(source, excerpts) if excerpts else []
     t_score = time.monotonic()
+    items = [_new_note(source, e, given) for e, given in zip(excerpts, labels, strict=True)]
 
     notes: list[Note] = []
     async with db.transaction():
-        message = await db.get_message(message_id)
-        if message is None:
-            raise ValueError(f"Message {message_id} does not exist")
-        items = [_new_note(note, message) for note in scored]
         if earlier_ids:
             # The user may have corrected or deleted one during the LLM calls.
             existing = await db.get_notes_from_message(message_id)
             if not _may_redo(existing, earlier_ids):
                 logger.info("Task %s: an earlier note was corrected meanwhile", task.id)
                 return
-            kept = {wording(n.content) for n in existing if n.source_start is not None}
-            items = [item for item in items if wording(item.content) not in kept]
-            await db.replace_rewritten(
-                [note.id for note in existing if note.source_start is None]
-            )
+            outdated = [note for note in existing if _is_outdated(note, message.content)]
+            kept = [note for note in existing if note not in outdated]
+            items = [item for item in items if not any(
+                wording(item.content) == wording(note.content)
+                or note.source_start <= item.source_start and item.source_end <= note.source_end
+                for note in kept
+            )]
+            await db.replace_rewritten([note.id for note in outdated])
         if items:
             notes = await note_writer.store(
                 task.payload["peer_id"], items,

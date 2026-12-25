@@ -1162,6 +1162,34 @@ class SQLiteStore:
             return None
         return TaskItem.from_row(dict(row))
 
+    async def postpone_task(self, task_id: str, error: str, delay: float) -> None:
+        """Put a claimed task back for later as if it had not been tried."""
+        async with self.transaction():
+            await self._db.execute(
+                """UPDATE task_queue
+                   SET status = 'pending', attempts = MAX(attempts - 1, 0), error = ?,
+                       started_at = NULL, next_attempt_at = ?
+                   WHERE id = ?""",
+                (error, _utcnow(delay), task_id),
+            )
+
+    async def make_tasks_due(self, task_type: str) -> None:
+        """Let the waiting tasks of a type run now instead of after their delay."""
+        async with self.transaction():
+            await self._db.execute(
+                """UPDATE task_queue SET next_attempt_at = NULL
+                   WHERE task_type = ? AND status = 'pending'""",
+                (task_type,),
+            )
+
+    async def count_pending_tasks(self, task_type: str) -> int:
+        """Count the tasks of a type that are not done, in hand or given up."""
+        cursor = await self._db.execute(
+            "SELECT COUNT(*) FROM task_queue WHERE task_type = ? AND status = 'pending'",
+            (task_type,),
+        )
+        return (await cursor.fetchone())[0]
+
     async def recover_tasks(self) -> int:
         """Take back the tasks that a crash left in "processing". Returns how many.
 

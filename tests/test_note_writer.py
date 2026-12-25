@@ -10,12 +10,13 @@ from mnemosyne.graph import create_magma_graph
 from mnemosyne.intelligence import create_linker
 from mnemosyne.models import NewNote, Note, TaskItem
 from mnemosyne.pipeline.deriver import DeriverParseError, VerbatimDeriver
+from mnemosyne.pipeline.extraction import Excerpt, Extraction, Source
 from mnemosyne.pipeline.handlers import handle_derive, handle_index_notes
 from mnemosyne.pipeline.intake import ingest_message
 from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.refinement import create_feedback_processor, create_qvalue_tracker
 from mnemosyne.vectors.notes import search_live_notes, when_vector_id
-from tests.fakes import FakeColBERT, FakeEmbedder, FakeZvec
+from tests.fakes import FakeColBERT, FakeEmbedder, FakeZvec, extracted
 
 
 class _System:
@@ -66,18 +67,17 @@ async def system(store) -> _System:
 
 
 class _Scripted:
-    """An Extractor that returns fixed notes and counts its calls."""
+    """An Extractor that picks fixed quotes and counts its calls."""
 
     def __init__(self, *texts: str, **labels) -> None:
         self.texts, self.labels, self.calls = texts, labels, 0
 
-    async def extract(self, user_message: str, preceding_turns: list[dict]) -> list[dict]:
+    async def extract(self, source: Source) -> Extraction:
         self.calls += 1
-        self.turns = preceding_turns
-        return [{"text": text} for text in self.texts]
+        return extracted(source, *self.texts)
 
-    async def score(self, notes: list[dict]) -> list[dict]:
-        return [{**note, **self.labels} for note in notes]
+    async def score(self, source: Source, excerpts: list[Excerpt]) -> list[dict]:
+        return [dict(self.labels) for _ in excerpts]
 
 
 # ── One result for every path ───────────────────────────────────────
@@ -175,8 +175,14 @@ async def test_a_paraphrase_is_refused(system):
         NewNote(content="I moved to Oslo", source_start=0, source_end=14),
         NewNote(content="I moved to Oslo", source_start=0),
         NewNote(content="a cat", source_start=-5, source_end=35),
+        NewNote(content="I moved to Oslo"),
+        NewNote(content="I moved to Oslo", source_start=0, source_end=15, event_quote="in May"),
+        NewNote(content="I moved to Oslo", source_start=0, source_end=15,
+                context_message_id=message_id, context_quote="to Bergen"),
+        NewNote(content="I moved to Oslo", source_start=0, source_end=15,
+                passage_start=3, passage_end=20),
     ):
-        with pytest.raises(ValueError, match="exact words"):
+        with pytest.raises(ValueError, match="not in|does not surround"):
             await system.writer.save(system.peer_id, [good, bad], source_message_id=message_id)
     assert await system.count("notes") == 0  # all or none
     with pytest.raises(ValueError, match="source message"):
@@ -200,11 +206,12 @@ async def test_external_text_never_becomes_a_note(system):
 
 
 async def test_notes_keep_the_order_of_the_message(system):
-    task = await system.say("a b c d e f g h")
-    notes = await system.derive(task, _Scripted(*"abcdefgh"))
-    assert [n.content for n in notes] == list("abcdefgh")
+    facts = [f"I have {i} cats" for i in range(8)]
+    task = await system.say(". ".join(facts))
+    notes = await system.derive(task, _Scripted(*reversed(facts)))
+    assert [n.content for n in notes] == facts
     assert len({n.created_at for n in notes}) == 1
-    assert [n.content for n in await system.store.list_notes(system.peer_id)] == list("hgfedcba")
+    assert [n.content for n in await system.store.list_notes(system.peer_id)] == facts[::-1]
 
 
 # ── Two vectors ─────────────────────────────────────────────────────
@@ -304,7 +311,12 @@ async def test_a_correction_during_a_save(system):
 async def _rewritten(s: _System, text: str, *notes: str) -> tuple[TaskItem, list[Note]]:
     """A message whose notes an old Extractor wrote, queued again as version 3 does."""
     task = await s.say(text)
-    earlier = await s.derive(task, _Scripted(*notes))
+    message_id = task.payload["message_id"]
+    places = [text.find(note) for note in notes]
+    earlier = await s.store.create_notes(s.peer_id, [
+        NewNote(content=note, **({"source_start": at, "source_end": at + len(note)} if at >= 0 else {}))
+        for note, at in zip(notes, places)
+    ], source_message_id=message_id, created_at=task.payload["created_at"])
     await s.store.enqueue_task(
         "derive", {**task.payload, "earlier_note_ids": [n.id for n in earlier]}
     )
@@ -330,6 +342,18 @@ async def test_exact_words_replace_a_paraphrase(system):
     assert (await system.store.get_note(paraphrase.id)).invalidated_by is None
     await system.derive(task, deriver)  # a crash before the task was marked as done
     assert deriver.calls == 1
+
+
+async def test_exact_words_that_mislead_are_replaced_too(system):
+    text = "I don't think I'm moving to Austin. I live in Oslo now, by the sea"
+    task, (narrow, fine) = await _rewritten(
+        system, text, "I'm moving to Austin", "I live in Oslo now, by the sea"
+    )
+    await system.derive(task, _Scripted("I'm moving to Austin", "I live in Oslo now"))
+    assert await _live(system) == [
+        "I live in Oslo now, by the sea", "I don't think I'm moving to Austin."
+    ]
+    assert (await system.store.get_note(narrow.id)).is_invalidated
 
 
 async def test_exact_copies_of_a_paraphrase_survive_it(system):
@@ -384,13 +408,13 @@ async def test_changed_between_extraction_and_save(system, change):
     )
 
     class _Slow(_Scripted):
-        async def score(self, notes: list[dict]) -> list[dict]:
+        async def score(self, source: Source, excerpts: list[Excerpt]) -> list[dict]:
             """The user acts while the second LLM call runs."""
             if change == "corrected":
                 await system.correct(home.id, "I live in Munich")
             else:
                 await system.store.delete_note(home.id)
-            return await super().score(notes)
+            return await super().score(source, excerpts)
 
     await system.derive(task, _Slow(_TWO_FACTS))
     kept = ["User works at Acme"] + ["I live in Munich"] * (change == "corrected")

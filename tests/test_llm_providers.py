@@ -1,6 +1,7 @@
 """Tests for provider selection and the requests each provider receives."""
 
 import json
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import httpx
@@ -11,6 +12,7 @@ from mnemosyne.dreamer import ChatBatchClient, GeminiClient, create_dreamer_back
 from mnemosyne.dreamer.task_builder import build_profile_request
 from mnemosyne.llm import LLMConfigError, get_provider, provider_from_env
 from mnemosyne.pipeline.deriver import Deriver
+from mnemosyne.pipeline.extraction import Source
 from mnemosyne.utils.jsonparse import parse_json_object
 from tests.fakes import FakeEmbedder
 
@@ -28,6 +30,9 @@ def clean_env(monkeypatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
+SOURCE = Source("hello", datetime(2026, 12, 25, tzinfo=UTC))
+
+
 async def _sent_request(deriver: Deriver, reply: str = '{"notes": []}') -> httpx.Request:
     """Run one extraction against a mock transport and return the HTTP request."""
     sent: list[httpx.Request] = []
@@ -38,7 +43,7 @@ async def _sent_request(deriver: Deriver, reply: str = '{"notes": []}') -> httpx
         return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]})
 
     deriver._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    await deriver.extract("hello", [])
+    await deriver.extract(SOURCE)
     await deriver.close()
     return sent[0]
 
@@ -102,7 +107,7 @@ class TestRequests:
         deriver._client.post = AsyncMock(
             side_effect=[httpx.Response(429, headers={"retry-after": "20"}), ok]
         )
-        await deriver.extract("hello", [])
+        await deriver.extract(SOURCE)
         assert 20.0 <= sleep.call_args.args[0] <= 25.0
 
 

@@ -273,10 +273,11 @@ async def test_notes_get_their_place_and_time_in_the_message(old):
     text = "Hi! I moved to Oslo."
     _add_message(old, "exact", text, text, "I moved to Oslo")
     await _upgrade(old)
-    assert _query(old, """SELECT source_start, source_end, created_at, trust, is_invalidated
+    assert _query(old, """SELECT source_start, source_end, passage_start, passage_end, created_at, trust,
+                                 is_invalidated
                           FROM notes WHERE source_message_id = 'exact' ORDER BY id""") == [
-        (0, len(text), "2026-05-01T08:00:00.000Z", "user", 0),
-        (4, 19, "2026-05-01T08:00:00.000Z", "user", 0),
+        (0, len(text), None, None, "2026-05-01T08:00:00.000Z", "user", 0),
+        (4, 19, 0, len(text), "2026-05-01T08:00:00.000Z", "user", 0),
     ]
     assert not [t for t in _tasks(old, "derive") if t["message_id"] == "exact"]
     # Notes without a message are left as they are.

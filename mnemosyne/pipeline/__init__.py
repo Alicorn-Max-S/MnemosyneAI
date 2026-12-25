@@ -19,8 +19,12 @@ def create_worker(
     linker=None,
     colbert_reranker=None,
     magma_graph=None,
+    llm_slots: int = 1,
 ) -> Worker:
-    """Create a Worker with the derive handler and retry delays wired up."""
+    """Create a Worker with the derive handler and retry delays wired up.
+
+    `llm_slots` is how many messages it extracts at once.
+    """
     note_writer = NoteWriter(
         db, embedder, zvec,
         linker=linker, colbert_reranker=colbert_reranker, magma_graph=magma_graph,
@@ -28,7 +32,7 @@ def create_worker(
 
     async def _handle(task):
         await handle_derive(task, db, deriver, note_writer)
-    return Worker(db, {"derive": _handle}, retry_delays=TASK_RETRY_DELAYS)
+    return Worker(db, {"derive": _handle}, retry_delays=TASK_RETRY_DELAYS, llm_slots=llm_slots)
 
 
 __all__ = ["Deriver", "NoteWriter", "Worker", "create_worker", "handle_derive", "ingest_message"]

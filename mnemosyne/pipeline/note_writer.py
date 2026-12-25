@@ -10,6 +10,7 @@ from mnemosyne.intelligence.linker import Linker
 from mnemosyne.intelligence.reranker import ColBERTReranker
 from mnemosyne.intelligence.tokens import store_note_tokens
 from mnemosyne.models import Message, NewNote, Note
+from mnemosyne.utils.quotes import passage_around
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.notes import when_vector_id
 from mnemosyne.vectors.zvec_store import ZvecStore
@@ -76,11 +77,13 @@ class NoteWriter:
         """Store all notes or none. Call index() with them afterwards.
 
         May run inside a caller's transaction, which index() may not. Notes from a
-        message take its session, time and trust.
+        message take its session, time and trust, and an observation keeps the
+        passage around its words, unless the caller chose a narrower one.
 
         Raises:
-            ValueError: If a note is not in the exact words of its source message,
-                or its words are external, which never become a note.
+            ValueError: If a note, its passage, its context or its event words are
+                not exactly what the messages say, or if the words are external,
+                which never become a note.
         """
         if source_message_id is not None:
             message = await self._db.get_message(source_message_id)
@@ -88,9 +91,11 @@ class NoteWriter:
                 raise ValueError(f"Unknown source message {source_message_id!r}")
             session_id = session_id or message.session_id
             created_at = created_at or message.created_at
-            items = [item.model_copy(update={"trust": message.trust}) for item in items]
-            for item in items:
-                _check_span(item, message)
+            items = [
+                _with_passage(item, message).model_copy(update={"trust": message.trust})
+                for item in items
+            ]
+            await self._check_context(peer_id, items)
         elif any(item.source_start is not None for item in items):
             raise ValueError("A source span needs a source message")
         if any(item.trust == TRUST_EXTERNAL for item in items):
@@ -99,6 +104,20 @@ class NoteWriter:
             peer_id, items, session_id=session_id,
             source_message_id=source_message_id, created_at=created_at,
         )
+
+    async def _check_context(self, peer_id: str, items: list[NewNote]) -> None:
+        """Refuse a context quote that is not in the message it names."""
+        needed = [item for item in items if item.context_quote is not None]
+        messages = await self._db.get_messages_by_ids(
+            list({item.context_message_id for item in needed if item.context_message_id})
+        )
+        for item in needed:
+            message = messages.get(item.context_message_id)
+            if (
+                message is None or message.peer_id != peer_id
+                or item.context_quote not in message.content
+            ):
+                raise ValueError("A context quote is not in the message it names")
 
     async def index(self, notes: list[Note]) -> bool:
         """Do everything that follows storing. Returns whether the vectors are stored.
@@ -166,17 +185,29 @@ class NoteWriter:
             logger.warning("Entity extraction failed for %d notes", len(notes))
 
 
-def _check_span(item: NewNote, message: Message) -> None:
-    """Refuse an observation that is not exactly its span of the message."""
+def _with_passage(item: NewNote, message: Message) -> NewNote:
+    """Check that an observation is its span of the message, and give it its passage.
+
+    A quote that is the whole message is its own passage and gets none.
+
+    Raises:
+        ValueError: If any of the words are not exactly the message's.
+    """
     if item.note_type != NOTE_TYPE_OBSERVATION:
-        return
-    if item.source_start is None and item.source_end is None:
-        # TODO(Phase 7, session 3): refuse this too. The current Extractor still
-        # rewrites text, so its notes may come without a span until then.
-        return
-    start, end = item.source_start, item.source_end
+        return item
+    text, start, end = message.content, item.source_start, item.source_end
     if (
         start is None or end is None or not 0 <= start < end
-        or message.content[start:end] != item.content
+        or text[start:end] != item.content
     ):
         raise ValueError(f"A note is not in the exact words of message {message.id}")
+    if item.event_quote is not None and item.event_quote not in text:
+        raise ValueError(f"The words for an event are not in message {message.id}")
+    if (start, end) == (0, len(text)):
+        return item.model_copy(update={"passage_start": None, "passage_end": None})
+    left, right = item.passage_start, item.passage_end
+    if left is None or right is None:
+        left, right = passage_around(text, start, end)
+    elif not 0 <= left <= start < end <= right <= len(text):
+        raise ValueError(f"A passage does not surround its note in message {message.id}")
+    return item.model_copy(update={"passage_start": left, "passage_end": right})

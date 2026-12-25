@@ -22,6 +22,7 @@ from mnemosyne.refinement.antisycophancy import (
 )
 from mnemosyne.retrieval.fusion import mmr_dedup, prefer_newer, rrf_fuse
 from mnemosyne.retrieval.keywords import build_fts_query
+from mnemosyne.retrieval.render import add_sources
 from mnemosyne.retrieval.scorer import (
     compute_agent_topic_penalty,
     compute_composite_score,
@@ -346,7 +347,13 @@ class Retriever:
             except Exception:
                 logger.warning("Epsilon exploration failed, skipping it")
 
-        # 14. Record access
+        # 14. Date them, and read the words around each quote.
+        try:
+            results = await add_sources(self._db, results)
+        except Exception:
+            logger.warning("Reading passages failed, returning the notes without them")
+
+        # 15. Record access
         returned_ids = [r.note.id for r in results]
         if returned_ids:
             await self._db.record_access(returned_ids)

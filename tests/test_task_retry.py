@@ -1,5 +1,6 @@
 """Regression tests: a failed LLM call must never lose a message."""
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import httpx
@@ -8,6 +9,7 @@ import pytest
 from mnemosyne.config import DERIVE_MAX_ATTEMPTS, TASK_RETRY_DELAYS
 from mnemosyne.pipeline import create_worker, ingest_message
 from mnemosyne.pipeline.deriver import Deriver, DeriverAPIError, DeriverParseError
+from mnemosyne.pipeline.extraction import Excerpt, Extraction, Source
 from tests.fakes import FakeEmbedder, FakeZvec
 
 
@@ -18,8 +20,11 @@ def _reply(content: object, finish_reason: str = "stop") -> httpx.Response:
     })
 
 
-EXTRACTED = _reply('{"notes": [{"text": "User lives in Munich", "is_confirmation": false}]}')
-SCORED = _reply('{"scored_notes": [{"text": "User lives in Munich", "emotional_weight": 0.5}]}')
+EXTRACTED = _reply('{"notes": [{"n": 1, "quote": "I live in Munich"}]}')
+SCORED = _reply('{"labels": [{"n": 1, "emotional_weight": 0.5}]}')
+
+
+SOURCE = Source("hello", datetime(2026, 12, 25, tzinfo=UTC))
 
 
 @pytest.fixture
@@ -62,12 +67,13 @@ class TestFailedCallsAreRetried:
         assert "401" in task["error"]
         assert await store.list_notes(peer.id) == []
 
+        assert task["attempts"] == 0
         deriver._client.post = AsyncMock(side_effect=[EXTRACTED, SCORED])
-        await _skip_retry_delay(store)
+        worker.update(worker.handler_map, 1)
         await worker.run_once()
         assert (await _only_task(store))["status"] == "completed"
         notes = await store.list_notes(peer.id)
-        assert [n.content for n in notes] == ["User lives in Munich"]
+        assert [n.content for n in notes] == ["I live in Munich"]
         assert notes[0].importance > 0
 
     async def test_failed_scoring_is_retried_without_storing_anything(self, store, deriver):
@@ -78,14 +84,14 @@ class TestFailedCallsAreRetried:
         assert await store.list_notes(peer.id) == []
 
     async def test_retry_waits(self, store, deriver):
-        deriver._client.post = AsyncMock(return_value=httpx.Response(401, json={}))
+        deriver._client.post = AsyncMock(return_value=httpx.Response(500, json={}))
         _, worker = await _ingest(store, deriver)
         assert await worker.run_once() is True
         assert await worker.run_once() is False  # still waiting
         assert (await _only_task(store))["next_attempt_at"] is not None
 
     async def test_exhausted_message_can_be_requeued(self, store, deriver):
-        deriver._client.post = AsyncMock(return_value=httpx.Response(401, json={}))
+        deriver._client.post = AsyncMock(return_value=httpx.Response(500, json={}))
         peer, worker = await _ingest(store, deriver)
         for _ in range(DERIVE_MAX_ATTEMPTS):
             assert await worker.run_once() is True
@@ -109,32 +115,32 @@ class TestDeriverErrors:
     async def test_unusable_extraction_raises(self, deriver, content):
         deriver._client.post = AsyncMock(return_value=_reply(content))
         with pytest.raises(DeriverParseError):
-            await deriver.extract("hello", [])
+            await deriver.extract(SOURCE)
 
     async def test_scoring_none_of_the_notes_raises(self, deriver):
-        deriver._client.post = AsyncMock(return_value=_reply('{"scored_notes": []}'))
+        deriver._client.post = AsyncMock(return_value=_reply('{"labels": []}'))
         with pytest.raises(DeriverParseError):
-            await deriver.score([{"text": "fact"}])
+            await deriver.score(SOURCE, [Excerpt(0, 5, (0, 5))])
 
     async def test_truncated_reply_raises(self, deriver):
         deriver._client.post = AsyncMock(return_value=_reply('{"notes": []}', "length"))
         with pytest.raises(DeriverParseError):
-            await deriver.extract("hello", [])
+            await deriver.extract(SOURCE)
 
     async def test_api_error_raises(self, deriver):
         deriver._client.post = AsyncMock(return_value=httpx.Response(401, json={}))
         with pytest.raises(DeriverAPIError, match="401"):
-            await deriver.extract("hello", [])
+            await deriver.extract(SOURCE)
 
     async def test_no_facts_is_not_an_error(self, deriver):
         deriver._client.post = AsyncMock(return_value=_reply('{"notes": []}'))
-        assert await deriver.extract("hello", []) == []
+        assert await deriver.extract(SOURCE) == Extraction()
 
     async def test_malformed_metadata_does_not_fail_the_write(self, store, deriver):
         scored = _reply(
-            '{"scored_notes": [{"text": "User lives in Munich", "emotional_weight": "high", '
+            '{"labels": [{"n": 1, "emotional_weight": "high", '
             '"provenance": ["organic"], "durability": "forever", "keywords": "city", '
-            '"tags": [1, "home"], "context_description": {}}]}'
+            '"tags": [1, "home"], "when": {}}]}'
         )
         deriver._client.post = AsyncMock(side_effect=[EXTRACTED, scored])
         peer, worker = await _ingest(store, deriver)

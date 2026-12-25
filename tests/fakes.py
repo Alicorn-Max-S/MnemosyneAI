@@ -11,6 +11,7 @@ import numpy as np
 
 from mnemosyne.config import COLBERT_TOKEN_DIM, EMBEDDING_DIM
 from mnemosyne.intelligence.reranker import ColBERTReranker
+from mnemosyne.pipeline.extraction import Extraction, Reply, Source, build
 
 
 def _words(text: str) -> list[str]:
@@ -23,6 +24,12 @@ def _word_vector(word: str, dim: int) -> np.ndarray:
     seed = int.from_bytes(hashlib.sha256(word.encode()).digest()[:8], "big")
     vector = np.random.default_rng(seed).normal(size=dim)
     return vector / np.linalg.norm(vector)
+
+
+def extracted(source: Source, *quotes: str) -> Extraction:
+    """What the Extractor makes of a message when the model names these quotes."""
+    notes = {n: {"quote": quote} for n, quote in enumerate(quotes, start=1)}
+    return build(source, Reply(notes), failed=False)
 
 
 class FakeEmbedder:

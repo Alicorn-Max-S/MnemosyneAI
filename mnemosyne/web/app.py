@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import secrets
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -22,6 +23,7 @@ from mnemosyne.config import (
     LLM_JOB_MODELS,
     LLM_JOB_SCORE,
     LLM_SETTINGS_FILE,
+    TASK_DERIVE,
     WEB_DREAM_FILE,
     WEB_MAX_TEXT_CHARS,
     WEB_MIN_TOKEN_CHARS,
@@ -36,6 +38,8 @@ from mnemosyne.llm.catalog import check_model, list_models
 from mnemosyne.llm.settings import provider_for_job
 from mnemosyne.models import MessageResult, Note
 from mnemosyne.pipeline.deriver import DeriverAPIError, DeriverError
+from mnemosyne.pipeline.worker import Pause
+from mnemosyne.retrieval.render import describe
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.web.dreams import DreamRunner
 
@@ -117,6 +121,15 @@ def _message_json(result: MessageResult) -> dict:
         **result.model_dump(exclude={"score", "replaced_by", "followed_by"}),
         "replaced_by": [_note_json(n) for n in result.replaced_by],
         "followed_by": result.followed_by and _message_json(result.followed_by),
+    }
+
+
+def _pause_json(pause: Pause | None) -> dict | None:
+    """Return why messages wait, for the page to put into words."""
+    return pause and {
+        "status": pause.status,
+        "provider": pause.provider,
+        "seconds": max(round(pause.until - time.monotonic()), 0),
     }
 
 
@@ -267,9 +280,11 @@ def create_app(
         task, notes = await request.app.state.api.get_message_outcome(message_id)
         if task is None:
             raise HTTPException(404, "No such message")
+        waits = task.task_type == TASK_DERIVE and task.status == "pending"
         return {
             "status": task.status,
             "error": task.error,
+            "paused": _pause_json(request.app.state.api.extraction_pause) if waits else None,
             "notes": [_note_json(n) for n in notes],
         }
 
@@ -303,7 +318,10 @@ def create_app(
                 {
                     "note": _note_json(r.note),
                     "source": r.source,
-                    "scores": r.model_dump(exclude={"note", "source"}),
+                    "scores": r.model_dump(exclude={
+                        "note", "source", "said_on", "passage", "passage_corrected_on",
+                    }),
+                    **describe(r),
                 }
                 for r in outcome.results
             ],
@@ -326,7 +344,7 @@ def create_app(
             return _note_json(result)
         return _note_json(await state.api.get_note(body.note_id))
 
-    def settings_json(state) -> dict:
+    async def settings_json(state) -> dict:
         """Describe the settings without the keys themselves."""
         settings: LLMSettings = state.settings
         jobs = {}
@@ -342,6 +360,10 @@ def create_app(
             "keys": {name: settings.key_for(name) is not None for name in CHOOSABLE_PROVIDERS},
             "jobs": jobs,
             "nightly": settings.nightly,
+            "extraction": {
+                "paused": _pause_json(state.api.extraction_pause),
+                "waiting": await state.api.count_waiting_messages(),
+            },
             "dream": {"running": state.dreams.running, "last": state.dreams.last},
         }
 
@@ -351,7 +373,7 @@ def create_app(
         state.settings = settings
         state.api.configure_llms(settings)
         await state.api.requeue_failed_messages()
-        return settings_json(state)
+        return await settings_json(state)
 
     async def try_model(job: str, provider_name: str, key: str, model: str | None = None) -> None:
         """Make one small real call, or answer 422 with the reason it failed."""
@@ -369,7 +391,7 @@ def create_app(
     @router.get("/settings")
     async def get_settings(request: Request) -> dict:
         """Return which keys are set, the model per job, and the Dreamer's last run."""
-        return settings_json(request.app.state)
+        return await settings_json(request.app.state)
 
     @router.post("/settings/key")
     async def set_key(request: Request, body: KeyRequest) -> dict:
@@ -406,7 +428,7 @@ def create_app(
         state = request.app.state
         state.settings = state.settings.model_copy(update={"nightly": body.on})
         state.settings.save(settings_path)
-        return settings_json(state)
+        return await settings_json(state)
 
     @router.get("/settings/models")
     async def models(request: Request) -> dict:
@@ -432,7 +454,7 @@ def create_app(
         if not state.api.can_dream:
             raise HTTPException(422, "Add an API key first")
         state.dreams.start()
-        return settings_json(state)
+        return await settings_json(state)
 
     app.include_router(router)
     return app

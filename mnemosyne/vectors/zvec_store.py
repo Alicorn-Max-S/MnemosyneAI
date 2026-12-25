@@ -34,6 +34,10 @@ class ZvecStore:
             self._collection = zvec.create_and_open(path=self._path, schema=schema)
             logger.info("Created new Zvec collection at %s", self._path)
 
+    def close(self) -> None:
+        """Release the folder, so that it can be opened again at once."""
+        self._collection.close()
+
     def insert(self, note_id: str, embedding: list[float]) -> None:
         """Store one embedding, replacing an older one with this ID."""
         self.insert_batch([(note_id, embedding)])

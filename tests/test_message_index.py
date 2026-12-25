@@ -6,7 +6,7 @@ from mnemosyne.api import memory_api
 from mnemosyne.api.memory_api import MemoryAPI
 from mnemosyne.models import MessageResult, NewNote
 from mnemosyne.pipeline.message_index import chunk_spans
-from mnemosyne.retrieval.messages import opens_like_a_correction
+from mnemosyne.utils.quotes import opens_like_a_correction
 from tests.fakes import FakeColBERT, FakeEmbedder
 
 
@@ -82,7 +82,7 @@ async def test_a_correction_from_the_button_is_attached(api, chat):
 async def test_a_corrected_paraphrase_belongs_to_its_message(api, chat):
     """The old Extractor's words are not in the message, but the note knows its source."""
     message_id = await chat.say("we pay twelve hundred in rent")
-    note, = await api._writer.save(
+    note, = await api._sqlite.create_notes(  # NoteWriter would refuse it today
         chat.peer_id, [NewNote(content="User's rent is $1200")], source_message_id=message_id
     )
     correction = await api.record_feedback(

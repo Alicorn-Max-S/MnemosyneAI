@@ -1,171 +1,227 @@
-"""Tests for mnemosyne.pipeline.deriver."""
+"""The Extractor picks quotes and the Scorer labels them, over a scripted chat API."""
 
 import json
-from unittest.mock import AsyncMock, patch
+from datetime import datetime
+from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
 
-from mnemosyne.pipeline.deriver import Deriver, DeriverParseError
+from mnemosyne.config import EXTRACT_MAX_CHARS
+from mnemosyne.pipeline.deriver import Deriver, DeriverParseError, SplitDeriver, VerbatimDeriver
+from mnemosyne.pipeline.extraction import Extraction, Source, Turn
+from tests.fakes import extracted
+
+SENT = datetime(2026, 12, 25, 14, 5, tzinfo=ZoneInfo("America/Los_Angeles"))
 
 
-def make_chat_response(content_dict: dict, status_code: int = 200) -> httpx.Response:
-    """Build a mock httpx.Response matching the chat completions shape."""
-    body = {"choices": [{"message": {"content": json.dumps(content_dict)}}]}
-    return httpx.Response(status_code, json=body)
+def _source(text: str, *turns: tuple[str, str]) -> Source:
+    """A message sent on Friday 25 December 2026, after some earlier turns."""
+    return Source(text, SENT, tuple(
+        Turn(f"t{n}", role, content) for n, (role, content) in enumerate(turns, start=1)
+    ))
 
 
-def make_error_response(status_code: int) -> httpx.Response:
-    """Build a mock httpx.Response with the given error status code."""
-    return httpx.Response(status_code, json={"error": "mock error"})
+def _reply(content: object, status: int = 200) -> httpx.Response:
+    body = {"choices": [{"message": {"content": json.dumps(content)}}]}
+    return httpx.Response(status, json=body if status == 200 else {"error": "mock"})
 
 
 @pytest.fixture
-def deriver() -> Deriver:
-    return Deriver(api_key="test-key", base_url="https://test.example.com/v1")
+def ask(monkeypatch):
+    """Run the Extractor on scripted replies; returns its result and the requests sent."""
+    monkeypatch.setattr("mnemosyne.pipeline.deriver.asyncio.sleep", AsyncMock())
+
+    async def _ask(source: Source, *replies: object) -> tuple[Extraction, list[list[dict]]]:
+        deriver = Deriver(api_key="k", base_url="https://test.example.com/v1")
+        deriver._client.post = AsyncMock(side_effect=[
+            r if isinstance(r, httpx.Response) else _reply(r) for r in replies
+        ])
+        result = await deriver.extract(source)
+        assert deriver._client.post.call_count == len(replies)
+        return result, [c.kwargs["json"]["messages"] for c in deriver._client.post.call_args_list]
+    return _ask
 
 
-@pytest.mark.asyncio
-async def test_extracts_atomic_notes(deriver: Deriver) -> None:
-    """Mock 2-note response, verify list has 2 entries with correct text/is_confirmation."""
-    notes_payload = {
-        "notes": [
-            {"text": "User likes coffee", "is_confirmation": False},
-            {"text": "User lives in Berlin", "is_confirmation": False},
-        ]
-    }
-    deriver._client.post = AsyncMock(return_value=make_chat_response(notes_payload))
-
-    result = await deriver.extract("I like coffee and I live in Berlin", [])
-
-    assert len(result) == 2
-    assert result[0]["text"] == "User likes coffee"
-    assert result[0]["is_confirmation"] is False
-    assert result[1]["text"] == "User lives in Berlin"
+def _texts(source: Source, result: Extraction) -> list[str]:
+    return [source.text[e.start:e.end] for e in result.excerpts]
 
 
-@pytest.mark.asyncio
-async def test_confirmation_detection(deriver: Deriver) -> None:
-    """'yeah that's right' after assistant statement -> is_confirmation=True."""
-    notes_payload = {
-        "notes": [
-            {"text": "User confirms they work at Acme Corp", "is_confirmation": True},
-        ]
-    }
-    deriver._client.post = AsyncMock(return_value=make_chat_response(notes_payload))
-
-    preceding = [
-        {"role": "assistant", "content": "So you work at Acme Corp?"},
-    ]
-    result = await deriver.extract("yeah that's right", preceding)
-
-    assert len(result) == 1
-    assert result[0]["is_confirmation"] is True
+def _quote(n: int, quote: str | None, **fields) -> dict:
+    return {"n": n, "quote": quote, **fields}
 
 
-@pytest.mark.asyncio
-async def test_no_facts_returns_empty(deriver: Deriver) -> None:
-    """Mock {"notes": []} -> returns []."""
-    deriver._client.post = AsyncMock(return_value=make_chat_response({"notes": []}))
-
-    result = await deriver.extract("hello", [])
-
-    assert result == []
+# ── What is asked ───────────────────────────────────────────────────
 
 
-@pytest.mark.asyncio
-async def test_scorer_returns_all_fields(deriver: Deriver) -> None:
-    """Verify scored note has all 6 metadata fields with correct types."""
-    scored_payload = {
-        "scored_notes": [
-            {
-                "text": "User likes coffee",
-                "emotional_weight": 0.3,
-                "provenance": "organic",
-                "durability": "permanent",
-                "keywords": ["coffee", "preference"],
-                "tags": ["food"],
-                "context_description": "User's beverage preference",
-            }
-        ]
-    }
-    deriver._client.post = AsyncMock(return_value=make_chat_response(scored_payload))
-
-    notes = [{"text": "User likes coffee", "is_confirmation": False}]
-    result = await deriver.score(notes)
-
-    assert len(result) == 1
-    note = result[0]
-    assert isinstance(note["emotional_weight"], float)
-    assert note["provenance"] == "organic"
-    assert note["durability"] == "permanent"
-    assert isinstance(note["keywords"], list)
-    assert isinstance(note["tags"], list)
-    assert isinstance(note["context_description"], str)
+async def test_the_prompt_holds_time_turns_and_message(ask):
+    source = _source("I like tea", ("user", "x" * 2000), ("assistant", "Tea or coffee?"))
+    _, ((system, user),) = await ask(source, {"notes": []})
+    assert "character by character" in system["content"]
+    text = user["content"]
+    assert "<sent>Friday 25 December 2026, 14:05 (America/Los_Angeles)</sent>" in text
+    assert '<turn n="2" role="assistant">Tea or coffee?</turn>' in text
+    assert "<user_message>\nI like tea\n</user_message>" in text
+    assert "x" * 1501 not in text
 
 
-@pytest.mark.asyncio
-async def test_scorer_user_confirmed_passthrough(deriver: Deriver) -> None:
-    """Note with is_confirmation=True -> provenance='user_confirmed'."""
-    scored_payload = {
-        "scored_notes": [
-            {
-                "text": "User works at Acme Corp",
-                "emotional_weight": 0.2,
-                "provenance": "user_confirmed",
-                "durability": "permanent",
-                "keywords": ["work", "acme"],
-                "tags": ["employment"],
-                "context_description": "User's workplace",
-            }
-        ]
-    }
-    deriver._client.post = AsyncMock(return_value=make_chat_response(scored_payload))
-
-    notes = [{"text": "User works at Acme Corp", "is_confirmation": True}]
-    result = await deriver.score(notes)
-
-    assert len(result) == 1
-    assert result[0]["provenance"] == "user_confirmed"
+async def test_a_long_message_is_shown_in_part_and_matched_in_full(ask):
+    text = "I like tea. " + "blah " * 5000 + ". My middle name is Joy. " + "blah " * 5000 + ". I like jam."
+    source = _source(text)
+    result, ((_, user),) = await ask(source, {"notes": [
+        _quote(1, "I like jam"), _quote(2, "My middle name is Joy"),
+    ]})
+    assert len(user["content"]) < EXTRACT_MAX_CHARS + 1000
+    assert "[…]" in user["content"] and "Joy" not in user["content"]
+    assert _texts(source, result) == ["My middle name is Joy", "I like jam"]
 
 
-@pytest.mark.asyncio
-async def test_retry_on_429(deriver: Deriver) -> None:
-    """side_effect=[429_response, 200_response] -> returns results, called twice."""
-    ok_payload = {"notes": [{"text": "fact", "is_confirmation": False}]}
-    deriver._client.post = AsyncMock(
-        side_effect=[
-            make_error_response(429),
-            make_chat_response(ok_payload),
-        ]
+# ── Quotes that fail ────────────────────────────────────────────────
+
+
+async def test_a_paraphrase_is_asked_for_again(ask):
+    source = _source("my knee's been off since the race. I like tea.")
+    result, (_, second) = await ask(
+        source,
+        {"notes": [_quote(1, "User injured their knee"), _quote(2, "I like tea")]},
+        {"notes": [_quote(1, "my knee's been off since the race")]},
     )
-
-    with patch("mnemosyne.pipeline.deriver.asyncio.sleep", new_callable=AsyncMock):
-        result = await deriver.extract("some message", [])
-
-    assert len(result) == 1
-    assert result[0]["text"] == "fact"
-    assert deriver._client.post.call_count == 2
+    assert _texts(source, result) == ["my knee's been off since the race", "I like tea"]
+    assert (result.failed_quotes, result.fell_back) == (1, False)
+    assert [m["role"] for m in second] == ["system", "user", "assistant", "user"]
+    assert '1: "User injured their knee"' in second[-1]["content"]
+    assert "I like tea" not in second[-1]["content"]
 
 
-@pytest.mark.asyncio
-async def test_garbage_json_raises(deriver: Deriver) -> None:
-    """Invalid JSON content -> raises, so the worker can retry the message."""
-    garbage_body = {"choices": [{"message": {"content": "not valid json {{"}}]}
-    garbage_response = httpx.Response(200, json=garbage_body)
-    deriver._client.post = AsyncMock(return_value=garbage_response)
+@pytest.mark.parametrize("again", [
+    [_quote(1, "User hurt their knee")], [], [_quote(7, "I like tea")], [_quote(1, 5)],
+])
+async def test_the_whole_message_is_kept_when_it_fails_again(ask, again):
+    source = _source("my knee's been off. I like tea.")
+    result, _ = await ask(
+        source,
+        {"notes": [_quote(1, "User injured their knee"), _quote(2, "I like tea")]},
+        {"notes": again},
+    )
+    assert result.fell_back
+    assert _texts(source, result) == ["I like tea", source.text]
 
-    with patch("mnemosyne.pipeline.deriver.asyncio.sleep", new_callable=AsyncMock):
+
+async def test_a_quote_the_model_takes_back_is_no_failure(ask):
+    source = _source("I like tea.")
+    result, _ = await ask(
+        source,
+        {"notes": [_quote(1, "User is British"), _quote(2, "I like tea")]},
+        {"notes": [_quote(1, None)]},
+    )
+    assert _texts(source, result) == ["I like tea"] and not result.fell_back
+
+
+async def test_a_long_message_falls_back_in_pieces(ask):
+    text = " ".join(f"This is sentence number {i}." for i in range(100))
+    source = _source(text)
+    result, _ = await ask(source, {"notes": [_quote(1, "nope")]}, {"notes": []})
+    texts = _texts(source, result)
+    assert len(texts) == 3 and all(len(t) <= 1000 and t.endswith(".") for t in texts)
+    assert " ".join(texts) == text
+
+
+# ── Pasted text ─────────────────────────────────────────────────────
+
+_PASTE = "I'm a rep.\nShares fell. I am confident, she said. The end.\nIt worries me."
+_BLOCK = {"n": 1, "first": "Shares fell", "last": "The end."}
+
+
+async def test_pasted_text_never_becomes_a_note(ask):
+    source = _source(_PASTE)
+    result, _ = await ask(source, {
+        "pasted": [_BLOCK],
+        "notes": [_quote(1, "I am confident"), _quote(2, "It worries me")],
+    })
+    assert _texts(source, result) == ["It worries me"] and result.dropped_as_pasted == 1
+    assert source.text[slice(*result.excerpts[0].passage)] == "It worries me."
+
+    result, _ = await ask(source, {"pasted": [_BLOCK], "notes": [_quote(1, "x y")]}, {"notes": []})
+    assert _texts(source, result) == ["I'm a rep.", "It worries me."] and result.fell_back
+
+
+async def test_an_unknown_block_is_asked_for_and_else_nothing_is_kept_whole(ask):
+    source = _source(_PASTE)
+    wrong = {"pasted": [{**_BLOCK, "last": "Fin."}], "notes": [_quote(1, "x y"), _quote(2, "It worries me")]}
+    result, (_, second) = await ask(source, wrong, {"pasted": [_BLOCK], "notes": []})
+    assert '"last": "Fin."' in second[-1]["content"]
+    assert _texts(source, result) == ["It worries me", "I'm a rep."]
+
+    result, _ = await ask(source, wrong, {"notes": []})
+    assert _texts(source, result) == ["It worries me"] and not result.fell_back
+
+    withdrawn = {"pasted": [{"n": 1, "first": None}], "notes": []}
+    result, _ = await ask(source, wrong, withdrawn)
+    assert result.fell_back and source.text in _texts(source, result)
+
+
+# ── The Scorer ──────────────────────────────────────────────────────
+
+
+async def _score(source: Source, *quotes: str, reply: object) -> tuple[list[dict], list[dict]]:
+    extraction = await SplitDeriver(_Fixed(quotes), None).extract(source)
+    deriver = Deriver(api_key="k", base_url="https://test.example.com/v1")
+    deriver._client.post = AsyncMock(return_value=_reply(reply))
+    labels = await deriver.score(source, extraction.excerpts)
+    messages = deriver._client.post.call_args.kwargs["json"]["messages"]
+    return labels, json.loads(messages[-1]["content"])
+
+
+class _Fixed:
+    def __init__(self, quotes: tuple[str, ...]) -> None:
+        self._quotes = quotes
+
+    async def extract(self, source: Source) -> Extraction:
+        return extracted(source, *self._quotes)
+
+
+async def test_labels_come_back_by_number(ask):
+    source = _source("I like tea. My cat has a cold.")
+    labels, sent = await _score(source, "I like tea", "My cat has a cold", reply={"labels": [
+        {"n": 2, "text": "The user's cat is dying", "when": "Matters when b"},
+        {"n": "1", "when": "Matters when a"}, {"n": 9}, "junk",
+    ]})
+    assert [label["when"] for label in labels] == ["Matters when a", "Matters when b"]
+    assert sent[0] == {"n": 1, "quote": "I like tea", "passage": "I like tea. My cat has a cold."}
+
+
+async def test_a_skipped_note_gets_no_labels_and_none_at_all_raises():
+    source = _source("I like tea. My cat has a cold.")
+    labels, _ = await _score(source, "I like tea", "My cat has a cold", reply={"labels": [{"n": 2, "tags": []}]})
+    assert labels == [{}, {"n": 2, "tags": []}]
+    for useless in ({"labels": []}, {"labels": [{"n": 5}]}, {"labels": [{"text": "I like tea"}]}, {}):
         with pytest.raises(DeriverParseError):
-            await deriver.extract("some message", [])
+            await _score(source, "I like tea", reply=useless)
 
 
-@pytest.mark.asyncio
-async def test_empty_notes_no_api_call(deriver: Deriver) -> None:
-    """score([]) -> [], post never called."""
+async def test_nothing_to_score_makes_no_call():
+    deriver = Deriver(api_key="k", base_url="https://test.example.com/v1")
     deriver._client.post = AsyncMock()
-
-    result = await deriver.score([])
-
-    assert result == []
+    assert await deriver.score(_source("hi"), []) == []
     deriver._client.post.assert_not_called()
+
+
+# ── The API ─────────────────────────────────────────────────────────
+
+
+async def test_a_busy_provider_is_asked_again(ask):
+    result, _ = await ask(_source("I like tea"), _reply({}, 429), {"notes": [_quote(1, "I like tea")]})
+    assert len(result.excerpts) == 1
+
+
+async def test_garbage_raises_so_that_the_message_is_retried(ask):
+    garbage = httpx.Response(200, json={"choices": [{"message": {"content": "not json {{"}}]})
+    with pytest.raises(DeriverParseError):
+        await ask(_source("I like tea"), garbage, garbage)
+
+
+async def test_verbatim_keeps_everything():
+    source = _source("  Am I? Kidding.\n")
+    result = await VerbatimDeriver().extract(source)
+    assert _texts(source, result) == [source.text]

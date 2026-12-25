@@ -34,9 +34,9 @@ def _answer(body: dict) -> dict:
     system, user = body["messages"][0]["content"], body["messages"][-1]["content"]
     if system.startswith("You extract"):
         text = user.split("<user_message>\n")[-1].split("\n</user_message>")[0]
-        return {"notes": [{"text": part} for part in text.split(" and ")]}
+        return {"notes": [{"quote": part} for part in text.split(" and ")]}
     if system.startswith("You score"):
-        return {"scored_notes": [{**n, "durability": "permanent"} for n in json.loads(user)]}
+        return {"labels": [{"n": n["n"], "durability": "permanent"} for n in json.loads(user)]}
     return {"ok": True}
 
 

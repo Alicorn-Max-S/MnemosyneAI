@@ -105,14 +105,21 @@ def test_model_lists_carry_prices(make_client, fake):  # noqa: F811
         }
 
 
-def test_a_new_key_retries_what_the_old_one_failed(make_client, fake, tmp_path, monkeypatch):  # noqa: F811
-    monkeypatch.setattr("mnemosyne.pipeline.intake.DERIVE_MAX_ATTEMPTS", 1)
+def test_a_new_key_retries_what_the_old_one_failed(make_client, fake, tmp_path):  # noqa: F811
     LLMSettings(keys={"inworld": "revoked"}).save(tmp_path / "llm_settings.json")
     with make_client() as client:
         message_id = client.post("/api/remember", json={"text": "I moved to Oslo"}).json()["message_id"]
-        out = _wait_for(client, message_id)
-        assert out["status"] == "dead_letter"
+        for _ in range(100):
+            out = client.get(f"/api/remember/{message_id}").json()
+            if out["paused"]:
+                break
+            time.sleep(0.1)
+        assert out["status"] == "pending" and out["notes"] == []
+        assert (out["paused"]["status"], out["paused"]["provider"]) == (401, "inworld")
         assert "401" in out["error"] and "revoked" not in out["error"]
+        shown = client.get("/api/settings").json()["extraction"]
+        assert shown["waiting"] == 1 and shown["paused"]["status"] == 401
+        assert _remember(client, "Word for word", verbatim=True)["status"] == "completed"
         _set_key(client, "inworld", "inworld-good")
         for _ in range(100):
             out = client.get(f"/api/remember/{message_id}").json()
@@ -120,6 +127,7 @@ def test_a_new_key_retries_what_the_old_one_failed(make_client, fake, tmp_path, 
                 break
             time.sleep(0.1)
         assert [n["content"] for n in out["notes"]] == ["I moved to Oslo"]
+        assert client.get("/api/settings").json()["extraction"] == {"paused": None, "waiting": 0}
 
 
 def test_the_dreamer_runs_on_request_and_reasons(make_client, fake, tmp_path):  # noqa: F811

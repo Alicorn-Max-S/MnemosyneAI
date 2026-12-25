@@ -1,7 +1,5 @@
 """Tests for the web app: real stores and pipeline, stand-in models."""
 
-import gc
-import logging
 import re
 import sqlite3
 import time
@@ -18,7 +16,9 @@ from mnemosyne.config import COLBERT_TOKEN_DIM, EMBEDDING_DIM
 from mnemosyne.intelligence.reranker import ColBERTReranker
 from mnemosyne.llm import LLMProvider
 from mnemosyne.pipeline.deriver import DeriverAPIError
+from mnemosyne.pipeline.extraction import Excerpt, Extraction, Source
 from mnemosyne.web import create_app
+from tests.fakes import extracted
 
 TOKEN = "test-token-0123456789"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -60,11 +60,11 @@ class _FakeDeriver:
     def from_provider(cls, provider: LLMProvider, **_: object) -> "_FakeDeriver":
         return cls()
 
-    async def extract(self, user_message: str, preceding_turns: list[dict]) -> list[dict]:
-        return [{"text": part} for part in user_message.split(" and ")]
+    async def extract(self, source: Source) -> Extraction:
+        return extracted(source, *source.text.split(" and "))
 
-    async def score(self, notes: list[dict]) -> list[dict]:
-        return [{**n, "durability": "permanent"} for n in notes]
+    async def score(self, source: Source, excerpts: list[Excerpt]) -> list[dict]:
+        return [{"durability": "permanent"} for _ in excerpts]
 
     async def close(self) -> None:
         pass
@@ -223,20 +223,16 @@ def test_a_failed_model_call_is_reported_then_retried_after_a_restart(
     monkeypatch.setenv("INWORLD_API_KEY", "wrong")
 
     class _Rejected(_FakeDeriver):
-        async def extract(self, user_message: str, preceding_turns: list[dict]) -> list[dict]:
-            raise DeriverAPIError("API returned non-retryable status 401")
+        async def extract(self, source: Source) -> Extraction:
+            raise DeriverAPIError("API returned non-retryable status 400", 400)
 
     monkeypatch.setattr("mnemosyne.pipeline.intake.DERIVE_MAX_ATTEMPTS", 1)
-    # A captured log record would keep the exception, and through its traceback the
-    # first app's vector store, alive and locked. A real restart ends the process.
-    monkeypatch.setattr(logging.getLogger("mnemosyne.pipeline.worker"), "disabled", True)
     monkeypatch.setattr(memory_api, "Deriver", _Rejected)
     with make_client() as client:
         res = client.post("/api/remember", json={"text": "I moved to Oslo"})
         message_id = res.json()["message_id"]
         out = _wait_for(client, message_id)
-        assert out["status"] == "dead_letter" and "401" in out["error"]
-    gc.collect()
+        assert out["status"] == "dead_letter" and "400" in out["error"]
 
     monkeypatch.setattr(memory_api, "Deriver", _FakeDeriver)
     with make_client() as client:

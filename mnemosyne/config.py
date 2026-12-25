@@ -107,6 +107,9 @@ DERIVER_SCORE_TEMPERATURE = 0.1
 DERIVER_MAX_RETRIES = 3
 DERIVER_RETRY_DELAYS = [1.0, 2.0, 4.0]
 WORKER_POLL_INTERVAL = 2.0
+LLM_PAUSE_SECONDS = 300.0             # derive tasks wait this long after 401, 402, 403 or 429
+LLM_REFUSED_EXTRA_SECONDS = 5.0       # the refused one waits longer, so that others go first
+LLM_REFUSAL_STATUSES = frozenset({401, 402, 403, 429})   # about the account, not the message
 TASK_DERIVE = "derive"                      # LLM splits the message into facts
 TASK_DERIVE_VERBATIM = "derive_verbatim"    # message stored as one note, no LLM
 TASK_INDEX_MESSAGE = "index_message"        # raw message search, no LLM
@@ -119,15 +122,28 @@ MESSAGE_CHUNK_CHARS = 1_000           # indexed in pieces of whole sentences
 RAW_MESSAGE_RESULTS = 3
 WHEN_VECTOR_SUFFIX = "#when"          # a note's second vector, for its "when it matters" line
 CORRECTED_MIN_WORDS = 3               # a shorter corrected note is found in too many messages
-# A message that opens like this may correct one of the few before it. Phrases are
-# matched in lower case at the start of the message. A bare "no" is too common
-# ("no one came", "no problem"), so it needs a comma or a word that restates.
-FOLLOW_UP_WINDOW = 3                  # user messages after the one that was found
-FOLLOW_UP_OPENINGS = (
+FOLLOW_UP_WINDOW = 3                  # user messages after a found one that may take it back
+# A sentence that opens like this may take back the one before it, and a message
+# the one before that. Phrases are matched in lower case, after a filler such as
+# "well" or "anyway" if there is one. A bare "no" is too common ("no one came",
+# "no problem"), so it needs a comma or a word that restates.
+RETRACTION_OPENINGS = (
     "no,", "no.", "no -", "no it's", "no its", "no i", "no that", "no wait", "nope",
-    "actually", "i meant", "correction", "oops", "scratch that", "wait, no",
-    "sorry, i meant", "that's wrong", "that's not right", "that's incorrect",
+    "actually", "i meant", "correction", "oops", "scratch that", "strike that",
+    "that's wrong", "that's not right", "that's incorrect", "i take that back",
+    "never mind", "nevermind", "nvm", "kidding", "just kidding", "joking",
+    "just joking", "jk",
 )
+
+# Exact quotes
+EXTRACT_MAX_CHARS = 12_000            # longer messages keep their head and tail for the LLM
+CONTEXT_TURN_MAX_CHARS = 1_500        # same, for each preceding turn
+QUOTE_RETRIES = 1                     # times the Extractor is told which quote failed
+CONTEXT_QUOTE_MAX_CHARS = 300
+SHORT_REPLY_MAX_WORDS = 8             # one whose context fails gets the end of the last answer
+PASSAGE_MAX_CHARS = 800
+TIMEZONE_ENV = "MNEMOSYNE_TIMEZONE"   # used when a message carries no timezone
+DEFAULT_TIMEZONE = "UTC"
 
 # Task retries: the wait before each re-attempt of a failed derive task. Together
 # with DERIVE_MAX_ATTEMPTS this rides out roughly seven hours of provider outage

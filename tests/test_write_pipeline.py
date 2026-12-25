@@ -49,32 +49,34 @@ def deriver():
 
 # ── Mock data ────────────────────────────────────────────────────────
 
+MESSAGE = "I have a golden retriever named Buddy and I hike on weekends"
+
 EXTRACT_2_NOTES = {
     "notes": [
-        {"text": "User has a golden retriever named Buddy", "is_confirmation": False},
-        {"text": "User goes hiking on weekends", "is_confirmation": False},
+        {"n": 1, "quote": "I have a golden retriever named Buddy"},
+        {"n": 2, "quote": "I hike on weekends"},
     ]
 }
 
 SCORE_2_NOTES = {
-    "scored_notes": [
+    "labels": [
         {
-            "text": "User has a golden retriever named Buddy",
+            "n": 1,
             "emotional_weight": 0.7,
             "provenance": "organic",
             "durability": "permanent",
             "keywords": ["dog", "golden retriever", "Buddy"],
             "tags": ["pets"],
-            "context_description": "User's pet information",
+            "when": "Matters when talking about pets",
         },
         {
-            "text": "User goes hiking on weekends",
+            "n": 2,
             "emotional_weight": 0.4,
             "provenance": "organic",
             "durability": "contextual",
             "keywords": ["hiking", "weekends"],
             "tags": ["hobbies"],
-            "context_description": "User's weekend activities",
+            "when": "Matters when planning a weekend",
         },
     ]
 }
@@ -98,7 +100,7 @@ class TestWritePipeline:
         )
 
         await ingest_message(session.id, peer.id, "user",
-                             "I have a golden retriever named Buddy and I hike on weekends",
+                             MESSAGE,
                              db=store)
 
         worker = create_worker(store, deriver, embedder, zvec)
@@ -137,7 +139,7 @@ class TestWritePipeline:
             ]
         )
 
-        await ingest_message(session.id, peer.id, "user", "My dog Buddy", db=store)
+        await ingest_message(session.id, peer.id, "user", MESSAGE, db=store)
 
         with patch("mnemosyne.pipeline.deriver.asyncio.sleep", new_callable=AsyncMock):
             worker = create_worker(store, deriver, embedder, zvec)
@@ -163,7 +165,7 @@ class TestWritePipeline:
         original_insert_batch = zvec.insert_batch
         zvec.insert_batch = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("zvec boom"))
 
-        await ingest_message(session.id, peer.id, "user", "Buddy the dog", db=store)
+        await ingest_message(session.id, peer.id, "user", MESSAGE, db=store)
         worker = create_worker(store, deriver, embedder, zvec)
         await worker.run_once()
 

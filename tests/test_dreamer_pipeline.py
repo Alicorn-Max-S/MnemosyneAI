@@ -30,22 +30,22 @@ def make_chat_response(content_dict: dict, status_code: int = 200) -> httpx.Resp
 
 def make_extract_response(text: str) -> dict:
     """Build extraction response with a single note."""
-    return {"notes": [{"text": text, "is_confirmation": False}]}
+    return {"notes": [{"n": 1, "quote": text}]}
 
 
 def make_score_response(text: str, **overrides) -> dict:
     """Build scoring response with a single scored note."""
     note = {
-        "text": text,
+        "n": 1,
         "emotional_weight": 0.6,
         "provenance": "organic",
         "durability": "permanent",
         "keywords": [],
         "tags": [],
-        "context_description": "Test context",
+        "when": "Matters when testing",
     }
     note.update(overrides)
-    return {"scored_notes": [note]}
+    return {"labels": [note]}
 
 
 # ── Fixtures ─────────────────────────────────────────────────────────

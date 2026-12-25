@@ -28,7 +28,6 @@ if os.path.isfile(_env_path):
 
 from mnemosyne.api.memory_api import MemoryAPI
 from mnemosyne.llm import provider_from_env
-from mnemosyne.pipeline.deriver import Deriver
 from mnemosyne.vectors.embedder import Embedder
 
 
@@ -78,50 +77,24 @@ async def main() -> None:
         status("3 notes added (2 organic + 1 inference)", True)
 
         # ── 3. Deriver: extract + score ──────────────────────────
-        print(f"\n== Deriver ({provider.name}) ==")
-        deriver = Deriver.from_provider(provider)
-        status("Deriver created", True, f"model={deriver._model}")
-
+        print(f"\n== Deriver ({provider.name}, {provider.model}) ==")
         test_message = "I just got back from a camping trip in Yosemite with my family. We saw bears!"
-        preceding = [
-            {"role": "assistant", "content": "How was your weekend?"},
-        ]
-
-        notes = await deriver.extract(test_message, preceding)
+        session = await api.start_session(peer.id)
+        await api.add_message(session.id, peer.id, "assistant", "How was your weekend?")
+        message_id = await api.submit_message(session.id, peer.id, test_message)
+        await api.create_worker().run_once()
+        task, notes = await api.get_message_outcome(message_id)
+        status("Message extracted, scored and stored", task.status == "completed", task.error or "")
+        status("Extract returned notes", len(notes) > 0, f"{len(notes)} quotes")
         status(
-            "Extract returned notes",
-            len(notes) > 0,
-            f"{len(notes)} facts extracted",
+            "Every note is in the message's exact words",
+            all(n.content == test_message[n.source_start:n.source_end] for n in notes),
         )
         for i, n in enumerate(notes):
-            print(f"    [{i+1}] {n.get('text', '???')}")
-
-        scored = await deriver.score(notes)
-        status(
-            "Score returned metadata",
-            len(scored) > 0 and "provenance" in scored[0],
-            f"{len(scored)} scored",
-        )
-        for i, s in enumerate(scored):
             print(
-                f"    [{i+1}] {s.get('text', '???')}"
-                f" | prov={s.get('provenance')} dur={s.get('durability')}"
-                f" | kw={s.get('keywords')}"
+                f"    [{i+1}] {n.content} | prov={n.provenance} dur={n.durability}"
+                f" | kw={n.keywords} | {n.context_description}"
             )
-
-        # Store the derived notes
-        for s in scored:
-            await api.add_note(
-                peer.id,
-                s["text"],
-                provenance=s.get("provenance", "organic"),
-                durability=s.get("durability", "contextual"),
-                emotional_weight=s.get("emotional_weight", 0.5),
-                keywords=s.get("keywords"),
-                tags=s.get("tags"),
-                context_description=s.get("context_description"),
-            )
-        status("Derived notes stored", True, f"{len(scored)} added")
 
         # ── 4. Retriever ─────────────────────────────────────────
         print("\n== Retriever ==")
@@ -193,7 +166,6 @@ async def main() -> None:
             f"kw={len(kw)} vec={len(vec)} hyb={len(hyb)}",
         )
 
-        await deriver.close()
         await api.close()
 
     print(f"\n{'='*50}")

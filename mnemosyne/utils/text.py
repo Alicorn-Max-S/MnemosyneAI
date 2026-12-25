@@ -2,7 +2,9 @@
 
 import re
 
-_STRAIGHT_QUOTES = str.maketrans("‘’‚ʼ“”„", "''''\"\"\"")
+HEAD_TAIL_MARK = "\n[…]\n"
+
+STRAIGHT_QUOTES = str.maketrans("‘’‚ʼ“”„", "''''\"\"\"")
 _OPENING = re.compile(r"^[\"'(\[{«¿¡–—]+")
 # A question mark stays: asking is not stating. So do quotes after a digit, which
 # are feet and inches, and symbols such as the ones in "C++" and "5%".
@@ -11,6 +13,21 @@ _CLOSING = re.compile(r"(?:[.,;:!…)\]}»–—]|(?<![\d\"'])[\"']+)+$")
 
 # A sentence ends at its punctuation and any closing quotes, or at a line break.
 _SENTENCE_END = re.compile(r"[.!?…]+[\"'”’)\]]*\s+|[。！？]+\s*|\n+\s*")
+# Dots that end no sentence: always after these, and after the second group unless
+# a new sentence visibly begins. Joining two sentences is harmless, while cutting
+# one can part a quote from its "not".
+_TITLE = re.compile(r"(?:\b(?:dr|mrs?|ms|prof|st|vs|approx)|\be\.g|\bi\.e)$", re.IGNORECASE)
+_MAY_END = re.compile(r"(?:\b(?:etc|jr|sr)|\b[ap]\.m)$", re.IGNORECASE)
+
+
+def _ends_sentence(text: str, match: re.Match[str]) -> bool:
+    """Whether the punctuation found is more than the dot of an abbreviation."""
+    if match[0].rstrip(" \t") != ".":
+        return True
+    before = text[max(0, match.start() - 10):match.start()]
+    if _TITLE.search(before):
+        return False
+    return not (_MAY_END.search(before) and text[match.end():match.end() + 1].islower())
 
 
 def split_sentences(text: str) -> list[tuple[int, int]]:
@@ -18,30 +35,28 @@ def split_sentences(text: str) -> list[tuple[int, int]]:
 
     The spans join up and cover the whole text.
     """
-    ends = [match.end() for match in _SENTENCE_END.finditer(text)]
+    ends = [m.end() for m in _SENTENCE_END.finditer(text) if _ends_sentence(text, m)]
     if text and (not ends or ends[-1] < len(text)):
         ends.append(len(text))
     return list(zip([0, *ends], ends))
 
 
-def find_exact(text: str, quote: str) -> tuple[int, int] | None:
-    """Return where `quote` stands in `text`, character for character, or None.
+def head_and_tail(text: str, max_chars: int) -> list[tuple[int, int]]:
+    """Return the span of the whole text, or of its head and tail if it is too long.
 
-    It must begin and end at word boundaries: "ham" is not in "Birmingham".
+    Shown with HEAD_TAIL_MARK between them they are at most `max_chars` long.
     """
-    if not quote:
-        return None
-    start = text.find(quote)
-    while start != -1:
-        end = start + len(quote)
-        cuts_word = (
-            (start > 0 and text[start - 1].isalnum() and quote[0].isalnum())
-            or (end < len(text) and text[end].isalnum() and quote[-1].isalnum())
-        )
-        if not cuts_word:
-            return start, end
-        start = text.find(quote, start + 1)
-    return None
+    if len(text) <= max_chars:
+        return [(0, len(text))]
+    half = (max_chars - len(HEAD_TAIL_MARK)) // 2
+    head = text.rfind(" ", half // 2, half) + 1 or half
+    tail = text.find(" ", len(text) - half, len(text) - half // 2) + 1 or len(text) - half
+    return [(0, head), (tail, len(text))]
+
+
+def shorten(text: str, max_chars: int) -> str:
+    """Return a text, or its head and tail if it is too long."""
+    return HEAD_TAIL_MARK.join(text[a:b] for a, b in head_and_tail(text, max_chars))
 
 
 def wording(text: str) -> str:
@@ -51,6 +66,6 @@ def wording(text: str) -> str:
     else can carry meaning and is kept. Returns "" when nothing is left, which
     says nothing about whether two texts are the same.
     """
-    words = text.translate(_STRAIGHT_QUOTES).casefold().split()
+    words = text.translate(STRAIGHT_QUOTES).casefold().split()
     stripped = (_CLOSING.sub("", _OPENING.sub("", word)) for word in words)
     return " ".join(word for word in stripped if word)
