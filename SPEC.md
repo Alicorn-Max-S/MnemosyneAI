@@ -542,7 +542,7 @@ A `supersedes` link counts only while its source note is not invalidated.
 
 | To version | Change |
 |---|---|
-| 2 | Rebuild `notes_fts` with the porter tokenizer. Undo merges made by similarity alone: clear `canonical_note_id`, reset `evidence_count` to 1, and return those notes to dedup and the Dreamer |
+| 2 | Rebuild `notes_fts` with the porter tokenizer. Undo merges made by similarity alone: clear `canonical_note_id`, reset `evidence_count` to 1, and return those notes to dedup and the Dreamer. Invalidate the copies of a corrected note that were merged with it and have its exact wording. Add the columns that older version 1 databases lack |
 | 3 | The new `notes` columns for exact words, context, trust and time; `messages.trust`; `messages_fts` and `message_chunks`, with an index task for every stored user message. Set the source span of notes whose text is in their message. One whose text is not was rewritten by the old Extractor: invalidate it and queue its message again |
 | 4 | `notes.statement_kind` and `notes.card_section`. Invalidate old inferences, which were saved without evidence, return every note to the Dreamer, and clear `peers.static_profile` |
 | 5 | `source` and `source_id` on sessions and messages with their indexes, and `forgotten_sources` |
@@ -653,12 +653,12 @@ Behavioral rows never enter `notes`, `notes_fts`, `links`, `colbert_tokens` or Z
 **Transactions.** All coroutines share one connection, so a commit in one can commit another's half-finished work. Every write goes through `transaction()`, an async context manager that holds one lock, commits on success and rolls back on an exception. Calls nested inside it join the outer transaction.
 
 - `create_notes(peer_id, items)` → insert all of a message's notes, or none.
-- `delete_note(note_id)` → also deletes its links, ColBERT tokens and entity mentions, and clears references to it in `canonical_note_id`, `invalidated_by` and `correction_of`. `MemoryAPI.delete_note()` removes its vectors as well. This removes a note. Erasing what the user said is `forget()`.
+- `delete_note(note_id)` → first `retire_dependents()`, because the links it follows go next. Copies merged into the note return to dedup and the Dreamer. Also deletes its links, ColBERT tokens and entity mentions, and clears references to it in `canonical_note_id`, `invalidated_by` and `correction_of`. `MemoryAPI.delete_note()` removes its vectors as well. This removes a note. Erasing what the user said is `forget()`.
 - `recover_tasks()` → tasks left in "processing" by a crash go back to "pending", or to "dead_letter" if their attempts are used up. Called by `MemoryAPI.initialize()` once Zvec is open, because the lock proves that no other worker is running.
 
 **Retrieval support:**
 
-- `fts_search_ranked(query, peer_id, limit=30)` → note dicts with 0-indexed `fts_rank` positions. RRF needs rank positions, not raw scores.
+- `fts_search_ranked(query, peer_id, limit=30)` → note IDs, best first. RRF needs rank positions, not raw scores.
 - `get_notes_by_ids(note_ids)` → fetch full rows for a list of IDs. Used to hydrate Zvec results from SQLite.
 - `record_access(note_ids)` → batch UPDATE incrementing access_count, times_surfaced, and setting last_accessed_at. Single transaction.
 - `count_notes(peer_id)` → notes that are neither invalidated nor merged, for decay scoring.
@@ -694,11 +694,11 @@ Behavioral rows never enter `notes`, `notes_fts`, `links`, `colbert_tokens` or Z
 - `update_qvalue(note_id, q_value)` → update q_value column on a single note.
 - `batch_update_qvalues(updates: dict[str, float])` → update q_value for multiple notes. Single transaction.
 - `get_qvalues(peer_id, limit=100)` → return recent notes with their q_values, ordered by created_at desc.
-- `create_feedback_event(id, peer_id, session_id, note_ids, feedback_type, correction_text)` → insert into feedback_events.
+- `create_feedback_event(peer_id, note_ids, feedback_type, session_id, correction_text, query)` → insert into feedback_events.
 - `get_feedback_events(peer_id, limit=50)` → return recent feedback events.
 - `invalidate_note(note_id, invalidated_by)` → in one transaction: invalidate the note and every note merged with it, then `retire_dependents()`.
 - `supersede_note(old_id, new_id)` → add the `supersedes` link from new to old, then `retire_dependents()`. Refuses a link that would close a cycle.
-- `retire_dependents(note_ids)` → invalidate the statements with a `derived_from` link to any of them, and set `dreamed_at` to NULL on the evidence that remains so the next cycle can look again. The Peer Card is built from live statements, so it changes in the same moment.
+- `retire_dependents(note_ids)` → invalidate the statements (`note_type = "inference"` only) with a `derived_from` link to any of them, and set `dreamed_at` to NULL on the evidence that remains so the next cycle can look again. The Peer Card is built from live statements, so it changes in the same moment.
 - `get_notes_by_qvalue(peer_id, limit)` → notes sorted by q_value descending.
 
 ---
@@ -920,7 +920,7 @@ Everything below runs in the Dreamer cycle, through the `dream` job of the confi
 
 ### Batch Dedup (dedup.py)
 
-Merges notes only when they are word for word the same (`wording()`), with the same context quote and the same event date, against each other and against earlier notes. "Yeah, the second one" and "I have a test on Monday" mean something new each time. No embeddings, no LLM.
+Merges notes only when they are word for word the same (`wording()`, which ignores case, spacing, quotation marks and sentence punctuation, and keeps question marks and symbols: "C#" is not "C++"), with the same context quote and the same event date, against each other and against earlier notes. "Yeah, the second one" and "I have a test on Monday" mean something new each time. No embeddings, no LLM.
 
 Similarity cannot do this job. With the real embedder:
 
@@ -1191,7 +1191,7 @@ Handles conversational corrections where the user contradicts an existing memory
 
 Classifies queries as simple or complex to decide whether to use the standard retrieval pipeline or trigger the MemR3 reflective loop.
 
-**`RetrievalRouter.__init__(embedder)`** — stores embedder reference.
+**`RetrievalRouter.__init__(embedder, zvec=None)`** — stores references. With `zvec`, it compares stored vectors.
 
 **`RetrievalRouter.classify(query, candidates) → str`** — returns `"simple"` or `"complex"`. Classification signals:
 
@@ -1281,7 +1281,7 @@ Five defensive layers preventing memory-powered personalization from creating se
 
 **Layer 2 — Topic cluster diversity cap**:
 
-**`enforce_topic_diversity(results, embedder, cap=ANTISYC_TOPIC_CLUSTER_CAP) → list[RetrievalResult]`** — clusters the result set by embedding similarity (threshold `ANTISYC_CLUSTER_SIMILARITY` = 0.75, same union-find approach as dedup). If any cluster exceeds `cap` (40%) of the result set, drops the lowest-scored members of that cluster until the cap is met. Dropped slots are filled by the next-best results from other clusters if available. If only one cluster exists, return as-is — do not drop below 1 result.
+**`enforce_topic_diversity(results, embedder, cap=ANTISYC_TOPIC_CLUSTER_CAP, vectors=None) → list[RetrievalResult]`** — clusters the result set by embedding similarity (threshold `ANTISYC_CLUSTER_SIMILARITY` = 0.75, same union-find approach as dedup). If any cluster exceeds `cap` (40%) of the result set, drops the lowest-scored members of that cluster until the cap is met. Dropped slots are filled by the next-best results from other clusters if available. If only one cluster exists, return as-is — do not drop below 1 result.
 
 **Layer 3 — Epsilon-greedy exploration**:
 
