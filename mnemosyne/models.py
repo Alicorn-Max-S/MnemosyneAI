@@ -220,6 +220,7 @@ class FeedbackEvent(BaseModel):
     note_ids: list[str] = Field(default_factory=list)
     feedback_type: str
     correction_text: str | None = None
+    query: str | None = None
     created_at: str
 
     @classmethod

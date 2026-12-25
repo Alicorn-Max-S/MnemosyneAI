@@ -5,13 +5,28 @@ retrieval composite score as an *additive* term, so a single bad Q-value can
 never zero out an otherwise relevant memory.
 """
 
+import asyncio
 import logging
+from collections.abc import Callable
 from statistics import fmean, pstdev
 
+import numpy as np
+
 from mnemosyne.config import (
+    FEEDBACK_TYPE_IMPLICIT_NEGATIVE,
+    FEEDBACK_TYPE_IMPLICIT_POSITIVE,
+    FEEDBACK_TYPE_THUMBS_DOWN,
+    FEEDBACK_TYPE_THUMBS_UP,
     QVALUE_BOOST_CLAMP,
     QVALUE_DEFAULT,
+    QVALUE_IMPLICIT_NEGATIVE,
+    QVALUE_IMPLICIT_POSITIVE,
     QVALUE_LEARNING_RATE,
+    QVALUE_NEGATIVE_REWARD,
+    QVALUE_POSITIVE_REWARD,
+    QVALUE_QUERY_EVENT_LIMIT,
+    QVALUE_QUERY_SIMILARITY,
+    QVALUE_QUERY_WEIGHT,
     QVALUE_STD_EPSILON,
     QVALUE_WEIGHT_IN_COMPOSITE,
     QVALUE_ZSCORE_MIN_SAMPLES,
@@ -25,6 +40,18 @@ logger = logging.getLogger(__name__)
 # samples to normalize meaningfully.
 _Stats = tuple[float, float] | None
 
+_REWARDS = {
+    FEEDBACK_TYPE_THUMBS_UP: QVALUE_POSITIVE_REWARD,
+    FEEDBACK_TYPE_THUMBS_DOWN: QVALUE_NEGATIVE_REWARD,
+    FEEDBACK_TYPE_IMPLICIT_POSITIVE: QVALUE_IMPLICIT_POSITIVE,
+    FEEDBACK_TYPE_IMPLICIT_NEGATIVE: QVALUE_IMPLICIT_NEGATIVE,
+}
+
+
+def _clamp(boost: float) -> float:
+    """Keep a boost within [-QVALUE_BOOST_CLAMP, QVALUE_BOOST_CLAMP]."""
+    return max(-QVALUE_BOOST_CLAMP, min(QVALUE_BOOST_CLAMP, boost))
+
 
 class QValueTracker:
     """Tracks and updates a learned utility score (Q-value) per memory note."""
@@ -32,6 +59,8 @@ class QValueTracker:
     def __init__(self, db: SQLiteStore) -> None:
         """Initialize with a SQLiteStore reference."""
         self._db = db
+        # Embeddings of rated questions, so each is computed once per process.
+        self._query_vectors: dict[str, np.ndarray] = {}
 
     # ── Updates ─────────────────────────────────────────────────────
 
@@ -120,8 +149,7 @@ class QValueTracker:
             mean, std = stats
             normalized = (q_value - mean) / max(std, QVALUE_STD_EPSILON)
 
-        boost = normalized * QVALUE_WEIGHT_IN_COMPOSITE
-        return max(-QVALUE_BOOST_CLAMP, min(QVALUE_BOOST_CLAMP, boost))
+        return _clamp(normalized * QVALUE_WEIGHT_IN_COMPOSITE)
 
     async def get_qvalue_boost(self, note_id: str, peer_id: str) -> float:
         """Return the additive composite-score contribution for one note.
@@ -156,3 +184,39 @@ class QValueTracker:
             return {}
         _, stats = await self._load_window(peer_id)
         return {nid: self._boost(q, stats) for nid, q in q_values.items()}
+
+    async def get_query_boosts(
+        self,
+        peer_id: str,
+        boosts: dict[str, float],
+        query_embedding: list[float],
+        embed_query: Callable[[str], list[float]],
+    ) -> dict[str, float]:
+        """Add to `boosts` the ratings given on questions like this one.
+
+        `boosts` maps note ID to its question-independent boost. Returns the same
+        notes with ratings from similar questions added, within the clamp.
+        """
+        events = await self._db.get_rated_queries(peer_id, QVALUE_QUERY_EVENT_LIMIT)
+        rated = [e for e in events if any(nid in boosts for nid in e.note_ids)]
+        unseen = list({e.query for e in rated} - self._query_vectors.keys())
+        if unseen:
+            vectors = await asyncio.to_thread(lambda: [embed_query(q) for q in unseen])
+            self._query_vectors.update(
+                (q, np.asarray(v, dtype=np.float64)) for q, v in zip(unseen, vectors)
+            )
+
+        current = np.asarray(query_embedding, dtype=np.float64)
+        rewards = dict.fromkeys(boosts, 0.0)
+        for event in rated:
+            # Embeddings are L2-normalized, so the dot product is the cosine.
+            if float(current @ self._query_vectors[event.query]) < QVALUE_QUERY_SIMILARITY:
+                continue
+            for note_id in event.note_ids:
+                if note_id in rewards:
+                    rewards[note_id] += _REWARDS.get(event.feedback_type, 0.0)
+
+        return {
+            nid: _clamp(boost + rewards[nid] * QVALUE_QUERY_WEIGHT)
+            for nid, boost in boosts.items()
+        }

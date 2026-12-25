@@ -487,6 +487,7 @@ class MemoryAPI:
         note_ids: list[str],
         feedback_type: str,
         correction_text: str | None = None,
+        query: str | None = None,
     ) -> FeedbackEvent | Note:
         """Record user feedback over surfaced notes and update their Q-values.
 
@@ -498,6 +499,8 @@ class MemoryAPI:
             feedback_type: One of "thumbs_up", "thumbs_down", "correction",
                 "implicit_positive", "implicit_negative".
             correction_text: Replacement content — required for corrections.
+            query: The question the notes were surfaced for. A thumb given with
+                one counts only for questions like it.
 
         Returns:
             The replacement Note for corrections, otherwise the FeedbackEvent.
@@ -507,10 +510,14 @@ class MemoryAPI:
                 note_ids or correction_text.
         """
         if feedback_type == FEEDBACK_TYPE_THUMBS_UP:
-            return await self._feedback.record_thumbs_up(peer_id, session_id, note_ids)
+            return await self._feedback.record_thumbs_up(
+                peer_id, session_id, note_ids, query
+            )
 
         if feedback_type == FEEDBACK_TYPE_THUMBS_DOWN:
-            return await self._feedback.record_thumbs_down(peer_id, session_id, note_ids)
+            return await self._feedback.record_thumbs_down(
+                peer_id, session_id, note_ids, query
+            )
 
         if feedback_type == FEEDBACK_TYPE_IMPLICIT_POSITIVE:
             return await self._feedback.record_implicit(

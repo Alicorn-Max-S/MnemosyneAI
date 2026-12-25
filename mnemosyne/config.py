@@ -226,6 +226,11 @@ QVALUE_ZSCORE_WINDOW = 100            # notes considered for z-score normalizati
 QVALUE_ZSCORE_MIN_SAMPLES = 10        # below this, Q-values are used unnormalized
 QVALUE_BOOST_CLAMP = 0.3              # boost is clamped to [-clamp, +clamp]
 QVALUE_STD_EPSILON = 1e-8             # guards against division by zero std
+# A rating given on a recalled memory counts only for questions like the one it
+# was given on, so that "Useful" for one question does not lift the memory in all.
+QVALUE_QUERY_SIMILARITY = 0.86        # rewordings score about this and up, other questions below
+QVALUE_QUERY_WEIGHT = 0.15            # boost per thumbs up; clamped to +/- QVALUE_BOOST_CLAMP
+QVALUE_QUERY_EVENT_LIMIT = 500        # newest rated questions considered
 
 # Feedback ingestion
 FEEDBACK_TYPE_THUMBS_UP = "thumbs_up"

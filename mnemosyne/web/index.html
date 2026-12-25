@@ -222,9 +222,9 @@ function noteCard(note, hit) {
       for (const b of row.children) b.disabled = false;
     }
   };
-  const learned = n => `Noted. Learned value is now ${n.q_value.toFixed(2)}.`;
-  const useful = el("button", { textContent: "Useful", onclick: () => send({ kind: "thumbs_up" }, learned) });
-  const not = el("button", { textContent: "Not useful", onclick: () => send({ kind: "thumbs_down" }, learned) });
+  const learned = () => "Noted for questions like this one. Recall again to see the new order.";
+  const useful = el("button", { textContent: "Useful", onclick: () => send({ kind: "thumbs_up", query: hit.query }, learned) });
+  const not = el("button", { textContent: "Not useful", onclick: () => send({ kind: "thumbs_down", query: hit.query }, learned) });
   const fix = el("button", { textContent: "Correct it" });
   fix.onclick = () => {
     const box = el("textarea", { value: note.content, maxLength: 4000, ariaLabel: "Corrected memory" });
@@ -300,7 +300,7 @@ onSubmit("recall", async () => {
   const how = out.is_complex ? `complex question, ${out.iterations} ${out.iterations === 1 ? "pass" : "passes"}` : "simple question";
   say("recall", n ? `${n} ${n === 1 ? "memory" : "memories"} in ${(out.latency_ms / 1000).toFixed(1)} s (${how})`
     : "Nothing found. Save a few memories first, then ask about them.");
-  $("#recall .list").replaceChildren(...out.results.map(r => noteCard(r.note, r)));
+  $("#recall .list").replaceChildren(...out.results.map(r => noteCard(r.note, { ...r, query })));
 });
 
 async function loadNotes() {

@@ -29,6 +29,9 @@ _ADDED_COLUMNS: dict[str, dict[str, str]] = {
         "correction_of": "correction_of TEXT",
         "dreamed_at": "dreamed_at TEXT",
     },
+    "feedback_events": {
+        "query": "query TEXT",
+    },
     "task_queue": {
         "next_attempt_at": "next_attempt_at TEXT",
     },
@@ -229,6 +232,7 @@ class SQLiteStore:
                 note_ids TEXT NOT NULL DEFAULT '[]',
                 feedback_type TEXT NOT NULL,
                 correction_text TEXT,
+                query TEXT,
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
             );
 
@@ -1229,13 +1233,17 @@ class SQLiteStore:
         feedback_type: str,
         session_id: str | None = None,
         correction_text: str | None = None,
+        query: str | None = None,
     ) -> FeedbackEvent:
-        """Record a user feedback event over a set of surfaced notes."""
+        """Record a user feedback event over a set of surfaced notes.
+
+        `query` is the question the notes were surfaced for, if there was one.
+        """
         event_id = generate_id()
         await self._db.execute(
             """INSERT INTO feedback_events
-               (id, peer_id, session_id, note_ids, feedback_type, correction_text)
-               VALUES (?, ?, ?, ?, ?, ?)""",
+               (id, peer_id, session_id, note_ids, feedback_type, correction_text, query)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
                 event_id,
                 peer_id,
@@ -1243,6 +1251,7 @@ class SQLiteStore:
                 json.dumps(note_ids or []),
                 feedback_type,
                 correction_text,
+                query,
             ),
         )
         await self._db.commit()
@@ -1259,6 +1268,20 @@ class SQLiteStore:
         cursor = await self._db.execute(
             """SELECT * FROM feedback_events
                WHERE peer_id = ?
+               ORDER BY created_at DESC, rowid DESC
+               LIMIT ?""",
+            (peer_id, limit),
+        )
+        rows = await cursor.fetchall()
+        return [FeedbackEvent.from_row(dict(r)) for r in rows]
+
+    async def get_rated_queries(
+        self, peer_id: str, limit: int
+    ) -> list[FeedbackEvent]:
+        """Return a peer's newest feedback events that carry a question."""
+        cursor = await self._db.execute(
+            """SELECT * FROM feedback_events
+               WHERE peer_id = ? AND query IS NOT NULL
                ORDER BY created_at DESC, rowid DESC
                LIMIT ?""",
             (peer_id, limit),

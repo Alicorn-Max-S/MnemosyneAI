@@ -274,6 +274,9 @@ class Retriever:
                 q_boosts = await self._qvalue.get_qvalue_boosts(
                     peer_id, {nid: n.q_value for nid, n in notes_map.items()}
                 )
+                q_boosts = await self._qvalue.get_query_boosts(
+                    peer_id, q_boosts, query_embedding, self._embedder.embed_query
+                )
             except Exception:
                 logger.warning("Q-value boost failed, scoring without learned utility")
                 q_boosts = {}

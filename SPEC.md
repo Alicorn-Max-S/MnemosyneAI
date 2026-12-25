@@ -227,6 +227,9 @@ MEMR3_EVIDENCE_CONFIDENCE_THRESHOLD = 0.7
 RECENCY_SIMILARITY_THRESHOLD = 0.78
 RECENCY_RELEVANCE_RATIO = 0.992
 RECENCY_FALLBACK_RATIO = 0.95
+QVALUE_QUERY_SIMILARITY = 0.86
+QVALUE_QUERY_WEIGHT = 0.15
+QVALUE_QUERY_EVENT_LIMIT = 500
 MEMR3_REFLECT_MODEL = "deepseek/deepseek-v3.2"
 MEMR3_REFLECT_TEMPERATURE = 0.1
 MEMR3_REFLECT_MAX_RETRIES = 2
@@ -437,6 +440,7 @@ All functions are stateless, no I/O.
 - `compute_inference_discount(note_type)` — "inference" → 0.7, else → 1.0.
 - `compute_agent_topic_penalty(note_id, flagged_ids)` — 0.5 if the note is in `flagged_ids` (halves its score), 1.0 otherwise.
 - `compute_composite_score(rrf_score, decay, provenance, fatigue, inference_discount, q_boost=0.0, agent_topic_penalty=1.0)` — `base = rrf × decay × provenance × fatigue × inference_discount × agent_topic_penalty; return base + q_boost`. Q-value is additive to prevent a single bad Q from zeroing out a relevant memory.
+- Feedback recorded with its question (`record_feedback(..., query=...)`, what the web app does) leaves the note's Q-value alone; `QValueTracker.get_query_boosts` adds `QVALUE_QUERY_WEIGHT` × reward to the boost only for questions with cosine >= `QVALUE_QUERY_SIMILARITY` to the rated one. Feedback without a question updates the Q-value, which counts for every question.
 
 ### fusion.py — RRF + MMR
 

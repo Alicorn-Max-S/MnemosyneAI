@@ -63,6 +63,7 @@ class FeedbackRequest(BaseModel):
     note_id: str
     kind: Literal["thumbs_up", "thumbs_down", "correction"]
     correction: str | None = Field(default=None, max_length=WEB_MAX_TEXT_CHARS)
+    query: str | None = Field(default=None, min_length=1, max_length=WEB_MAX_TEXT_CHARS)
 
 
 class KeyRequest(BaseModel):
@@ -290,7 +291,7 @@ def create_app(
             raise HTTPException(422, "A correction needs its new text")
         result = await state.api.record_feedback(
             state.peer_id, state.session_id, [body.note_id], body.kind,
-            correction_text=correction or None,
+            correction_text=correction or None, query=body.query,
         )
         if isinstance(result, Note):
             return _note_json(result)

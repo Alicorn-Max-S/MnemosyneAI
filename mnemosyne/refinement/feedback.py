@@ -69,36 +69,52 @@ class FeedbackProcessor:
         note_ids: list[str],
         feedback_type: str,
         reward: float,
+        query: str | None = None,
     ) -> FeedbackEvent:
-        """Persist a feedback event and apply its reward to the notes' Q-values."""
+        """Persist a feedback event and apply its reward.
+
+        With a `query` the rating is kept with that question and applies only to
+        questions like it. Without one it changes the notes' Q-values, which
+        count for every question.
+        """
         event = await self._db.create_feedback_event(
             peer_id=peer_id,
             note_ids=note_ids,
             feedback_type=feedback_type,
             session_id=session_id,
+            query=query,
         )
-        await self._qvalue.batch_update(note_ids, reward)
+        if query is None:
+            await self._qvalue.batch_update(note_ids, reward)
         logger.info(
             "Recorded %s for %d notes (peer %s)", feedback_type, len(note_ids), peer_id
         )
         return event
 
     async def record_thumbs_up(
-        self, peer_id: str, session_id: str | None, note_ids: list[str]
+        self,
+        peer_id: str,
+        session_id: str | None,
+        note_ids: list[str],
+        query: str | None = None,
     ) -> FeedbackEvent:
         """Record explicit positive feedback over the surfaced notes."""
         return await self._record(
             peer_id, session_id, note_ids,
-            FEEDBACK_TYPE_THUMBS_UP, QVALUE_POSITIVE_REWARD,
+            FEEDBACK_TYPE_THUMBS_UP, QVALUE_POSITIVE_REWARD, query,
         )
 
     async def record_thumbs_down(
-        self, peer_id: str, session_id: str | None, note_ids: list[str]
+        self,
+        peer_id: str,
+        session_id: str | None,
+        note_ids: list[str],
+        query: str | None = None,
     ) -> FeedbackEvent:
         """Record explicit negative feedback over the surfaced notes."""
         return await self._record(
             peer_id, session_id, note_ids,
-            FEEDBACK_TYPE_THUMBS_DOWN, QVALUE_NEGATIVE_REWARD,
+            FEEDBACK_TYPE_THUMBS_DOWN, QVALUE_NEGATIVE_REWARD, query,
         )
 
     async def record_implicit(
