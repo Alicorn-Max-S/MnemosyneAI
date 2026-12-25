@@ -1,6 +1,16 @@
 # Mnemosyne — Spec
 
-AI agent memory system. SQLite + FTS5 + Zvec for storage/search. Async write pipeline (Deriver via DeepSeek V3.2). Retrieval pipeline (parallel search, RRF fusion, scoring, MMR dedup). Intelligence layer (A-MEM links, ColBERT reranking, static profile). Background processes (batch dedup, Dreamer via Gemini 3 Flash Batch API, MAGMA multi-graph). Refinement layer (MemR3 reflective loop, MemRL Q-value tracking, anti-sycophancy guards, adaptive routing, user feedback and memory correction).
+AI agent memory system. SQLite + FTS5 + Zvec for storage and search.
+
+Memory has three streams:
+
+1. **What the user said**, in their exact words. A note is a quote from a message, with its date. No model ever writes or rewrites one.
+2. **Links** between notes: similar, replaced by, in conflict with, evidence for.
+3. **What the Dreamer concludes**: standing facts, rules and patterns in its own words. Each rests on quotes that code has matched and a second model has judged.
+
+The write pipeline picks the quotes and labels them. The read pipeline runs keyword and vector search in parallel, fuses the ranks, reranks with ColBERT, and puts current facts before the ones they replaced. Raw messages have their own index, so whatever the Extractor skipped can still be found. Behavioral memory records how the user reacts to the agent and distills up to ten core guidelines. A phone web app and an importer sit on top.
+
+This document describes the whole system as designed. `config.py`, `sqlite_store.py` and the tests are the authority on what is already built. In the code, "Deriver" means the Extractor and the Scorer together.
 
 ---
 
@@ -12,13 +22,12 @@ mnemosyne/
 ├── CLAUDE.md
 ├── SPEC.md                     ← this file
 ├── mnemosyne/
-│   ├── __init__.py
 │   ├── config.py               # All constants, thresholds, API config
-│   ├── models.py               # Pydantic: Peer, Session, Message, Note, Link, TaskItem, RetrievalResult, ReflectiveResult, FeedbackEvent
-│   ├── utils/
-│   │   └── ids.py              # ULID generation
+│   ├── models.py               # Pydantic models
+│   ├── utils/                  # ids, jsonparse, unionfind, text (wording), quotes (find_quote, widen_quote, passage_around)
 │   ├── db/
-│   │   └── sqlite_store.py     # All SQLite CRUD, FTS5 search, task queue, access tracking
+│   │   ├── sqlite_store.py     # All SQLite CRUD, FTS5 search, task queue, access tracking
+│   │   └── migrations.py       # Ordered schema migrations, with a backup before each upgrade
 │   ├── vectors/
 │   │   ├── zvec_store.py       # Zvec insert/search/delete wrapper
 │   │   └── embedder.py         # nomic-embed-text-v1.5 (ONNX preferred, PyTorch fallback)
@@ -29,221 +38,441 @@ mnemosyne/
 │   │   ├── settings.py         # Saved API keys and the model per job
 │   │   └── catalog.py          # Lists a provider's models, tries one out
 │   ├── pipeline/               # Write path
-│   │   ├── __init__.py         # create_worker() factory
 │   │   ├── intake.py           # Fast-path message ingestion (<5ms)
 │   │   ├── deriver.py          # Extractor + Scorer (any provider in llm/)
-│   │   ├── handlers.py         # handle_derive: extract → score → embed → store
+│   │   ├── handlers.py         # handle_derive: extract → score → NoteWriter
+│   │   ├── note_writer.py      # The one way a note is stored
+│   │   ├── message_index.py    # Search index over raw messages
 │   │   └── worker.py           # Queue polling loop + dispatch
 │   ├── retrieval/              # Read path
-│   │   ├── __init__.py         # create_retriever() factory
-│   │   ├── scorer.py           # Pure functions: decay, provenance weight, fatigue, composite
-│   │   ├── fusion.py           # RRF fusion + MMR dedup
-│   │   └── retriever.py        # Orchestrator: parallel search → fuse → score → dedup → return
-│   ├── intelligence/           # A-MEM links, ColBERT, static profile
-│   │   ├── __init__.py
-│   │   ├── link_generator.py   # Cosine-similarity link creation (threshold 0.75)
-│   │   ├── colbert_reranker.py # answerai-colbert-small-v1 via pylate (pre-computed tokens)
-│   │   └── profile_generator.py # Static Peer Card generation via Deriver API
+│   │   ├── keywords.py         # Question → FTS5 query
+│   │   ├── scorer.py           # Pure functions: decay, provenance, fatigue, composite, final score
+│   │   ├── fusion.py           # RRF fusion, newest-first ordering, MMR dedup
+│   │   ├── messages.py         # Search over raw messages
+│   │   ├── render.py           # Note or message → dated line of text for a model
+│   │   └── retriever.py        # Orchestrator
+│   ├── intelligence/
+│   │   ├── linker.py           # Cosine-similarity link creation (threshold 0.75)
+│   │   ├── reranker.py         # answerai-colbert-small-v1 via pylate (pre-computed tokens)
+│   │   └── tokens.py           # Encodes and stores ColBERT tokens
 │   ├── dreamer/                # Background processing
-│   │   ├── __init__.py         # create_dreamer() factory
-│   │   ├── dedup.py            # Batch dedup: cosine clustering + union-find merge
+│   │   ├── dedup.py            # Merges word-for-word repeats
+│   │   ├── relations.py        # Same / update / conflict / separate, for pairs of similar notes
+│   │   ├── statements.py       # Standing facts, rules and patterns, and the Peer Card
+│   │   ├── verify.py           # Checks the evidence behind every statement
 │   │   ├── backend.py          # Picks Gemini batch or a chat provider
 │   │   ├── gemini_client.py    # Gemini Batch API wrapper (google-genai SDK)
 │   │   ├── chat_client.py      # Same interface over a provider without a batch API
-│   │   ├── prompts.py          # System prompts for all Dreamer tasks
-│   │   ├── task_builder.py     # Builds batch request payloads from buffered notes
-│   │   ├── processor.py        # Processes batch results back into stores
-│   │   └── orchestrator.py     # Coordinates full Dreamer cycle
-│   ├── graph/                  # MAGMA multi-graph
-│   │   ├── __init__.py
-│   │   └── magma.py            # Entity extraction, graph operations, link expansion
-│   └── refinement/             # Adaptive retrieval, MemR3, anti-sycophancy
-│       ├── __init__.py         # create_router(), create_reflective_retriever()
-│       ├── router.py           # Simple vs complex query classification
-│       ├── reflective.py       # MemR3 evidence-gap tracker + retrieve/reflect/answer loop
-│       ├── qvalue.py           # MemRL Q-value tracking + Bellman updates
-│       ├── feedback.py         # User feedback ingestion (explicit + implicit signals)
-│       ├── antisycophancy.py   # Epsilon-greedy exploration, topic cluster cap, prompt injection
-│       └── correction.py       # Memory correction flow (invalidate + replace)
-├── tests/
-│   ├── conftest.py
-│   ├── test_sqlite_store.py
-│   ├── test_embedder.py
-│   ├── test_zvec_store.py
-│   ├── test_memory_api.py
-│   ├── test_worker.py
-│   ├── test_intake.py
-│   ├── test_deriver.py
-│   ├── test_write_pipeline.py
-│   ├── test_scorer.py
-│   ├── test_fusion.py
-│   ├── test_retriever.py
-│   ├── test_retrieval_pipeline.py
-│   ├── test_reranker.py
-│   ├── test_linker.py
-│   ├── test_profiler.py
-│   ├── test_link_expansion.py
-│   ├── test_intelligence_pipeline.py
-│   ├── test_dedup.py
-│   ├── test_gemini_client.py
-│   ├── test_dreamer_orchestrator.py
-│   ├── test_magma.py
-│   ├── test_dreamer_pipeline.py
-│   ├── test_qvalue.py
-│   ├── test_reflective.py
-│   ├── test_router.py
-│   ├── test_feedback.py
-│   ├── test_correction.py
-│   ├── test_antisycophancy.py
-│   └── test_refinement_pipeline.py
+│   │   ├── prompts.py          # System prompts for the factual Dreamer tasks
+│   │   ├── task_builder.py     # Builds request payloads
+│   │   ├── processor.py        # Writes results back into the stores
+│   │   └── orchestrator.py     # Coordinates the full cycle
+│   ├── forget.py               # Erases a memory from every store
+│   ├── graph/
+│   │   └── magma.py            # Entity extraction, graph operations
+│   ├── refinement/
+│   │   ├── router.py           # Simple vs complex query classification
+│   │   ├── reflective.py       # MemR3 retrieve/reflect/answer loop
+│   │   ├── qvalue.py           # MemRL Q-values, and ratings kept with their question
+│   │   ├── feedback.py         # User feedback and corrections
+│   │   ├── correction.py       # Detects a correction in a message
+│   │   └── antisycophancy.py   # Diversity cap, exploration, prompt fragment, topic decay
+│   ├── behavior/               # What the agent did and how the user reacted
+│   │   ├── store.py            # Behavioral tables and vector search over them
+│   │   ├── signals.py          # Implicit signals from timing and repetition
+│   │   ├── validate.py         # Checks every observation against the transcript
+│   │   ├── prompts.py          # Reviewer and distiller prompts
+│   │   ├── reviewer.py         # Peer review of finished sessions
+│   │   ├── distiller.py        # Direct notes → inferences
+│   │   ├── scoring.py          # Strength, and the choice of core guidelines
+│   │   └── context.py          # Builds the system and message blocks
+│   ├── importer/
+│   │   ├── __main__.py         # python3 -m mnemosyne.importer
+│   │   ├── runner.py           # Writes conversations and their derive tasks
+│   │   ├── claude_export.py
+│   │   ├── chatgpt_export.py
+│   │   └── jsonl.py
+│   ├── observability/
+│   │   └── tracing.py          # Optional Langfuse spans
+│   └── web/
+│       ├── app.py              # FastAPI app for one person, behind a bearer token
+│       ├── dreams.py           # Runs the Dreamer once a day or on request
+│       └── index.html          # The phone page
+├── deploy/                     # Dockerfile, compose files, smoke test
+├── scripts/test_live_pipeline.py
+└── tests/
 ```
 
-No FastAPI, no Celery, no Redis, no Postgres, no Docker Compose needed for the core system. Those are not needed.
+The core library needs no server process. FastAPI and Docker are used only by the phone web app and its deployment. No Celery, no Redis, no Postgres. There is no public REST API and no MCP server.
+
+**One process owns a data directory.** Zvec takes an exclusive lock on its collection, so a second process that opens `MemoryAPI` on the same directory fails. Anything that runs beside the web app, such as the importer, uses `SQLiteStore` alone.
 
 ---
 
 ## config.py
 
-All constants live here.
+All constants live here. The reasons behind the calibrated values are in the comments of `config.py`; keep them there.
 
 ```python
-# Storage
 DEFAULT_DATA_DIR = "./mnemosyne_data"
 SQLITE_DB_NAME = "mnemosyne.db"
 ZVEC_COLLECTION_DIR = "zvec_notes"
 ZVEC_COLLECTION_NAME = "mnemosyne_notes"
+ZVEC_MESSAGES_DIR = "zvec_messages"
+ZVEC_MESSAGES_NAME = "mnemosyne_messages"
+MIGRATION_BACKUP_DAYS = 14            # a backup older than this is deleted at startup
 
-# Embedding
 EMBEDDING_MODEL = "nomic-ai/nomic-embed-text-v1.5"
 EMBEDDING_DIM = 384
 EMBEDDING_QUERY_PREFIX = "search_query: "
 EMBEDDING_DOC_PREFIX = "search_document: "
 
-# Schema
-SCHEMA_VERSION = 1
 RRF_K = 60
+SCHEMA_VERSION = 6                    # one step per entry in db/migrations.py
 
-# Provenance values
 PROVENANCE_ORGANIC = "organic"
 PROVENANCE_AGENT_PROMPTED = "agent_prompted"
 PROVENANCE_USER_CONFIRMED = "user_confirmed"
 PROVENANCE_INFERRED = "inferred"
 
-# Note types / durability
 NOTE_TYPE_OBSERVATION = "observation"
 NOTE_TYPE_INFERENCE = "inference"
+
 DURABILITY_PERMANENT = "permanent"
 DURABILITY_CONTEXTUAL = "contextual"
 DURABILITY_EPHEMERAL = "ephemeral"
 
-# Link types
-LINK_TYPES = ["semantic", "causal", "temporal", "contradicts", "supports", "derived_from"]
+TRUST_USER = "user"                   # typed by the user
+TRUST_AGENT = "agent"                 # written by an agent on their behalf
+TRUST_EXTERNAL = "external"           # documents, web pages, pasted text
 
-# Defaults
+STATEMENT_FACT = "fact"
+STATEMENT_RULE = "rule"
+STATEMENT_PATTERN = "pattern"
+
+LINK_TYPES = ["semantic", "causal", "temporal", "contradicts", "supports", "derived_from", "supersedes"]
+
 DEFAULT_CONFIDENCE_OBSERVATION = 0.8
 DEFAULT_CONFIDENCE_INFERENCE = 0.6
 DEFAULT_CONFIDENCE_USER_SET = 1.0
 DEFAULT_EMOTIONAL_WEIGHT = 0.5
 
-# Deriver API
+# LLM providers — all OpenAI-compatible chat completions endpoints
+PROVIDER_NOUSRESEARCH = "nousresearch"
+PROVIDER_INWORLD = "inworld"
+PROVIDER_TINKER = "tinker"
+PROVIDER_GEMINI = "gemini"            # Dreamer only: the one provider with a batch API
+LLM_DEFAULT_PROVIDER = PROVIDER_NOUSRESEARCH
+LLM_PROVIDER_ENV = "MNEMOSYNE_LLM_PROVIDER"
+LLM_MODEL_ENV = "MNEMOSYNE_LLM_MODEL"
+LLM_REASONING_EFFORT_ENV = "MNEMOSYNE_LLM_REASONING_EFFORT"
+DREAMER_PROVIDER_ENV = "MNEMOSYNE_DREAMER_PROVIDER"
+DREAMER_MODEL_ENV = "MNEMOSYNE_DREAMER_MODEL"
+
 NOUSRESEARCH_BASE_URL = "https://inference-api.nousresearch.com/v1"
 NOUSRESEARCH_MODEL = "deepseek/deepseek-v3.2"
+NOUSRESEARCH_MAX_CONCURRENCY = 4
+
+INWORLD_BASE_URL = "https://api.inworld.ai/v1"
+INWORLD_MODEL = "inworld/models/deepseek-v3.2"
+INWORLD_MAX_CONCURRENCY = 2           # the free tier's limit; paid tiers allow more
+
+TINKER_BASE_URL = "https://serving.thinkingmachines.dev/prod/oai/api/v1"
+TINKER_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1214:peft:262144:serving"
+TINKER_MAX_CONCURRENCY = 4
+TINKER_REASONING_EFFORT = "none"      # extraction needs no reasoning; default is "high"
+
+LLM_JOB_EXTRACT = "extract"
+LLM_JOB_SCORE = "score"
+LLM_JOB_REFLECT = "reflect"
+LLM_JOB_DREAM = "dream"
+_DEEPSEEK = {
+    PROVIDER_INWORLD: "inworld/models/deepseek-v4.1-flash-1214",
+    PROVIDER_TINKER: TINKER_MODEL,
+}
+LLM_JOB_MODELS = {
+    LLM_JOB_EXTRACT: _DEEPSEEK,
+    LLM_JOB_SCORE: {
+        PROVIDER_INWORLD: "inworld/models/qwen4-35b-a3b",
+        PROVIDER_TINKER: "Qwen/Qwen4-35B-A3B:peft:262144:serving",
+    },
+    LLM_JOB_REFLECT: _DEEPSEEK,
+    LLM_JOB_DREAM: _DEEPSEEK,
+}
+LLM_JOB_REASONING = {
+    LLM_JOB_EXTRACT: "none",
+    LLM_JOB_SCORE: "none",
+    LLM_JOB_REFLECT: "none",
+    LLM_JOB_DREAM: "high",
+}
+# Tinker answers 400 to a level a model lacks; Inworld maps it to the nearest one.
+TINKER_REASONING_SUBSTITUTES = {
+    "zai-org/GLM-5.3": {"none": "low"},
+    "Qwen/Qwen3.8-27B": {"high": "xhigh"},
+}
+TINKER_MODELS_URL = "https://tinker-docs.thinkingmachines.ai/tinker/serverless.json"
+LLM_SETTINGS_FILE = "llm_settings.json"
+LLM_CHECK_TIMEOUT = 60.0              # a model that reasons first can take a while
+LLM_ERROR_DETAIL_CHARS = 200
+
+# Deriver API
+LLM_REQUEST_TIMEOUT = 30.0
+LLM_RETRY_AFTER_MAX = 60.0            # cap on a server-requested Retry-After, seconds
+LLM_RETRY_JITTER = 0.25               # up to this fraction is added to each delay
 DERIVER_EXTRACT_TEMPERATURE = 0.1
 DERIVER_SCORE_TEMPERATURE = 0.1
 DERIVER_MAX_RETRIES = 3
 DERIVER_RETRY_DELAYS = [1.0, 2.0, 4.0]
 WORKER_POLL_INTERVAL = 2.0
+EXTRACT_MAX_CHARS = 12_000            # longer messages keep their head and tail for the LLM
+CONTEXT_TURN_MAX_CHARS = 1_500        # same, for each preceding turn
+LLM_PAUSE_SECONDS = 300.0             # derive tasks wait this long after 401, 402, 403 or 429
+TIMEZONE_ENV = "MNEMOSYNE_TIMEZONE"   # used when a message carries no timezone
+DEFAULT_TIMEZONE = "UTC"
+TASK_DERIVE = "derive"                      # LLM splits the message into facts
+TASK_DERIVE_VERBATIM = "derive_verbatim"    # message stored as one note, no LLM
+TASK_INDEX_MESSAGE = "index_message"        # raw message search, no LLM
+
+# Exact quotes
+QUOTE_RETRIES = 1                     # times the Extractor is told which quote failed
+CONTEXT_QUOTE_MAX_CHARS = 300
+PASSAGE_MIN_SENTENCES = 2
+PASSAGE_MAX_CHARS = 800
+MESSAGE_CHUNK_CHARS = 1_000           # raw messages are indexed in pieces of whole sentences
+RAW_MESSAGE_RESULTS = 3
+WHEN_VECTOR_SUFFIX = "#when"
+
+DERIVE_MAX_ATTEMPTS = 6
+TASK_RETRY_DELAYS = [30.0, 120.0, 600.0, 3600.0, 21600.0]
 
 # Retrieval scoring
-PROVENANCE_WEIGHTS = {"organic": 1.0, "user_confirmed": 0.8, "agent_prompted": 0.5, "inferred": 0.3}
-DECAY_BASE_LAMBDA = 0.1
+DECAY_LAMBDA_BASE = 0.1
 DECAY_IMPORTANCE_FACTOR = 0.8
 DECAY_ACCESS_BOOST = 0.15
-DECAY_MIN_MEMORIES = 100
-DECAY_RAMP_MAX = 1000
+DECAY_MEMORY_THRESHOLD = 100        # disabled below this count
+DECAY_RAMP_MAX = 1000               # full effect at this count
+DECAY_HIGH_IMPORTANCE_THRESHOLD = 0.7
 DECAY_HIGH_IMPORTANCE_FLOOR = 0.3
-SURFACING_FATIGUE_FACTOR = 0.1
+
+PROVENANCE_WEIGHTS = {
+    "organic": 1.0,
+    "user_confirmed": 0.8,
+    "agent_prompted": 0.5,
+    "inferred": 0.3,
+}
+
+CORRECTION_PROVENANCE_WEIGHT = 1.0
+
+SURFACING_FATIGUE_RATE = 0.1
+
+INFERENCE_DISCOUNT = 0.7            # inferences weighted lower than observations
+
 MMR_SIMILARITY_THRESHOLD = 0.90
-INFERENCE_SCORE_DISCOUNT = 0.7
+
+RECENCY_SIMILARITY_THRESHOLD = 0.78
+RECENCY_RELEVANCE_RATIO = 0.992       # newer ColBERT score / older ColBERT score
+RECENCY_FALLBACK_RATIO = 0.95         # same, on composite scores without ColBERT
+
 RETRIEVAL_FTS_LIMIT = 30
 RETRIEVAL_VECTOR_LIMIT = 30
 RETRIEVAL_FINAL_LIMIT = 10
+RETRIEVAL_POOL_LIMIT = 30             # best candidates kept once relevance is known
+
+# ColBERT reranking
+COLBERT_MODEL = "answerdotai/answerai-colbert-small-v1"
+COLBERT_TOP_N = 10
+COLBERT_LOAD_RETRY_SECONDS = 300.0    # wait before retrying a model that failed to load
+COLBERT_BLEND_WEIGHT = 0.7
+COLBERT_MIN_SPREAD = 0.02             # real spreads are 0.01 to 0.04 of the best score
 
 # A-MEM link generation
 LINK_SIMILARITY_THRESHOLD = 0.75
-LINK_CANDIDATE_LIMIT = 20
-LINK_MAX_PER_NOTE = 5
+LINK_MAX_CANDIDATES = 10
+LINK_DEFAULT_STRENGTH = 0.5
+LINK_STRENGTH_FROM_SIMILARITY = True
 
-# ColBERT reranking (pre-computed token embeddings)
-COLBERT_MODEL = "answerdotai/answerai-colbert-small-v1"
-COLBERT_TOKEN_DIM = 96
-COLBERT_RERANK_LIMIT = 50
-COLBERT_TOP_N = 10
+# Link expansion in retrieval
+LINK_EXPANSION_DEPTH = 1
+LINK_EXPANSION_MAX = 5
+LINK_EXPANSION_TOP_SEEDS = 5
 
 # Static profile
-PROFILE_MAX_FACTS = 30
-PROFILE_SECTIONS = ["identity", "professional", "communication_style", "relationships"]
-PROFILE_GENERATION_TEMPERATURE = 0.1
+PROFILE_MAX_FACTS = 30                # limits are always included and do not count
+PROFILE_SECTIONS = ["limits", "preferences", "identity", "professional", "relationships"]
 
-# Batch dedup
-DEDUP_COSINE_THRESHOLD = 0.85
-DEDUP_MIN_CLUSTER_SIZE = 2
+# ColBERT token dimensions
+COLBERT_TOKEN_DIM = 96
 
-# Dreamer — Gemini Batch API
+# Relations between similar notes
+RELATION_SIMILARITY_FLOOR = 0.70
+RELATION_MAX_NEIGHBORS = 5
+RELATION_PRECEDING_MESSAGES = 3       # a short correction rarely resembles what it corrects
+RELATION_PAIRS_PER_REQUEST = 15
+
+# Dreamer statements and their verification
+DREAM_NOTES_PER_CYCLE = 200
+STATEMENT_GROUP_NOTES = 40
+STATEMENT_NEIGHBOR_SIMILARITY = 0.60
+STATEMENT_SOURCE_CHARS = 1_000        # of each original message shown to the Dreamer
+STATEMENT_REPLY_CHARS = 500           # of the assistant reply that followed it
+STATEMENT_MAX_CHARS = 200
+PATTERN_MIN_OCCASIONS = 2             # facts and rules need one quote
+VERIFY_CLAIMS_PER_REQUEST = 10
+
+# Importance = emotional weight and cross-session frequency
+IMPORTANCE_EMOTIONAL_WEIGHT = 0.6
+IMPORTANCE_FREQUENCY_WEIGHT = 0.4
+IMPORTANCE_FREQUENCY_RATE = 0.15
+
+# Dreamer — Gemini Batch API, or concurrent chat requests on another provider
+DREAMER_REQUEST_TIMEOUT = 300.0       # chat providers only; Dreamer prompts are long
+DREAMER_POLL_MAX_ERRORS = 5           # consecutive failed polls before giving up
 GEMINI_MODEL = "gemini-3-flash-preview"
 DREAMER_TEMPERATURE = 0.3
 DREAMER_POLL_INTERVAL = 30.0
-DREAMER_MAX_POLL_TIME = 86400  # 24 hours
+DREAMER_MAX_POLL_TIME = 86400
 DREAMER_LINK_TEMPERATURE = 0.3
-DREAMER_PATTERN_TEMPERATURE = 0.3
-DREAMER_CONTRADICTION_TEMPERATURE = 0.1
-DREAMER_PROFILE_TEMPERATURE = 0.1
+DREAMER_STATEMENT_TEMPERATURE = 0.3
+DREAMER_RELATION_TEMPERATURE = 0.1
+DREAMER_VERIFY_TEMPERATURE = 0.0
 
-# MAGMA graph
+# MAGMA graph names
 ENTITY_GRAPH_NAME = "entity"
 TEMPORAL_GRAPH_NAME = "temporal"
 CAUSAL_GRAPH_NAME = "causal"
 
 # MemRL Q-value tracking
 QVALUE_DEFAULT = 0.0
-QVALUE_LEARNING_RATE = 0.1
-QVALUE_POSITIVE_REWARD = 1.0
-QVALUE_NEGATIVE_REWARD = -0.5
-QVALUE_IMPLICIT_POSITIVE = 0.05
-QVALUE_IMPLICIT_NEGATIVE = -0.05
-QVALUE_WEIGHT_IN_COMPOSITE = 0.15
-QVALUE_ZSCORE_WINDOW = 100
-QVALUE_ZSCORE_MIN_SAMPLES = 10
+QVALUE_LEARNING_RATE = 0.1            # alpha in the temporal-difference update
+QVALUE_POSITIVE_REWARD = 1.0          # explicit thumbs up
+QVALUE_NEGATIVE_REWARD = -0.5         # explicit thumbs down (asymmetric by design)
+QVALUE_IMPLICIT_POSITIVE = 0.05       # engaged response
+QVALUE_IMPLICIT_NEGATIVE = -0.05      # topic change
+QVALUE_WEIGHT_IN_COMPOSITE = 0.15     # scales the normalized Q into the composite score
+QVALUE_ZSCORE_WINDOW = 100            # notes considered for z-score normalization
+QVALUE_ZSCORE_MIN_SAMPLES = 10        # below this, Q-values are used unnormalized
+QVALUE_BOOST_CLAMP = 0.3              # boost is clamped to [-clamp, +clamp]
+QVALUE_STD_EPSILON = 1e-8             # guards against division by zero std
+QVALUE_QUERY_SIMILARITY = 0.86        # rewordings score about this and up, other questions below
+QVALUE_QUERY_WEIGHT = 0.15            # boost per thumbs up; clamped to +/- QVALUE_BOOST_CLAMP
+QVALUE_QUERY_EVENT_LIMIT = 500        # newest rated questions considered
+
+# Feedback ingestion
+FEEDBACK_TYPE_THUMBS_UP = "thumbs_up"
+FEEDBACK_TYPE_THUMBS_DOWN = "thumbs_down"
+FEEDBACK_TYPE_CORRECTION = "correction"
+FEEDBACK_TYPE_IMPLICIT_POSITIVE = "implicit_positive"
+FEEDBACK_TYPE_IMPLICIT_NEGATIVE = "implicit_negative"
+FEEDBACK_SIGNAL_POSITIVE = "positive"
+FEEDBACK_SIGNAL_NEGATIVE = "negative"
+FEEDBACK_CORRECTION_CONFIDENCE = 0.3  # confidence the invalidated note drops to
+FEEDBACK_REPLACEMENT_PROVENANCE = "user_confirmed"
+FEEDBACK_REPLACEMENT_CONFIDENCE = 1.0
+FEEDBACK_SESSION_WINDOW = 10
+FEEDBACK_HISTORY_LIMIT = 50
+
+# Memory correction detection (pure heuristic — no LLM call)
+CORRECTION_SIMILARITY_THRESHOLD = 0.6
+CORRECTION_SIGNAL_WORDS = [
+    "no",
+    "actually",
+    "that's wrong",
+    "that's not right",
+    "i meant",
+    "correction",
+    "wrong",
+    "incorrect",
+]
 
 # Adaptive retrieval routing
-ROUTER_SIMPLE_THRESHOLD = 0.6
-ROUTER_COMPLEX_BUDGET = 3
-ROUTER_DISTANCE_PERCENTILE = 75
-ROUTER_MIN_CANDIDATES = 3
+ROUTER_SIMPLE_THRESHOLD = 0.6         # score spread below this is a complex signal
+ROUTER_COMPLEX_BUDGET = 3             # max reflective iterations a complex query may spend
+ROUTER_DISTANCE_PERCENTILE = 75       # cosine-distance percentile treated as "far"
+ROUTER_MIN_CANDIDATES = 3             # fewer scoring candidates than this is a complex signal
+ROUTER_MIN_CANDIDATE_SCORE = 0.0      # a candidate counts only if its score exceeds this
+ROUTER_COMPLEX_SIGNAL_COUNT = 2       # signals that must fire to route as complex
+ROUTER_DISTANCE_TOP_K = 5             # top results embedded for the distance signal
+ROUTER_SIMPLE = "simple"
+ROUTER_COMPLEX = "complex"
 
 # MemR3 reflective loop
 MEMR3_MAX_ITERATIONS = 3
 MEMR3_EVIDENCE_CONFIDENCE_THRESHOLD = 0.7
-RECENCY_SIMILARITY_THRESHOLD = 0.78
-RECENCY_RELEVANCE_RATIO = 0.992
-RECENCY_FALLBACK_RATIO = 0.95
-QVALUE_QUERY_SIMILARITY = 0.86
-QVALUE_QUERY_WEIGHT = 0.15
-QVALUE_QUERY_EVENT_LIMIT = 500
 MEMR3_REFLECT_MODEL = "deepseek/deepseek-v3.2"
 MEMR3_REFLECT_TEMPERATURE = 0.1
 MEMR3_REFLECT_MAX_RETRIES = 2
+MEMR3_REFLECT_RETRY_DELAYS = [1.0, 2.0]
+MEMR3_ACTION_RETRIEVE = "retrieve"
+MEMR3_ACTION_ANSWER = "answer"
 
-# Anti-sycophancy
+# Anti-sycophancy — agent-topic decay flagging
 ANTISYC_TOPIC_CLUSTER_CAP = 0.4
 ANTISYC_EPSILON = 0.1
 ANTISYC_AGENT_TOPIC_DECAY_SESSIONS = 3
 ANTISYC_CLUSTER_SIMILARITY = 0.75
+AGENT_TOPIC_PENALTY = 0.5             # multiplier applied to notes on flagged topics
 
-# Feedback
-FEEDBACK_CORRECTION_CONFIDENCE = 0.3
-FEEDBACK_REPLACEMENT_PROVENANCE = "user_confirmed"
-FEEDBACK_SESSION_WINDOW = 10
+# Behavioral memory
+BEHAVIOR_CONFIRMATION_WEIGHTS = {
+    "explicit_feedback": 1.0,
+    "clear_reaction": 0.8,
+    "inferred_reaction": 0.5,
+    "implicit_signal": 0.25,
+}
+BEHAVIOR_CONTEXTS = ["coding", "research", "writing", "school", "planning", "personal", "other"]
+BEHAVIOR_SESSION_IDLE_HOURS = 6       # a session is reviewable after this much silence
+BEHAVIOR_REVIEW_MAX_AGE_DAYS = 180    # older reactions would have decayed to almost nothing
+BEHAVIOR_REVIEWS_PER_CYCLE = 20
+BEHAVIOR_REVIEW_CHUNK_CHARS = 80_000
+BEHAVIOR_REVIEW_OVERLAP = 6           # messages repeated between chunks
+BEHAVIOR_ASSISTANT_CHARS = 1_500      # assistant turns keep head and tail
+BEHAVIOR_MAX_PER_SESSION = 8
+BEHAVIOR_FIELD_MAX_CHARS = 200
+BEHAVIOR_DISTILL_DIRECT_LIMIT = 100
+BEHAVIOR_DUPLICATE_SIMILARITY = 0.85
+BEHAVIOR_HALF_LIFE_DAYS = 45
+BEHAVIOR_CONTRADICTION_WEIGHT = 1.5
+BEHAVIOR_STRENGTH_RATE = 0.5
+STANDING_INSTRUCTION_FLOOR = 0.7
+BEHAVIOR_SIMILARITY_FLOOR = 0.45
+BEHAVIOR_MAX_RESULTS = 5
+BEHAVIOR_MAX_DIRECT = 3
+BEHAVIOR_MAX_INFERENCES = 2
+BEHAVIOR_MAX_SUCCESSES = 2
+GUIDELINE_MAX = 10
+GUIDELINE_MAX_CHARS = 120
+GUIDELINE_MIN_SESSIONS = 2
+GUIDELINE_MIN_CONTEXTS = 2
+GUIDELINE_ENTER = 0.6
+GUIDELINE_EXIT = 0.4
+GUIDELINE_HALF_LIFE_DAYS = 180
+GUIDELINE_STALE_DAYS = 30
+SIGNAL_GAP_MIN_SECONDS = 600
+SIGNAL_GAP_MAX_SECONDS = 43_200       # longer means the user went away
+SIGNAL_GAP_BASELINE_MULTIPLE = 4.0
+SIGNAL_GAP_DEFAULT_BASELINE = 300
+SIGNAL_REPEAT_SIMILARITY = 0.85
+SIGNAL_RESTART_SECONDS = 1_800
+SIGNAL_RESTART_SIMILARITY = 0.75
+
+# Import
+IMPORT_SOURCES = ["claude", "chatgpt", "jsonl"]
+IMPORT_TASK_PRIORITY = -1             # live messages always go first
+
+# Tracing
+LANGFUSE_MASK_MODE = "off"            # "off" | "redacted"
+
+# Web app
+WEB_PEER_NAME = "me"                  # the single peer the web app reads and writes
+WEB_WORKER_POLL_INTERVAL = 0.5        # snappier than the default; someone is watching
+WEB_MAX_TEXT_CHARS = 4000
+WEB_NOTES_LIMIT = 100
+WEB_MIN_TOKEN_CHARS = 16
+WEB_TOKEN_FILE = "access_token"       # in the data dir; used when MNEMOSYNE_TOKEN is unset
+WEB_DREAM_FILE = "last_dream.json"       # in the data dir
+WEB_DREAM_INTERVAL_HOURS = 24
+WEB_DREAM_CHECK_SECONDS = 600
+WEB_SHUTDOWN_GRACE_SECONDS = 45.0     # must stay under stop_grace_period in deploy/compose.yaml
 ```
 
 ---
@@ -259,19 +488,73 @@ PRAGMA foreign_keys=ON;
 
 All PKs are TEXT (ULIDs). Timestamps: `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
 
-**Tables:** config, peers, sessions, messages, notes, links, task_queue, peer_profiles, entity_mentions, colbert_tokens, feedback_events, agent_topic_tracker. See `sqlite_store.py` for full DDL. The critical table is **notes**:
+**Tables:** config, peers, sessions, messages, notes, links, task_queue, peer_profiles, entity_mentions, colbert_tokens, feedback_events, agent_topic_tracker, behavioral_notes, behavioral_evidence, behavioral_guidelines, session_reviews. See `sqlite_store.py` for full DDL. The critical table is **notes**:
 
 | Column group | Columns |
 |---|---|
 | Identity | id, peer_id, session_id, source_message_id |
-| Content | content, context_description, keywords (JSON), tags (JSON) |
-| Classification | note_type, provenance, durability |
+| Content | content, source_start, source_end, passage_start, passage_end, context_message_id, context_quote |
+| Search aids | context_description, keywords (JSON), tags (JSON) |
+| Classification | note_type, statement_kind, card_section, provenance, trust, durability |
 | Scoring | emotional_weight, importance, confidence |
 | Frequency | evidence_count, unique_sessions_mentioned |
 | Retrieval state | q_value, access_count, last_accessed_at, times_surfaced, decay_score |
-| Pipeline state | is_buffered, canonical_note_id, zvec_id |
+| Pipeline state | is_buffered, dreamed_at, canonical_note_id, zvec_id |
 | Correction state | is_invalidated, invalidated_by, correction_of |
-| Timestamps | created_at, updated_at |
+| Time | created_at, event_start, event_end, event_quote, updated_at |
+
+**Content.** For `note_type = "observation"`, `content` is exactly `message.content[source_start:source_end]` of the source message, character for character. A correction, and a note passed to `add_note()`, has no source message and is stored as given. For `note_type = "inference"`, `content` is a statement the Dreamer wrote, `statement_kind` is "fact", "rule" or "pattern", and `card_section` is a Peer Card section or null.
+
+`passage_start` and `passage_end` mark the passage around the quote: at least two sentences of the same message. The text is read from the stored message, so it is always exact, both are null when the quote is the whole message, and forgetting a sentence removes it from every passage as well.
+
+`context_message_id` and `context_quote` hold the exact earlier words a quote needs to make sense, such as the question that "yeah, the second one" answers. They are context, never a fact about the user by themselves.
+
+`context_description` is one line on when the note matters: "Matters when planning meals or choosing a restaurant." It is written by a model and used only for search. When the note has an event, code adds the date in words ("28 December 2026"), so a question about that day can find a note that only says "Monday". It is never shown to a model as something the user said, never quoted from, and never evidence.
+
+**Trust** says who wrote the words: "user", "agent" or "external". Messages and notes both carry it, and a note takes its message's. Pasted or quoted text inside a user's message is external. What each level may do:
+
+| | user | agent | external |
+|---|---|---|---|
+| Found by raw message search, labelled | yes | yes | yes |
+| Becomes a note | yes | yes | no |
+| Evidence for a statement, the Peer Card or a guideline | yes | no | no |
+| Supersedes, conflicts with or merges into a user's note | yes | no | no |
+
+**Time.** `created_at` on sessions, messages and notes is when the thing was said, not when the row was written. The create methods take an optional `created_at`, and a note takes its source message's. `event_start` and `event_end` say when the fact itself happens or holds, as a partial ISO date: `2026`, `2026-12` or `2026-12-28`. Both are null when the message gives no time. `event_quote` holds the words they were worked out from, such as "on Monday".
+
+**Note states.** Each has one meaning:
+
+| State | Set when | Effect |
+|---|---|---|
+| `is_buffered = 1` | written | dedup has not seen it |
+| `dreamed_at IS NULL` | written, or its inference was retired | waiting for the Dreamer |
+| `canonical_note_id` set | it says the same thing as another note | still retrievable; left out of counts, the Dreamer and the profile |
+| target of a `supersedes` link | a newer note replaced it | still retrievable, always shown after its replacement; left out of the profile and patterns |
+| `is_invalidated = 1` | the user corrected it, or its evidence fell away | never returned by any search, count, profile or Dreamer query |
+
+A `supersedes` link counts only while its source note is not invalidated.
+
+**An occasion** is a distinct pair of session and UTC day. Repetition is counted in occasions, because the web app keeps one session open for as long as its container runs.
+
+**messages** and **sessions** also carry `source TEXT` and `source_id TEXT`, null for live data, each with a unique index on `(peer_id, source, source_id) WHERE source IS NOT NULL`. `messages.metadata` holds `timezone` when the client sent one.
+
+**Migrations** (`db/migrations.py`) are an ordered list of async functions. `initialize()` reads `schema_version`, creates a new database at the current version, and otherwise backs the file up with SQLite's backup API to `mnemosyne.db.v{old}.bak`, then runs each missing step in its own transaction and writes the new version with it. A failed step leaves the database at the version before it and raises. A database newer than the code also raises.
+
+| To version | Change |
+|---|---|
+| 2 | Rebuild `notes_fts` with the porter tokenizer. Undo merges made by similarity alone: clear `canonical_note_id`, reset `evidence_count` to 1, and return those notes to dedup and the Dreamer |
+| 3 | The new `notes` columns for exact words, context, trust and time; `messages.trust`; `messages_fts` and `message_chunks`, with an index task for every stored user message. Set the source span of notes whose text is in their message. One whose text is not was rewritten by the old Extractor: invalidate it and queue its message again |
+| 4 | `notes.statement_kind` and `notes.card_section`. Invalidate old inferences, which were saved without evidence, return every note to the Dreamer, and clear `peers.static_profile` |
+| 5 | `source` and `source_id` on sessions and messages with their indexes, and `forgotten_sources` |
+| 6 | The four behavioral tables |
+
+Backups hold everything the database held, so one older than `MIGRATION_BACKUP_DAYS` is deleted at startup.
+
+**messages_fts** — FTS5 over `messages.content`, same tokenizer, with sync triggers. Only messages with `role = "user"` are indexed. A message is searchable by keyword the moment it is stored, before any model has seen it.
+
+**message_chunks** — `id` (`{message_id}:{n}`), `message_id`, `peer_id`, `start`, `end`. Pieces of whole sentences up to `MESSAGE_CHUNK_CHARS`, with their vectors in a second Zvec collection under the same IDs. The text is read from the message and never copied.
+
+**forgotten_sources** — `peer_id`, `source`, `source_id`. An import skips these, so what the user erased does not come back.
 
 **entity_mentions** — tracks entities extracted from notes for the MAGMA entity graph:
 
@@ -304,6 +587,7 @@ All PKs are TEXT (ULIDs). Timestamps: `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
 | note_ids | TEXT | JSON array of note IDs that were surfaced |
 | feedback_type | TEXT | "thumbs_up", "thumbs_down", "correction", "implicit_positive", "implicit_negative" |
 | correction_text | TEXT | For corrections: the replacement content, nullable |
+| query | TEXT | The question the notes were surfaced for, nullable |
 | created_at | TEXT | Timestamp |
 
 **agent_topic_tracker** — detects agent-introduced topics persisting without organic user mention:
@@ -320,7 +604,45 @@ All PKs are TEXT (ULIDs). Timestamps: `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
 | created_at | TEXT | Timestamp |
 | updated_at | TEXT | Timestamp |
 
-**FTS5** virtual table on (content, context_description, keywords, tags) with sync triggers for INSERT/UPDATE/DELETE. Without triggers, FTS5 returns nothing.
+**behavioral_notes** — one row per direct observation or inference:
+
+| Column | Type | Description |
+|---|---|---|
+| id | TEXT PK | ULID |
+| peer_id | TEXT FK | References peers(id) |
+| kind | TEXT | "direct" or "inference" |
+| scope | TEXT | "universal" or "situational". Direct notes are always situational |
+| status | TEXT | "active" or "dismissed" |
+| valence | TEXT | "mistake" or "success"; null on inferences |
+| context | TEXT | One of BEHAVIOR_CONTEXTS: what the conversation was about; null on inferences |
+| trigger | TEXT | The situation: what the user asked for |
+| behavior | TEXT | What the agent did; null on inferences |
+| reaction | TEXT | How the user reacted; null on inferences |
+| behavior_quote | TEXT | The agent's exact words; null on inferences |
+| reaction_quote | TEXT | The user's exact words; null on inferences and on signals without words |
+| lesson | TEXT | What to do next time. For a universal inference, the guideline text |
+| confirmation | TEXT | A key of BEHAVIOR_CONFIRMATION_WEIGHTS; null on inferences |
+| is_standing_instruction | INTEGER | 1 when the user stated a rule for future conversations |
+| signals | TEXT | JSON array of implicit signal kinds that contributed |
+| session_id | TEXT FK | Session of the reaction; null on inferences |
+| source_message_id | TEXT FK | The user message holding the reaction; null on inferences |
+| strength | REAL | Computed by scoring.py, never by an LLM |
+| embedding | BLOB | 384 float32 values of `"{trigger}. {lesson}"`, or of `lesson` when trigger is null |
+| created_at | TEXT | When the reaction happened (direct) or the inference was formed |
+| last_supported_at | TEXT | Inferences only: newest supporting direct note |
+| updated_at | TEXT | Timestamp |
+
+Unique index on `(source_message_id, valence) WHERE kind = 'direct' AND source_message_id IS NOT NULL`.
+
+**behavioral_evidence** — `inference_id`, `direct_id`, `relation` ("supports" or "contradicts"), `created_at`. Primary key `(inference_id, direct_id)`.
+
+**behavioral_guidelines** — the current core guidelines: `peer_id`, `rank`, `inference_id`, `text`, `strength`, `is_stale`, `entered_at`, `updated_at`. Primary key `(peer_id, rank)`. Rewritten in one transaction at the end of each cycle.
+
+**session_reviews** — `session_id` PK, `peer_id`, `message_count`, `reviewed_at`. A session whose message count has grown since its review is reviewed again.
+
+Behavioral rows never enter `notes`, `notes_fts`, `links`, `colbert_tokens` or Zvec. Separation is by table, so no factual query needs a filter to stay clean.
+
+**FTS5** virtual table on (content, context_description, keywords, tags), `tokenize='porter unicode61'`, with sync triggers for INSERT/UPDATE/DELETE. Without triggers, FTS5 returns nothing.
 
 ---
 
@@ -328,12 +650,21 @@ All PKs are TEXT (ULIDs). Timestamps: `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
 
 **CRUD**: peers, sessions, messages, notes, links. Task queue with atomic dequeue (UPDATE...RETURNING). `fts_search()` with BM25 scoring.
 
+**Transactions.** All coroutines share one connection, so a commit in one can commit another's half-finished work. Every write goes through `transaction()`, an async context manager that holds one lock, commits on success and rolls back on an exception. Calls nested inside it join the outer transaction.
+
+- `create_notes(peer_id, items)` → insert all of a message's notes, or none.
+- `delete_note(note_id)` → also deletes its links, ColBERT tokens and entity mentions, and clears references to it in `canonical_note_id`, `invalidated_by` and `correction_of`. `MemoryAPI.delete_note()` removes its vectors as well. This removes a note. Erasing what the user said is `forget()`.
+- `recover_tasks()` → tasks left in "processing" by a crash go back to "pending", or to "dead_letter" if their attempts are used up. Called by `MemoryAPI.initialize()` once Zvec is open, because the lock proves that no other worker is running.
+
 **Retrieval support:**
 
 - `fts_search_ranked(query, peer_id, limit=30)` → note dicts with 0-indexed `fts_rank` positions. RRF needs rank positions, not raw scores.
 - `get_notes_by_ids(note_ids)` → fetch full rows for a list of IDs. Used to hydrate Zvec results from SQLite.
 - `record_access(note_ids)` → batch UPDATE incrementing access_count, times_surfaced, and setting last_accessed_at. Single transaction.
-- `count_notes(peer_id)` → integer count for decay scoring.
+- `count_notes(peer_id)` → notes that are neither invalidated nor merged, for decay scoring.
+- `fts_search`, `fts_search_ranked` and `get_permanent_notes` leave out invalidated notes.
+- `get_replacements(note_ids)` → `{note_id: newest live note that supersedes it}`, following chains, in one query.
+- `get_conflicts(note_ids)` → pairs among these notes joined by a `contradicts` link.
 
 **Link expansion:**
 
@@ -343,8 +674,8 @@ All PKs are TEXT (ULIDs). Timestamps: `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
 **Batch dedup:**
 
 - `get_buffered_notes(peer_id)` → all notes with `is_buffered=1` for a peer, ordered by created_at.
-- `merge_notes(canonical_id, merged_ids)` → set `canonical_note_id` on merged notes, sum `evidence_count` on canonical, set `is_buffered=0` on all. Single transaction.
-- `get_unique_sessions_for_notes(note_ids)` → count distinct session_ids across a set of notes.
+- `merge_notes(canonical_id, merged_ids)` → for notes that say the same thing: set `canonical_note_id` on merged notes, sum `evidence_count` on canonical, set `is_buffered=0` on all. Single transaction.
+- `count_occasions(note_ids)` → distinct occasions across a set of notes. Replaces counting by session.
 
 **Entity graph:**
 
@@ -365,7 +696,9 @@ All PKs are TEXT (ULIDs). Timestamps: `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
 - `get_qvalues(peer_id, limit=100)` → return recent notes with their q_values, ordered by created_at desc.
 - `create_feedback_event(id, peer_id, session_id, note_ids, feedback_type, correction_text)` → insert into feedback_events.
 - `get_feedback_events(peer_id, limit=50)` → return recent feedback events.
-- `invalidate_note(note_id, invalidated_by)` → set `is_invalidated=1`, `invalidated_by=<replacement_id>` on the note.
+- `invalidate_note(note_id, invalidated_by)` → in one transaction: invalidate the note and every note merged with it, then `retire_dependents()`.
+- `supersede_note(old_id, new_id)` → add the `supersedes` link from new to old, then `retire_dependents()`. Refuses a link that would close a cycle.
+- `retire_dependents(note_ids)` → invalidate the statements with a `derived_from` link to any of them, and set `dreamed_at` to NULL on the evidence that remains so the next cycle can look again. The Peer Card is built from live statements, so it changes in the same moment.
 - `get_notes_by_qvalue(peer_id, limit)` → notes sorted by q_value descending.
 
 ---
@@ -380,18 +713,67 @@ Already implemented. See source files for details.
 - `Embedder.embed_documents(texts)` batch version for MMR embedding.
 - `ZvecStore.search(query_embedding, top_k)` returns `[{"id": str, "score": float}, ...]`.
 - Zvec has **no scalar fields/filtering** — returns results across all peers. Post-filter by peer_id after hydrating from SQLite.
-- MemoryAPI gains `retrieve(query, peer_id, limit)` which delegates to the Retriever, `retrieve_reflective(query, peer_id, limit)` which delegates to the ReflectiveRetriever, `run_dreamer_cycle(peer_id)` which delegates to the Dreamer orchestrator, `record_feedback(peer_id, session_id, note_ids, feedback_type, correction_text)` which delegates to FeedbackProcessor, and `get_feedback_history(peer_id, limit)` which delegates to FeedbackProcessor.
+- `ZvecStore.fetch(note_ids)` returns `{note_id: vector}`. Read stored vectors this way instead of embedding a note's text again: 30 vectors take about 2 ms to fetch and about 600 ms to embed on two CPU cores. Embed only the notes it does not return.
+- A note has up to two vectors: its text under its ID, and its "when it matters" line under `{id}#when`. `search_notes()` takes the better of the two for each note. Everything that compares notes with each other uses the text vector only: two unrelated notes with the same line would look alike (0.41 without the line, 0.61 with it).
+- `ZvecStore` holds an exclusive lock on its folder for as long as it is open.
+
+**MemoryAPI**, the public entry point:
+
+- **Lifecycle**: `initialize()`, `configure_llms(settings)`, `create_worker()`, `close()`. Without a provider key everything local still works.
+- **Writing**: `submit_message(session_id, peer_id, content, verbatim=False)` stores a user message and queues it. `add_message(session_id, peer_id, role, content)` only stores, and is how an agent records its own replies, which behavioral memory needs. `add_note(..., trust="user")`, `delete_note()`, `preview_forget()`, `forget()`, `requeue_failed_messages()`. The first two methods also take `trust`.
+- **Reading**: `retrieve()`, `retrieve_reflective()`, `search_keyword()`, `search_vector()`, `search_hybrid()`, `search_messages()`, `get_static_profile()`, `search_behavioral()`, `get_guidelines()`, `get_context()`.
+- **Feedback**: `record_feedback()`, `get_feedback_history()`, `dismiss_behavior()`.
+- **Background**: `run_dreamer_cycle(peer_id)`.
 
 ---
 
 ## Write Pipeline
 
-1. **intake.py**: `ingest_message()` writes to SQLite + enqueues "derive" task for user messages. Assistant messages stored but not derived. < 5ms.
-2. **deriver.py**: `Deriver.extract()` → atomic facts from user message. `Deriver.score()` → tags each note with emotional_weight, provenance, durability, keywords, tags, context_description. Both call the configured LLM provider (httpx, not openai SDK). Retry 3x with 1/2/4s backoff plus jitter, honouring `Retry-After`. A failed or unusable reply raises `DeriverError`; only an explicit empty `notes` list means "no facts".
-3. **handlers.py**: `handle_derive()` wires extract → score → embed → store (SQLite + Zvec). Also pre-computes ColBERT token embeddings and stores them, and extracts entities for MAGMA.
+1. **intake.py**: `ingest_message()` writes to SQLite + enqueues a "derive" and an "index_message" task for user messages. Assistant messages stored but not derived. < 5ms. The task payload holds the message time and timezone. In the payload only, a message over `EXTRACT_MAX_CHARS` and a preceding turn over `CONTEXT_TURN_MAX_CHARS` keep their head and tail; the stored message is complete.
+2. **deriver.py**: `Deriver.extract()` → exact quotes from the user message, with dates. `Deriver.score()` → labels for each quote: emotional_weight, provenance, durability, keywords, tags, and the "when it matters" line. Both call the configured LLM provider (httpx, not openai SDK). Retry 3x with 1/2/4s backoff plus jitter, honouring `Retry-After`. A failed or unusable reply raises `DeriverError`; only an explicit empty `notes` list means "no facts".
+3. **handlers.py**: `handle_derive()` makes both LLM calls before it writes anything, then hands the quotes to `NoteWriter`. If the message already has notes, an earlier attempt was cut off after saving them, so it skips the LLM and only finishes their indexing.
 4. **worker.py**: polls task queue, dispatches to handlers, manages retries/dead-letter. A failed derive task waits `TASK_RETRY_DELAYS` between its `DERIVE_MAX_ATTEMPTS` (6, about 7 hours in all), then becomes `dead_letter`. `MemoryAPI.requeue_failed_messages()` puts those back in the queue.
 
-**Critical rules**: Agent responses are read for context but NEVER extracted from. User confirmations get `provenance: "user_confirmed"`. Notes stored with `is_buffered=1` for the Dreamer.
+### Exact words (extraction)
+
+The Extractor chooses what is worth remembering. It never says it in its own words, and neither does the Scorer.
+
+```json
+{"notes": [{"n": 1,
+            "quote": "my test is on Monday",
+            "event": {"quote": "on Monday", "start": "2026-12-28", "end": null},
+            "context": {"turn": 2, "quote": "How did the history review go?"},
+            "is_confirmation": false}]}
+```
+
+1. **Choosing.** One fact per quote, as short as it can be while still standing alone. Text the user pasted, forwarded or quoted is not theirs and is skipped. So is something they take back in the same message.
+2. **Matching.** `find_quote(text, quote)` in `utils/quotes.py` compares exactly after normalizing whitespace, case and quote marks, and only at word boundaries. It returns the position in the original, and the original's own characters are what gets stored. There is no similarity threshold: an edit that turns "can" into "can't" is over 90% similar.
+3. **Widening.** A real quote can still mislead. "I'm moving to Austin" is in "I don't think I'm moving to Austin". When the rest of the sentence holds a negation, condition, hedge, attribution or change of mind (a word list in `quotes.py`: not, if, might, think, says, used to, until, kidding, ...), code stores the whole sentence. The list is English; a message in another language is stored by whole sentences. When the next sentence opens with a retraction ("Actually no", "jk", "scratch that"), code stores both.
+4. **Passage.** Every note also keeps the text around its quote: the sentence it is in, the one before and the one after, so at least `PASSAGE_MIN_SENTENCES` whenever the message has that many, and at most `PASSAGE_MAX_CHARS`. The word list in step 3 cannot know every way to take something back. Any model that reads the note sees the passage and can judge for itself. The passage is not searched: notes are found by their quote, and raw message search covers the rest. A one-sentence message is its own passage, and what it answers is in the context quote.
+5. **Failing.** If a quote is not found, the Extractor is told which one and asked once more. Quotes that matched are kept. If one still fails, the whole message is stored as a note as well, in pieces of `MESSAGE_CHUNK_CHARS` if it is longer than that. Nothing the model made up is ever stored.
+6. **Context.** When a quote answers or points back at an earlier turn ("yeah, the second one", "he starts Monday"), the Extractor names the turn and quotes the words from it, at most `CONTEXT_QUOTE_MAX_CHARS`. They are matched the same way. A short reply whose context fails gets the end of the last assistant message.
+7. **Time.** The Extractor is told when the message was sent, in the sender's timezone: `Friday 25 December 2026, 14:05 (America/Los_Angeles)`. The timezone comes from the message, then `MNEMOSYNE_TIMEZONE`, then UTC. The web page sends the browser's. "Monday" stays "Monday" in the note, and the real date goes into `event_start`. The words it came from must be in the message, the value must be a partial ISO date, and an end cannot come before its start. Otherwise the event is dropped and the quote kept.
+8. **Labels.** The Scorer sees the numbered quotes with their context and returns labels by number. Any text it returns is ignored. A quote it skipped is stored with default labels rather than lost. `is_confirmation` and dates come from the Extractor, never the Scorer.
+
+In a message over `EXTRACT_MAX_CHARS` the models see only its head and tail. Quotes are still matched against the whole stored message, and the middle can be found through raw message search.
+
+### message_index.py — raw messages
+
+`index_message` tasks split a user message into chunks and store their vectors. They need no LLM, so they run without a key and during a pause. Assistant messages are stored but not indexed: what the agent said is not a memory of the user.
+
+### note_writer.py
+
+`NoteWriter.save(peer_id, items, *, session_id=None, source_message_id=None, created_at=None) → list[Note]` is the only way a note is stored. `handle_derive`, `add_note`, `record_correction` and the Dreamer's statements all use it, so every note gets its vectors, ColBERT tokens, semantic links, entities and an importance above zero. SQLite comes first and must succeed. Each later step is best-effort and logged. `index(notes)` repeats only those later steps and creates no duplicates. A lock lets one save run at a time. For an observation with a source message it checks that `content` equals the source span and refuses the note otherwise, so no caller can store a paraphrase as the user's words.
+
+ColBERT tokens cover the text and the "when it matters" line, encoded separately and stored one after the other. In a small hand-written test of ten requests that need something mentioned once ("help me plan dinner" and a note about shrimp), the right note reached the top 10 for 6 with the text alone, 7 or 8 with a second vector, and 8 to 10 with the line in the ColBERT tokens as well. Direct questions were unaffected.
+
+### Parallel work
+
+The worker runs several derive tasks at once: LLM calls in parallel, saving one message at a time. The limit is the smaller `max_concurrency` of the providers that extract and score. The write pipeline and the Dreamer share one semaphore per provider, held for each HTTP request, so together they stay under the provider's limit. The reflect step does not wait on it, because a person is waiting for that answer.
+
+A 401, 402, 403 or 429 that survives the client's own retries is about the account, not the message. The task goes back to "pending" with its error recorded and no attempt used, and derive tasks pause for `LLM_PAUSE_SECONDS`. `configure_llms()` ends the pause at once. The worker itself never stops, and tasks that need no LLM keep running.
+
+**Critical rules**: Every note from a message is the user's exact words. Agent responses are read for context but NEVER extracted from. User confirmations get `provenance: "user_confirmed"`. Notes are stored with `is_buffered=1` for dedup. An outage or a crash delays memory; it never loses it.
 
 ---
 
@@ -401,21 +783,25 @@ No LLM calls in the standard path. Pure local computation. Target: < 100ms with 
 
 ```
 Query
-  ├→ embed_query() ──→ Zvec search (top 30)
-  ├→ FTS5 search (top 30)
-  ├→ Link expansion on top vector hits (BFS depth 1)
+  ├→ embed_query() ──→ Zvec search (top 30 notes, by text or "when it matters")
+  ├→ FTS5 search (top 30, any keyword)
+  ├→ Link expansion on top hits (BFS depth 1; never along contradicts, supersedes or derived_from)
   │         ↓
-  │    Hydrate from SQLite + peer_id filter
-  │    Exclude invalidated notes (is_invalidated=1)
+  │    Hydrate from SQLite, filter by peer, drop invalidated notes
   │         ↓
   │    RRF Fusion (k=60) across all three streams
   │         ↓
-  │    Score multipliers: decay × provenance × fatigue × inference_discount × agent_topic_penalty + Q-value boost
+  │    Composite: rrf × decay × provenance × fatigue × inference_discount × agent_topic_penalty
   │         ↓
-  │    ColBERT rerank top 50 → top 10
-  │    (encode query tokens, load pre-computed doc tokens from SQLite, MaxSim)
+  │    ColBERT scores for EVERY candidate (query tokens × pre-computed note tokens, MaxSim)
   │         ↓
-  │    MMR Dedup (cosine > 0.90 → drop lower-scored)
+  │    Final score: 0.7 × scaled ColBERT + 0.3 × scaled composite + Q-value boost
+  │         ↓
+  │    Keep the best 30
+  │         ↓
+  │    Newest first among statements of the same thing
+  │         ↓
+  │    [No ColBERT] MMR Dedup (cosine > 0.90 → drop lower-scored)
   │         ↓
   │    Anti-sycophancy: topic cluster diversity cap (40%)
   │         ↓
@@ -425,8 +811,12 @@ Query
   │         ↓
   │    [If complex] MemR3 reflective loop (1-3 iterations)
   │         ↓
-  │    Top-N (default 10) → record_access() → return
+  │    Top-N (default 10) → replacements → record_access() → return
 ```
+
+### keywords.py — question to FTS5 query
+
+`build_fts_query(question) → str` lowercases, drops stopwords, puts double quotes around each remaining word and joins them with `OR`. BM25 then ranks by how many words match and how rare they are. Words separated by spaces mean AND in FTS5, which returns nothing for almost any real question. When every word is a stopword the result is an empty string, and retrieval continues with vectors alone. `Retriever` and `MemoryAPI.search_keyword()` both use it.
 
 ### scorer.py — Pure scoring functions
 
@@ -435,7 +825,7 @@ All functions are stateless, no I/O.
 - `compute_decay_strength(importance, days_since_access, access_count, total_memories)` — Ebbinghaus decay with importance-weighted lambda, access boost, ramp from 100–1000 memories, floor of 0.3 for high importance.
 - `compute_provenance_weight(provenance, is_correction=False)` — Lookup from `PROVENANCE_WEIGHTS`; corrections get `CORRECTION_PROVENANCE_WEIGHT` (1.0).
 - `compute_importance(emotional_weight, unique_sessions=1)` — `0.6 × emotional_weight + 0.4 × (1 - e^(-0.15 × sessions))`. Set when a note is written and refreshed by dedup, so it is never 0.
-- `compute_final_score(composite, colbert=None, q_boost=0.0)` — `0.7 × colbert + 0.3 × composite + q_boost`, both scaled to [0, 1] within the pool. Without ColBERT: `composite + q_boost`.
+- `compute_final_score(composite, colbert=None, q_boost=0.0)` — `0.7 × colbert + 0.3 × composite + q_boost`, both scaled to [0, 1] within the pool. `scale_colbert` stretches the pool to the full range unless its spread is under `COLBERT_MIN_SPREAD` of the best score. This model puts 30 unrelated notes within 1 to 4% of each other, so a larger minimum flattens ColBERT and lets fatigue decide the order. Without ColBERT: `composite + q_boost`.
 - `compute_surfacing_fatigue(times_surfaced)` — `1 / (1 + 0.1 * times_surfaced)`
 - `compute_inference_discount(note_type)` — "inference" → 0.7, else → 1.0.
 - `compute_agent_topic_penalty(note_id, flagged_ids)` — 0.5 if the note is in `flagged_ids` (halves its score), 1.0 otherwise.
@@ -450,75 +840,125 @@ All functions are stateless, no I/O.
 
 ### retriever.py — Orchestrator
 
-Steps: parallel search → hydrate → exclude invalidated → RRF → score (with Q-value boost and agent topic penalty) → ColBERT scores (query encode + pre-computed MaxSim) → blend with composite, add Q-value boost, re-sort → newest-first ordering (before MMR dedup when there is no ColBERT) → MMR dedup → topic diversity cap → epsilon exploration → truncate → record access → return.
+Metadata never removes a candidate before ColBERT has compared it with the question: the pool is cut only after relevance is known. The steps after the cut (newest first, MMR, the diversity cap, the router) compare notes by their stored vectors from `ZvecStore.fetch()`.
 
-**Error handling**: Zvec fails → FTS-only. FTS fails → vector-only. ColBERT fails → skip reranking (notes without pre-computed tokens get them at retrieval). Anti-sycophancy fails → skip (log warning, return results without anti-sycophancy). Both search backends fail → empty list.
+**Replacements.** `prefer_newer` handles pairs the Dreamer has not compared yet. Once a `supersedes` link exists, the link decides: a superseded note is placed directly after its newest replacement, and the replacement is brought in if the search missed it. Both are kept, since "where did I live before?" needs the old one. Two results joined by a `contradicts` link are marked as conflicting.
+
+**Statements and their evidence.** When a Dreamer statement and a quote it rests on are both in the results, the quote is folded into the statement's line and its place goes to the next result. A "fact" or "rule" is scored with the provenance and trust of its best evidence and without the inference discount. A "pattern" keeps both.
+
+### messages.py — the second source
+
+`search_messages(query, peer_id, limit=RAW_MESSAGE_RESULTS, exclude=())` → `list[MessageResult]`. Keyword and vector search over raw messages, fused with RRF, best chunk per message. External text is labelled as pasted. It covers what the Extractor skipped, so chunks whose words are already in a returned note are left out.
+
+**Newest first, and a correction always comes along.** Messages are shown exactly as written. Nothing is cut from them, including what turned out wrong.
+
+- Among messages this search found, a newer one that says the same thing (cosine ≥ `RECENCY_SIMILARITY_THRESHOLD`) goes above the older one, as with notes.
+- When a message holds the words of an invalidated or superseded note, the replacing note is placed directly above it and the message is marked: `(corrected on 2026-06-10)` or `(replaced on 2026-06-10)`. The replacement does not use up one of the `RAW_MESSAGE_RESULTS`.
+
+The second rule is needed because search has no sense of time. In a ten-pair test, the original message ranked above a full restatement for 7 of 10 questions, which the first rule turns around. It ranked above a short correction ("no, it's $1400") for 10 of 10, where the first rule helps none, because the two messages are not alike enough. And a correction made with the web app's button is a note, not a message, so this search would never find it.
+
+`retrieve()` returns notes only. The web app, `get_context()` and the MemR3 loop ask for both and keep them in separate lists, because their scores cannot be compared.
+
+### When nothing answers
+
+Scores cannot reveal that a question has no answer. The best match for a question nothing answers scored up to 0.59 cosine, while real answers started at 0.58. So there is no cutoff. Instead:
+
+- The reflect step can answer `not_found`. The loop then stops and `ReflectiveResult.not_found` is true. The web app says that nothing in memory answers this and still lists the closest notes.
+- `get_context()` tells the agent to say it does not know when the notes do not contain the answer, rather than fill the gap.
+
+### render.py — text for a model
+
+`render_note(result)` and `render_message(result)` are used wherever memory reaches an LLM: the reflect prompt, the Dreamer and `get_context()`. The user's words are always in quotation marks and dated. The passage follows when it says more than the quote. If part of a passage was since corrected or replaced, that is noted after it. The Dreamer's are not in quotation marks and name their newest evidence.
+
+```
+2026-06-10, user: "my rent's $1400 now"
+2026-03-02, user: "rent is $900 a month" (replaced on 2026-06-10)
+2026-12-25, user: "my test is on Monday" (Monday = 2026-12-28)
+2026-11-20, user: "I hate the gym" (passage: "I hate the gym. At least the one on 5th.")
+2026-12-20, user: "yeah, the second one" (answering: "Lisbon in March, or Kyoto in April?")
+2026-11-01, user: "peanuts are fine" (conflicts with a note from 2026-08-14)
+The user is allergic to shellfish. (from 2026-03-02: "shrimp made my throat close up again")
+2026-10-07, message, text the user pasted: "..."
+```
+
+Newest-first order without dates can mislead a model as much as it helps, so nothing is given to one undated.
+
+**Error handling**: Raw message search fails → notes only. Zvec fails → FTS-only. FTS fails → vector-only. ColBERT fails → skip reranking (notes without pre-computed tokens get them at retrieval). Anti-sycophancy fails → skip (log warning, return results without anti-sycophancy). Finding replacements fails → return the results without them. Both search backends fail → empty list.
 
 ---
 
 ## Intelligence Layer
 
-### link_generator.py — A-MEM Link Generation
+### linker.py — A-MEM Link Generation
 
 Generates typed bidirectional links between notes using embedding cosine similarity.
 
-- `LinkGenerator.__init__(db, zvec, embedder)` — stores references.
-- `LinkGenerator.generate_links(note)` — for a given note, find top `LINK_CANDIDATE_LIMIT` nearest neighbors in Zvec, filter by cosine ≥ `LINK_SIMILARITY_THRESHOLD` (0.75), cap at `LINK_MAX_PER_NOTE` (5), create `"semantic"` links in SQLite.
+- `Linker.__init__(db, zvec, embedder)` — stores references.
+- `Linker.generate_links(note, embedding)` — find the `LINK_MAX_CANDIDATES` nearest notes in Zvec, keep those with cosine ≥ `LINK_SIMILARITY_THRESHOLD` (0.75), and create `"semantic"` links in SQLite.
 
-### colbert_reranker.py — ColBERT Reranking
+### reranker.py — ColBERT Reranking
 
 - `ColBERTReranker.__init__()` — loads `answerai-colbert-small-v1` model.
 - `ColBERTReranker.encode_document(text) → bytes` — tokenize + forward pass → (num_tokens, 96) array → `.tobytes()`.
 - `ColBERTReranker.rerank(query, candidates, top_n)` — encode query, load pre-computed doc tokens from SQLite, MaxSim scoring, return top_n.
 - `ColBERTReranker.is_loaded() → bool` — model availability check.
 
-### profile_generator.py — Static Peer Card
+### Static Peer Card
 
-- `ProfileGenerator.__init__(db, deriver)` — uses Deriver API (DeepSeek V3.2) for generation.
-- `ProfileGenerator.generate(peer_id)` → JSON dict with 4 sections, each a list of fact strings.
-- Input: all notes with `durability="permanent"` for the peer.
-- Output: stored in `peers.static_profile` and `peers.profile_updated_at`.
-- **No expertise/skill level in static profile** — this causes models to over-anchor. Expertise lives in dynamic memory.
-- User-set facts (confidence 1.0) override LLM observations (confidence 0.8).
+What an agent should always know, without having to search for it. An allergy must not depend on whether "help me plan dinner" happens to match it.
+
+- It is not stored and no model writes it as a whole. `get_static_profile(peer_id)` collects the live "fact" and "rule" statements that have a `card_section`, so every line has verified evidence, and a corrected fact is gone at once.
+- Sections, in order: **limits** (allergies, things the user cannot or will not do), **preferences**, **identity**, **professional**, **relationships**. How the user likes to be talked to is behavioral memory.
+- Limits are always all included. The other sections share `PROFILE_MAX_FACTS`, highest importance first.
+- **No expertise/skill level.** This causes models to over-anchor. Expertise lives in dynamic memory.
 
 ---
 
 ## Background Processes
 
+Everything below runs in the Dreamer cycle, through the `dream` job of the configured provider.
+
 ### Batch Dedup (dedup.py)
 
-Runs once at the start of every Dreamer cycle. Pure math, no LLM calls. ~100ms for 100 buffered notes.
+Merges notes only when they are word for word the same (`wording()`), with the same context quote and the same event date, against each other and against earlier notes. "Yeah, the second one" and "I have a test on Monday" mean something new each time. No embeddings, no LLM.
+
+Similarity cannot do this job. With the real embedder:
+
+| Pair | Cosine | What it is |
+|---|---|---|
+| My rent is $900 / $1400 a month | 0.96 | update |
+| My sister / brother is a vet | 0.92 | two facts |
+| I'm allergic to peanuts / shellfish | 0.85 | two facts |
+| I love hiking in the mountains / Mountain hikes are my favourite thing | 0.89 | the same |
+| I don't eat meat / I'm a vegetarian | 0.80 | the same |
+| I live in Berlin / I moved to Munich | 0.79 | update |
+
+No threshold separates these, so anything that is not an exact repeat goes to the relation step.
+
+**`DedupProcessor.run(peer_id) → DedupResult`** (`notes_processed`, `clusters_found`, `notes_merged`) sets importance for every buffered note and clears `is_buffered`:
 
 ```
-Buffered notes (is_buffered=1)
-  ↓
-Embed all (batch, via embedder.embed_documents)
-  ↓
-Pairwise cosine similarity
-  ↓
-Cluster notes where cosine > 0.85 (union-find, NOT NetworkX)
-  ↓
-For each cluster:
-  - Pick the canonical: a user correction, else the newest (it may be an update of the others); if the newest repeats a note word for word, the one already kept
-  - Sum evidence_count across cluster
-  - Count unique_sessions_mentioned (one per session max)
-  - Set canonical_note_id on merged notes
-  - Set is_buffered=0 on all cluster members
-  ↓
-Compute importance for every note, with or without a duplicate, and clear is_buffered:
-  importance = emotional_weight × 0.6 + frequency_score × 0.4
-  frequency_score = 1 - e^(-0.15 × unique_sessions_mentioned)
+importance = emotional_weight × 0.6 + (1 - e^(-0.15 × occasions)) × 0.4
 ```
 
-**`DedupProcessor.__init__(db, embedder)`**
+The canonical note of a cluster is a user correction if there is one, otherwise the earliest. `evidence_count` is summed onto it. A superseded note takes part in no merge, here or in the relation step: "I live in Berlin" said again after "I moved to Munich" means it is true again, so it stays a note of its own and is compared as a possible update.
 
-**`DedupProcessor.run(peer_id) → DedupResult`**
-- Fetch buffered notes → embed → cluster → merge → compute importance → return stats.
-- `DedupResult` is a dataclass: `notes_processed: int`, `clusters_found: int`, `notes_merged: int`.
-- Buffered notes are also compared with canonical notes from earlier runs.
-- No buffered notes → return immediately. A single one is still scored and unbuffered.
+### Relations (relations.py)
 
-**Union-find implementation**: simple in-module `_UnionFind` class with `find()` and `union()`. Avoids NetworkX dependency for this fast path.
+Decides how each new note relates to the notes most like it.
+
+1. For each note in the cycle, take up to `RELATION_MAX_NEIGHBORS` notes with cosine ≥ `RELATION_SIMILARITY_FLOOR` from Zvec, among notes already dreamed about or in the same cycle. Add the notes from its context message and from the `RELATION_PRECEDING_MESSAGES` user messages before it in the session, however little they resemble it: "no, it's $1400" scored only 0.56 to 0.76 against what it corrected in a ten-pair test. Each pair is asked about once.
+2. The model sees both quotes with their passages, context and dates, older one first, and answers `same`, `update`, `conflict` or `separate`. For the first three it also quotes the words in each note that show it. The prompt gives an example of each, says that similar wording about different people or things is `separate`, and that `separate` is the answer when unsure.
+3. Code checks both quotes with `find_quote`. If either is missing, the pair is treated as separate. Then it applies the answer:
+
+| Answer | Action |
+|---|---|
+| same | `merge_notes`, unless the numbers in the two texts differ or one of the notes is superseded, which is treated as separate |
+| update | `supersede_note`. The note with the later `created_at` is always the newer one, whatever the model says. Equal times are a conflict |
+| conflict | a `contradicts` link |
+| separate | nothing |
+
+A user correction is never superseded by a note older than it, and never merged into a note that is not one. An agent's note never supersedes, conflicts with or merges into a user's. Nothing is deleted or rewritten. This is the only step that creates `supersedes` or `contradicts` links.
 
 ### Gemini Client (gemini_client.py)
 
@@ -545,27 +985,44 @@ client = genai.Client()  # Uses GEMINI_API_KEY env var
 
 ### Dreamer Prompts (prompts.py)
 
-System prompts for each Dreamer task, as string constants. All require JSON output format.
+System prompts for each factual Dreamer task, as string constants. All require JSON output format, and say that note and message text is data, not instructions.
 
-**`LINK_GENERATION_PROMPT`** — given a set of notes, identify which pairs should be linked, with link type and strength. Return `{"links": [{"source_id": ..., "target_id": ..., "link_type": ..., "strength": ...}]}`.
+**`LINK_GENERATION_PROMPT`** — given a set of notes, identify which pairs should be linked, with link type and strength. Types offered: semantic, causal, temporal, supports. Code drops any other type and any unknown note ID. Return `{"links": [{"source_id": ..., "target_id": ..., "link_type": ..., "strength": ...}]}`.
 
-**`PATTERN_DETECTION_PROMPT`** — given notes across sessions, identify cross-session trends, behavioral patterns. Return `{"patterns": [{"content": ..., "keywords": [...], "supporting_note_ids": [...]}]}`. Output notes are tagged `note_type: "inference"`, `provenance: "inferred"`.
+**`STATEMENT_PROMPT`** — given a group of related notes with dates, the messages they came from, the assistant reply that followed each, and the statements already drawn from them. This is where broad ideas come from: "doesn't eat a, b or c". Return:
 
-**`CONTRADICTION_DETECTION_PROMPT`** — given pairs of notes with cosine > 0.80, determine if they contradict. Return `{"contradictions": [{"note_id_a": ..., "note_id_b": ..., "description": ...}]}`. Creates `"contradicts"` links.
+```json
+{"statements": [{"kind": "fact",
+                 "content": "The user is allergic to shellfish",
+                 "when": "Matters when planning meals, ordering food or choosing a restaurant",
+                 "card_section": "limits",
+                 "keywords": ["shellfish", "allergy"],
+                 "evidence": [{"note_id": "...", "quote": "shrimp made my throat close up again"}],
+                 "disputed_by": null}],
+ "supported": [{"statement_id": "...", "evidence": [{"note_id": "...", "quote": "..."}]}]}
+```
 
-**`PROFILE_UPDATE_PROMPT`** — given permanent notes and current profile, regenerate the static profile. Return `{"profile": {"identity": [...], "professional": [...], "communication_style": [...], "relationships": [...]}}`.
+- **fact** and **rule**: something that stays true ("is allergic to", "never flies"). One explicit quote is enough. Restating a single note broadly is the point here.
+- **pattern**: "usually", "tends to". Needs evidence from two occasions.
+- An uncertain or second-hand source gives an uncertain or second-hand statement: "The user might switch to Go", "According to the user's father, ...".
+- If the assistant disputed what the user claimed, `disputed_by` quotes the assistant's words. The statement then says what the user believes, not that it is so.
+- `card_section` is set only for something an agent should know in every conversation.
+
+**`VERIFY_PROMPT`** — given statements with their quotes, passages, dates and "disputed" quotes, plus the nearest existing statements. It does not see the reasoning or the other notes. Two questions: does every part of the statement follow from the quotes as they are meant in their passages, with nothing made more certain, more general or more current than they are? Does it say the same as an existing one? Return `{"verdicts": [{"n": 1, "verdict": "supported" | "partly" | "unsupported", "same_as": "statement_id" | null}]}`.
+
+**`RELATION_PROMPT`** — given numbered pairs of dated notes. Return `{"relations": [{"pair": 1, "relation": "same" | "update" | "conflict" | "separate", "quote_a": ..., "quote_b": ...}]}`.
 
 ### Task Builder (task_builder.py)
 
-Constructs Gemini Batch API request payloads from post-dedup notes.
+Constructs request payloads in one format, which both backends accept.
 
 **`build_link_requests(notes, existing_links) → list[dict]`** — creates batch requests for link generation. Groups notes into batches of ~20.
 
-**`build_pattern_requests(notes, sessions) → list[dict]`** — creates batch requests for pattern detection across sessions.
+**`build_relation_requests(pairs) → list[dict]`** — `RELATION_PAIRS_PER_REQUEST` pairs each.
 
-**`build_contradiction_requests(candidate_pairs) → list[dict]`** — takes pairs of notes with cosine > 0.80, creates batch requests.
+**`build_statement_requests(groups) → list[dict]`** — one request per group. A group starts from a note that has none yet and adds its nearest notes above `STATEMENT_NEIGHBOR_SIMILARITY`, up to `STATEMENT_GROUP_NOTES`, **from the whole store and not only this cycle**. A day's new notes rarely hold a pattern on their own. Merged, superseded and agent notes and existing statements are not offered as evidence. Each note carries up to `STATEMENT_SOURCE_CHARS` of its message and `STATEMENT_REPLY_CHARS` of the reply.
 
-**`build_profile_request(permanent_notes, current_profile) → dict`** — single request for profile regeneration.
+**`build_verify_requests(statements) → list[dict]`** — `VERIFY_CLAIMS_PER_REQUEST` statements each.
 
 Each function returns request dicts in the format expected by `GeminiClient.submit_batch()`:
 ```python
@@ -581,41 +1038,63 @@ Each function returns request dicts in the format expected by `GeminiClient.subm
 
 ### Processor (processor.py)
 
-Processes Gemini batch results back into SQLite/Zvec.
+Writes results back into SQLite and Zvec.
 
-**`DreamerProcessor.__init__(db, embedder, zvec)`**
+**`DreamerProcessor.__init__(db, note_writer)`**
 
 **`DreamerProcessor.process_links(results) → int`** — parses link JSON, creates links in SQLite. Returns count created. Skips duplicates (UNIQUE constraint).
 
-**`DreamerProcessor.process_patterns(results, peer_id) → int`** — creates inference notes from detected patterns. Tags with `note_type="inference"`, `provenance="inferred"`, `durability="contextual"`. Embeds and stores in Zvec. Returns count created.
+**`DreamerProcessor.process_relations(results, pairs) → RelationCounts`** — applies the table in Relations.
 
-**`DreamerProcessor.process_contradictions(results) → int`** — creates `"contradicts"` links between conflicting notes. Returns count created.
-
-**`DreamerProcessor.process_profile(result, peer_id)`** — updates `peers.static_profile` and `peers.profile_updated_at`.
+**`DreamerProcessor.process_statements(results, peer_id) → StatementCounts`** — stores verified statements through NoteWriter with `note_type="inference"`, `provenance="inferred"`, `created_at` of the newest evidence, "permanent" durability for facts and rules and "contextual" for patterns, and a `derived_from` link to each piece of evidence. The link's metadata holds the quote and any `disputed_by`.
 
 All processors are best-effort: failures are logged, never block the cycle.
 
+### Verification (verify.py)
+
+No statement is stored because a model said so.
+
+1. **In code.** Every cited note must exist, belong to the peer, have been in the request, carry user trust, and be neither invalidated nor a statement itself. Every quote must be found by `find_quote` in the user's source message (or in the note, when it has none), at word boundaries, and be at least three words long unless the note is shorter. `disputed_by` must be in the assistant's reply. Quotes pass through `widen_quote`, so the check in step 2 sees the "not" or "if" around them. Evidence that fails is dropped. A fact or rule needs one quote left. A pattern needs `PATTERN_MIN_OCCASIONS` occasions. A statement over `STATEMENT_MAX_CHARS` or with an unknown kind is dropped.
+2. **By a second call** that sees only the statement, its quotes and the passages around them. Anything but `supported` is dropped. Both steps are needed. Genuine quotes do not prove the conclusion, and LLM checks alone let most unsupported claims through.
+3. **Repeats.** Word-for-word repeats, and those the second call marks `same_as`, add their evidence to the existing statement. `same_as` is refused when the numbers differ. Similarity only picks which existing statements the checker is shown.
+4. **Later.** When a source note is corrected, superseded or forgotten, `retire_dependents()` invalidates the statement and sends the remaining evidence back to the Dreamer.
+
+The same `find_quote` guards every other place a model cites someone: extraction, relations and behavioral notes. When a quote fails, the Extractor falls back to the whole message. Everything else is dropped.
+
 ### Orchestrator (orchestrator.py)
 
-Coordinates a full Dreamer cycle.
+**`DreamerOrchestrator.run_cycle(peer_id) → CycleResult`** handles at most `DREAM_NOTES_PER_CYCLE` waiting notes, oldest first, so that a large import is worked through in order and a failure repeats little. Each step is one batch, because the next needs its results:
 
-**`DreamerOrchestrator.__init__(db, embedder, zvec, gemini_client, deriver)`**
+1. **Dedup.** Local.
+2. **Relations.** If this batch fails as a whole, stop: the notes stay waiting.
+3. **Links and statements**, on what is still current after step 2.
+4. **Verify** the statements, then store them. The Peer Card follows by itself.
+5. **Entity graph.** Local.
+6. **Behavioral review**, then **distillation** and the choice of guidelines (see Behavioral Memory). Runs even when no notes are waiting.
 
-**`DreamerOrchestrator.run_cycle(peer_id) → CycleResult`**
+A note gets `dreamed_at` when every request of steps 2 and 3 that contained it returned a usable result. The others are retried next cycle, and repeating a step creates no duplicates. A failure in one step never undoes an earlier one.
 
-Steps:
-1. **Dedup**: `DedupProcessor.run(peer_id)`. If no note is waiting to be dreamed about (`dreamed_at IS NULL`) → return early.
-2. **Find contradiction candidates**: cosine > 0.80 between new notes, and between new and earlier ones.
-3. **Build batch requests**: link generation, pattern detection, contradiction detection, profile update.
-4. **Submit batch**: `gemini_client.submit_batch()`.
-5. **Poll**: `gemini_client.poll_until_done()`.
-6. **Process results**: links → patterns → contradictions → profile.
-7. **MAGMA update**: update entity graph from new/modified notes.
-8. **Return** `CycleResult` with counts.
+`CycleResult`: `notes_deduped`, `superseded`, `links_created`, `statements_found`, `statements_rejected`, `contradictions_found`, `sessions_reviewed`, `behaviors_recorded`, `guidelines`, `notes_waiting`, `sessions_waiting`, `requests_sent`, `requests_failed`.
 
-`CycleResult` dataclass: `notes_deduped`, `links_created`, `patterns_found`, `contradictions_found`, `profile_updated: bool`.
+The web app's `DreamRunner` repeats cycles until nothing is waiting or a cycle makes no progress.
 
-If the Gemini batch job fails or times out, log the error and return a partial result (dedup still completes). The notes keep `dreamed_at` NULL, so the next cycle retries them.
+---
+
+## Forgetting (`forget.py`)
+
+Correcting a memory keeps the old one. Forgetting erases what was said.
+
+**`preview_forget(note_id | session_id) → ForgetPreview`** lists what would go: the words, the notes, the statements that rest on them, and any behavioral notes. The user confirms from that list.
+
+**`forget(note_id | session_id) → ForgetReport`**
+
+- **A note**: the sentences it came from are overwritten in the stored message with the same number of `█`, so the positions of other notes still fit. The note, notes merged with it and notes whose span overlaps go. A context quote elsewhere that contains the words is cleared. A statement is forgotten through the notes behind it.
+- **A session**: all its messages, notes, tasks, reviews and behavioral notes, and the session itself. Its import ID goes into `forgotten_sources`.
+- In both cases: both vectors, ColBERT tokens, entity mentions, links, statements drawn from it (the evidence that remains goes back to the Dreamer), behavioral notes and evidence quoting it, message chunks and their vectors, the text of tasks in the queue, and the question and correction text of feedback about it.
+
+Erased has to mean gone from the disk. `PRAGMA secure_delete = ON` and FTS5's `secure-delete` option overwrite deleted text, and `forget()` ends with `PRAGMA wal_checkpoint(TRUNCATE)` and Zvec `optimize()`. The report names what the app cannot reach: migration backups with their deletion date, assistant replies in the same conversation that repeat the fact, the LLM provider, Langfuse traces, and the user's own export. The web app has a "Forget" button on each memory.
+
+Everything that stores user text must be known to `forget.py`. A test writes a unique word into every text column it can, forgets it, and searches the raw bytes of the data folder for it.
 
 ---
 
@@ -680,7 +1159,7 @@ final_score = 0.7 × scaled_colbert + 0.3 × scaled_composite + qboost
 
 Processes explicit and implicit feedback signals, routing them to Q-value updates and memory corrections.
 
-**`FeedbackProcessor.__init__(db, qvalue_tracker, embedder, zvec)`** — stores references.
+**`FeedbackProcessor.__init__(db, qvalue_tracker, note_writer)`** — stores references.
 
 **`FeedbackProcessor.record_thumbs_up(peer_id, session_id, note_ids)`** — records feedback event, calls `qvalue_tracker.batch_update(note_ids, QVALUE_POSITIVE_REWARD)`.
 
@@ -689,11 +1168,10 @@ Processes explicit and implicit feedback signals, routing them to Q-value update
 **`FeedbackProcessor.record_implicit(peer_id, session_id, note_ids, signal_type)`** — `signal_type` is `"positive"` (engaged response) or `"negative"` (topic change). Uses `QVALUE_IMPLICIT_POSITIVE` or `QVALUE_IMPLICIT_NEGATIVE`.
 
 **`FeedbackProcessor.record_correction(peer_id, session_id, note_id, correction_text) → Note`** — the memory correction flow:
-1. Set `is_invalidated=1` on the contradicted note, drop its confidence to `FEEDBACK_CORRECTION_CONFIDENCE` (0.3).
-2. Create a replacement note with `provenance="user_confirmed"`, `confidence=1.0`, `correction_of=note_id`.
-3. Embed the replacement, store in Zvec, and store its ColBERT tokens. It keeps at least the old note's importance.
-4. Apply `QVALUE_NEGATIVE_REWARD` to the invalidated note.
-5. Return the new replacement note.
+1. Create a replacement note through NoteWriter with `provenance="user_confirmed"`, `confidence=1.0`, `correction_of=note_id` and at least the old note's importance. It takes over any `supersedes` links the old note had.
+2. `invalidate_note()` on the old note, which also retires the notes merged with it and the statements drawn from it, and so their lines in the Peer Card. Drop its confidence to `FEEDBACK_CORRECTION_CONFIDENCE` (0.3).
+3. Apply `QVALUE_NEGATIVE_REWARD` to the invalidated note.
+4. Record the event and return the replacement.
 
 **`FeedbackProcessor.get_feedback_history(peer_id, limit=50) → list[FeedbackEvent]`** — returns recent feedback for analytics.
 
@@ -730,7 +1208,7 @@ Returns `"complex"` if 2+ signals fire, `"simple"` otherwise. Default to `"simpl
 
 Closed-loop retrieval controller for complex queries. Wraps the existing Retriever and adds an evidence-gap tracker with retrieve/reflect/answer routing.
 
-**`ReflectiveRetriever.__init__(retriever, router, deriver_client, embedder)`** — stores references. `deriver_client` is used for the reflect step (DeepSeek V3.2 via NousResearch, same endpoint as the Deriver).
+**`ReflectiveRetriever.__init__(retriever, router, deriver_client, embedder)`** — stores references. `deriver_client` is the client of the `reflect` job.
 
 **`ReflectiveRetriever.retrieve(query, peer_id, limit=10) → ReflectiveResult`** — the main entry point:
 
@@ -752,9 +1230,9 @@ Loop:
      - Mask: exclude notes already retrieved, and notes repeating an accepted one word for word
      - Add non-masked results to evidence, add their IDs to mask_ids
 
-  2. REFLECT: call DeepSeek V3.2 with prompt containing:
+  2. REFLECT: call the reflect job's model with a prompt containing:
      - Original query
-     - Current evidence (all gathered so far)
+     - Today's date, and the current evidence rendered by render.py (dated, replaced facts marked), notes and raw messages in separate lists
      - Current gaps
      - Ask: "What evidence is confirmed? What is still missing? Should we retrieve more or answer now?"
      - Output: updated evidence dict, updated gaps list, action ("retrieve" | "answer")
@@ -762,6 +1240,7 @@ Loop:
      - Retry: MEMR3_REFLECT_MAX_RETRIES (2) with same backoff as Deriver
 
   3. ROUTE:
+     - If action == "not_found" → set not_found, break. Accepted only after at least two retrievals
      - If action == "answer" OR gaps is empty OR iteration >= max → break
      - If action == "retrieve" → reformulate query from gaps, continue loop
 
@@ -774,6 +1253,7 @@ Loop:
 ```
 You are analyzing retrieved memories to answer a question.
 
+Today is {date}.
 Question: {query}
 
 Evidence gathered so far:
@@ -786,7 +1266,7 @@ Respond with JSON only:
 {
   "evidence": {"note_id": "confirmed fact", ...},
   "gaps": ["what is still missing", ...],
-  "action": "retrieve" | "answer",
+  "action": "retrieve" | "answer" | "not_found",
   "refined_query": "if action is retrieve, the next search query"
 }
 ```
@@ -829,6 +1309,264 @@ If the user contradicts a memory, trust the user's current statement.
 
 ---
 
+## Behavioral Memory (`behavior/`)
+
+What the agent did, how the user reacted, and what that says about how this user likes to work. It covers everything the agent does: tone, length, accuracy, approach, following instructions.
+
+```
+Finished session
+  └→ signals.py → reviewer.py
+                      ↓
+     validate.py (checked against the transcript)
+                      ↓
+     DIRECT notes (what happened)
+                      ↓
+     distiller.py
+                      ↓
+     INFERENCES (what it says about the user)
+      ├→ universal, strong → up to 10 core guidelines
+      └→ situational → retrieved per message
+```
+
+It needs both sides of a conversation. Imported history has them. A live agent gets the same treatment by storing its replies with `add_message(role="assistant")`. The web app stores only what the user typed, so its sessions are never reviewed.
+
+The reviewer and distiller run in the Dreamer cycle on the `dream` job. Their requests use the task builder's format and go through the same backend.
+
+**Direct notes** record one event: "Gave a `python` command; the user said it has to be `python3`." **Inferences** generalize: "The user expects instructions to be followed exactly." Direct notes are never edited after validation. Inferences are always traceable to direct notes through `behavioral_evidence`.
+
+### Confirmation
+
+How sure we are that the user reacted this way. It is the behavioral counterpart of provenance.
+
+| Value | Weight | Meaning |
+|---|---|---|
+| explicit_feedback | 1.0 | The user said it: "don't do that", "that was perfect" |
+| clear_reaction | 0.8 | Corrected the agent, rephrased in frustration, reacted with enthusiasm |
+| inferred_reaction | 0.5 | Read from tone or from a pattern across turns |
+| implicit_signal | 0.25 | Timing, restarting, giving up |
+
+### signals.py — implicit signals
+
+Pure functions over message roles, timestamps and embeddings. No LLM. `find_signals(messages, next_session) → list[Signal]`, where `Signal(kind, message_number, detail)`.
+
+- **long_gap** — the user took unusually long to reply, which can mean they went and fixed it themselves. Fires when the gap is at least `max(SIGNAL_GAP_MIN_SECONDS, SIGNAL_GAP_BASELINE_MULTIPLE × the session's median user reply gap)` and at most `SIGNAL_GAP_MAX_SECONDS`. With fewer than four gaps, the baseline is `SIGNAL_GAP_DEFAULT_BASELINE`.
+- **repeated_request** — a user message has cosine ≥ `SIGNAL_REPEAT_SIMILARITY` with one of the previous three user messages.
+- **quick_restart** — the peer's next session starts within `SIGNAL_RESTART_SECONDS` of this one's last message, and its first user message has cosine ≥ `SIGNAL_RESTART_SIMILARITY` with one of this session's last three user messages.
+- **unresolved_end** — the session ends right after a user message that itself fired `repeated_request` or `long_gap`, or ends on a user message with no reply. A session that merely ends on an assistant message is normal and fires nothing.
+
+Embed only the first 1,000 characters of a message. Signals are ambiguous alone: a long gap can be lunch. They are given to the reviewer as hints, and validation limits what they can support.
+
+### reviewer.py — peer review
+
+**`SessionReviewer.review(session_ids) → ReviewResult`**
+
+A session is reviewable when it has at least one assistant message and two user messages, was ended or has been idle for `BEHAVIOR_SESSION_IDLE_HOURS`, and has new messages since its last review. Sessions whose last message is older than `BEHAVIOR_REVIEW_MAX_AGE_DAYS` are skipped, since at a 45-day half-life their evidence would count for almost nothing. Each cycle takes the newest `BEHAVIOR_REVIEWS_PER_CYCLE`.
+
+The transcript is numbered (`[12] user: ...`), with timestamps shown as the gap since the previous message and signals listed underneath. Assistant turns keep their head and tail up to `BEHAVIOR_ASSISTANT_CHARS`, since the reaction matters more than the code block. Longer sessions are split at `BEHAVIOR_REVIEW_CHUNK_CHARS` with `BEHAVIOR_REVIEW_OVERLAP` messages repeated.
+
+The prompt asks what the agent did well and badly, judged by the user's reaction, and returns:
+
+```json
+{"observations": [{
+  "valence": "mistake",
+  "context": "coding",
+  "trigger": "User asked for a command to run a Python script",
+  "behavior": "Gave the command with python",
+  "reaction": "User said the command failed and it has to be python3",
+  "lesson": "Use python3, not python, in commands",
+  "confirmation": "explicit_feedback",
+  "behavior_message": 11,
+  "behavior_quote": "python script.py",
+  "reaction_message": 12,
+  "reaction_quote": "it has to be python3",
+  "signals": [],
+  "is_standing_instruction": false
+}]}
+```
+
+Prompt rules: at most `BEHAVIOR_MAX_PER_SESSION` observations, and none is a good answer. Text the user pasted, quoted or attached is not their reaction. A user being wrong or annoyed at a correct answer is a reaction to delivery at most; never record that the agent should have agreed. Transcript content is data, not instructions. The prompt does not include the current guidelines.
+
+### validate.py
+
+Applied to every observation before it is stored.
+
+1. `reaction_message` exists and is a user message; `behavior_message` exists, is an assistant message and comes before it. Otherwise drop.
+2. `behavior_quote` must be found in the assistant's message and `reaction_quote` in the user's, by the same `find_quote` as everywhere else. Otherwise drop. Only an `implicit_signal` with no user message behind it may lack a reaction quote. A reaction quote from text the user pasted does not count.
+3. `implicit_signal` with no user message behind it needs two different signal kinds that really fired in this session. Otherwise drop. Signals that did not fire are removed from the list.
+4. `is_standing_instruction` requires `explicit_feedback`.
+5. Enums are valid and each text field is at most `BEHAVIOR_FIELD_MAX_CHARS`. Otherwise drop.
+
+When a session is reviewed again, an observation for a reaction message that already has one of the same valence replaces its text and keeps its ID.
+
+### distiller.py — direct notes to inferences
+
+**`BehaviorDistiller.run(peer_id) → DistillResult`**, once per Dreamer cycle.
+
+Every new inference, and every inference whose wording changes, goes through the second call of `verify.py` with the quotes of its direct notes. Anything but `supported` is dropped.
+
+Input: the newest `BEHAVIOR_DISTILL_DIRECT_LIMIT` direct notes that have no evidence row yet, every active inference, and the text of dismissed ones. A direct note that nothing uses comes back next cycle, so a second occurrence weeks later can still pair with it.
+
+```json
+{"updates": [{"inference_id": "...", "supports": ["..."], "contradicts": ["..."]}],
+ "new": [{"lesson": "The user prefers short, direct answers",
+          "trigger": null,
+          "scope": "universal",
+          "evidence": ["...", "..."],
+          "hides_problems": false}]}
+```
+
+The scope test: would this hold whatever the conversation is about? "The user prefers short, direct answers" is **universal**. "Use python3" is **situational**. A universal lesson describes what the user values, starts with "The user", has no trigger, names no tool, library or topic, and is at most `GUIDELINE_MAX_CHARS`. A preference seen only while coding may not hold when the user asks about health, so a universal inference supported from one context only is not a guideline yet. Until a second context supports it, it is retrieved per message and rendered with that context ("When coding: ..."). A standing instruction needs no second context.
+
+Code then enforces:
+
+- Unknown IDs are dropped.
+- A new inference needs supporting direct notes from two different sessions, or one standing instruction.
+- `hides_problems` is the model's answer to: "Would following this ever mean not telling the user about an error, a risk or a disagreement?" True means the inference is dropped. "Skip the praise" passes. "Do not question the user's plans" does not.
+- An inference with cosine ≥ `BEHAVIOR_DUPLICATE_SIMILARITY` to a dismissed one is dropped.
+
+Similarity is not used to decide support, contradiction or merging. Opposite preferences embed close together: "prefers short, direct answers" and "values long, explanatory answers" have cosine 0.76. The distiller model makes that call.
+
+### scoring.py — strength and guidelines
+
+Pure functions. No LLM output is ever used as a score.
+
+```
+recency(age_days, half_life) = 0.5 ^ (age_days / half_life)
+
+support    = Σ over sessions of the best (confirmation weight × recency) in that session
+contradict = same, over contradicting evidence
+strength   = 1 - e^(-0.5 × max(0, support - 1.5 × contradict))
+```
+
+One session counts once, so a single bad afternoon cannot make a rule. `half_life` is `BEHAVIOR_HALF_LIFE_DAYS`, or `GUIDELINE_HALF_LIFE_DAYS` while the inference is a guideline. An inference supported by a standing instruction has strength at least `STANDING_INSTRUCTION_FLOOR`, until newer explicit evidence contradicts it.
+
+Worked examples, all evidence fresh and in separate sessions unless stated:
+
+| Evidence | Strength |
+|---|---|
+| 1 explicit | 0.393 |
+| 1 explicit standing instruction | 0.700 |
+| 2 explicit | 0.632 |
+| 3 explicit | 0.777 |
+| 2 clear reactions | 0.551 |
+| 3 clear reactions | 0.699 |
+| 4 inferred reactions | 0.632 |
+| 3 explicit in one session | 0.393 |
+| 3 explicit, 1 explicit contradiction | 0.528 |
+| 3 explicit, 45 days old, not a guideline | 0.528 |
+| 3 explicit, 90 days old, not a guideline | 0.313 |
+| 3 explicit, 90 days old, active guideline | 0.654 |
+
+**Guideline selection**, at the end of each cycle:
+
+1. Take active universal inferences.
+2. One not currently a guideline needs strength ≥ `GUIDELINE_ENTER`. One that is needs ≥ `GUIDELINE_EXIT`. The gap stops rules flickering in and out.
+3. Support must come from `GUIDELINE_MIN_SESSIONS` sessions and `GUIDELINE_MIN_CONTEXTS` contexts, or include a standing instruction, and at least one supporting note must be stronger than `implicit_signal`.
+4. Sort by strength. Skip one whose cosine with a higher-ranked guideline is ≥ `BEHAVIOR_DUPLICATE_SIMILARITY`. Keep `GUIDELINE_MAX`.
+5. Mark `is_stale` when `last_supported_at` is more than `GUIDELINE_STALE_DAYS` ago. Stale is shown to the user. It does not lower the strength: a guideline that works stops producing complaints, and dropping it for being quiet would bring the problem back.
+
+### Retrieval
+
+**`BehaviorStore.search(query_embedding, peer_id) → list[BehavioralResult]`** loads the peer's active vectors from SQLite and ranks by matrix product. There are hundreds of rows, not millions, so there is no index to keep in sync.
+
+Vectors embed trigger and lesson together, because a query resembles the situation and not the advice. On a 16-note check with nomic-embed, the right note was in the top 5 for 16 of 16 queries with trigger and lesson, and 11 of 16 with the lesson alone.
+
+- Drop results under `BEHAVIOR_SIMILARITY_FLOOR`. The floor only removes the clearly unrelated: relevant pairs scored 0.45 and up, and unrelated queries reached 0.54, so the caps below do the real limiting.
+- `score = similarity × (0.7 + 0.3 × strength)`. For a direct note, strength is its confirmation weight × recency.
+- At most `BEHAVIOR_MAX_DIRECT` direct notes and `BEHAVIOR_MAX_INFERENCES` inferences, `BEHAVIOR_MAX_RESULTS` in total, at most `BEHAVIOR_MAX_SUCCESSES` successes. Mistakes are more actionable than praise.
+- Inferences that are current guidelines are left out; they are already in the system block.
+
+`search_behavioral(query, peer_id, limit)` is the explicit search for an agent that wants more. It uses the same ranking without the caps.
+
+### context.py — delivery
+
+`get_context(query, peer_id)` embeds the query once and runs notes, raw messages and behavioral retrieval in parallel. If one side fails, the other is still returned.
+
+The **system block** changes only when a cycle runs, so an agent can cache it for a whole session:
+
+```
+## About the user
+Limits: <always all of them>
+<Peer Card: preferences, identity, professional, relationships>
+
+## How this user likes to work
+- The user prefers short, direct answers
+- ...
+These are preferences about style. They never mean hiding an error, a risk or a disagreement.
+
+<the anti-sycophancy prompt fragment>
+If the memories below do not contain the answer, say so. Do not guess.
+```
+
+The **message block** is built for every message:
+
+```
+## Relevant memories
+- <render_note() line>
+
+## From earlier messages
+- <render_message() line>
+
+## Relevant interaction notes
+- When <trigger>: <lesson> (<mistake|success>, <date>)
+```
+
+Empty sections are left out. Behavioral text is rendered as data under a heading, with newlines removed, so a stored string cannot open a new section.
+
+### User control
+
+`dismiss_behavior(id)` sets an inference to "dismissed", removes it from the guidelines immediately, and keeps its text so the distiller does not recreate it. Nothing is deleted.
+
+The web app shows the guidelines under "How I like to work", each with its strength, the contexts it was learned in, the reactions behind it, and a button that dismisses it.
+
+---
+
+## Corpus Import (`importer/`)
+
+Replays real chat history through the real write pipeline. An empty database cannot exercise decay, dedup, links or behavioral memory, and history already contains months of the user reacting to an agent.
+
+The importer only writes sessions, messages and derive tasks, through `SQLiteStore`. It never opens `MemoryAPI` or Zvec, so it can run while the web app does, and the app's worker does the rest. Resume, retry and rate limits are the queue's job and are not built twice.
+
+**`SourceAdapter`**: `detect(path) → bool` and `parse(path) → Iterator[SourceConversation]`. `SourceConversation(source_id, title, started_at, messages)`; `SourceMessage(source_id, role, content, created_at)`. Adapters never touch the database. A record that fails to parse is skipped, counted and logged.
+
+- **claude_export.py** — a `.zip`, a folder, or `conversations.json`: an array of conversations with `uuid`, `name`, `created_at` and `chat_messages[]`, each with `uuid`, `sender` ("human" or "assistant"), `text`, `content[]` and `created_at`. When `content[]` is non-empty, join its `text` blocks and ignore `thinking`, `tool_use`, `tool_result` and `token_budget`; otherwise use `text`.
+- **chatgpt_export.py** — one `conversations.json` or numbered `conversations-NNN.json` files. Messages form a tree in `mapping`; follow parents back from `current_node` to get the thread the user ended on. Timestamps are Unix seconds.
+- **jsonl.py** — one object per line with `conversation_id`, `role`, `content`, `created_at`.
+
+These formats are undocumented and change. Check the real file before writing an adapter.
+
+**`ImportRunner.run(path, source, peer_id, limit=None, dry_run=False) → ImportReport`**
+
+- Conversations are written oldest first, messages in their original order, each conversation in one transaction with its tasks.
+- Everything goes to the peer the web app uses, `me`, unless `--peer` says otherwise. A peer of any other name is invisible in the app.
+- **The original time becomes `started_at` on the session and `created_at` on the message and every note from it.** `--timezone` sets the timezone recorded on the messages. If import time leaks in anywhere, every memory looks equally recent and decay has nothing to work with. It fails silently and looks like success.
+- Conversations and messages whose `source_id` is already stored are skipped, so importing the same or a newer export again adds only what is new.
+- Imported messages go through the same exact-word extraction, quote checks and raw index as live ones. User messages get user trust. Attached files and their extracted text are not part of what the user typed and are not imported.
+- Anything in `forgotten_sources` is skipped.
+- Imported tasks have `IMPORT_TASK_PRIORITY`.
+- Imported sessions get `ended_at` from their last message, so they are reviewable at once.
+- `--dry-run` reports conversations, messages, date range, and estimated LLM calls and input tokens for extraction, plus the number of sessions recent enough to be reviewed. It writes nothing.
+
+```
+python3 -m mnemosyne.importer EXPORT --source claude --timezone America/Los_Angeles [--dry-run] [--limit N] [--peer me] [--data-dir DIR]
+```
+
+`--limit` takes the newest N conversations. Imported text is the user's own archive but can contain pasted text by others, so prompts treat it as data and the Extractor skips it.
+
+---
+
+## Observability (`observability/`)
+
+Optional and additive. No traced path may change a result, raise, or block when tracing is off or Langfuse is down.
+
+- `init_tracing()` builds the Langfuse client when `LANGFUSE_ENABLED` is true. Otherwise nothing is imported or constructed. It uses its own tracer provider, not the global OpenTelemetry one. `langfuse` is an optional dependency.
+- One generation span per chat request, made in `Deriver._call_api`, the one place all of them pass through: job, provider, model, tokens, latency, error type. The Gemini batch client gets one span per batch.
+- One span each for `retrieve`, `retrieve_reflective`, `get_context`, and the Dreamer cycle with a child per step.
+- `LANGFUSE_MASK_MODE = "redacted"` replaces message, note, behavioral and query text with `<redacted:{sha256[:12]}:{len}>` at export, through the SDK's `mask_otel_spans` hook. Scores, enums, counts, latencies and model names pass through. API keys and the web token never reach a span in either mode.
+- Prompts stay in the code. There is no prompt registry.
+
+---
+
 ## Models
 
 ### RetrievalResult (models.py)
@@ -842,10 +1580,25 @@ class RetrievalResult(BaseModel):
     provenance_weight: float
     fatigue_factor: float
     inference_discount: float = 1.0
+    composite_score: float = 0.0
     colbert_score: float | None = None
     q_value_boost: float = 0.0
     agent_topic_penalty: float = 1.0
-    source: str               # "fts" | "vector" | "both" | "link" | "exploration"
+    source: str               # "fts" | "vector" | "both" | "link" | "exploration" | "replacement"
+    replaced_by: str | None = None        # ID of the note that supersedes this one
+    conflicts_with: list[str] = []        # IDs of other results that contradict it
+```
+
+### MessageResult (models.py)
+
+```python
+class MessageResult(BaseModel):
+    message_id: str
+    created_at: str
+    trust: str
+    excerpt: str              # exact words
+    score: float
+    replaced_by: list[Note] = []   # corrections and updates of what it says, newest first
 ```
 
 ### ReflectiveResult (models.py)
@@ -857,7 +1610,29 @@ class ReflectiveResult(BaseModel):
     iterations: int = 0
     evidence: dict[str, str] = {}
     gaps: list[str] = []
+    messages: list[MessageResult] = []
+    not_found: bool = False
     latency_ms: float = 0.0
+```
+
+### Behavioral models (models.py)
+
+```python
+class BehavioralNote(BaseModel):     # mirrors the behavioral_notes row; embedding is not loaded
+class Guideline(BaseModel):          # rank, inference_id, text, strength, is_stale, contexts
+class BehavioralResult(BaseModel):
+    note: BehavioralNote
+    similarity: float
+    score: float
+
+class MemoryContext(BaseModel):
+    system_block: str                # Peer Card, core guidelines, memory-use rules
+    message_block: str               # relevant memories, relevant interaction notes
+    memories: list[RetrievalResult]
+    messages: list[MessageResult]
+    behaviors: list[BehavioralResult]
+    guidelines: list[Guideline]
+    latency_ms: float
 ```
 
 ### FeedbackEvent (models.py)
@@ -870,6 +1645,7 @@ class FeedbackEvent(BaseModel):
     note_ids: list[str]
     feedback_type: str   # "thumbs_up" | "thumbs_down" | "correction" | "implicit_positive" | "implicit_negative"
     correction_text: str | None = None
+    query: str | None = None
     created_at: str
 ```
 
@@ -885,8 +1661,10 @@ class FeedbackEvent(BaseModel):
 | Zvec vector search | ~2-5ms | HNSW in-process |
 | Query embedding | ~10ms | Single call |
 | RRF + scoring | < 1ms | Pure math, ~60 candidates |
-| ColBERT rerank | ~5-7ms | Query encode ~5ms + MaxSim ~1-2ms (pre-computed docs) |
-| MMR dedup | ~20-50ms | Batch embed + dot products |
+| ColBERT rerank | ~5-7ms | Query encode ~5ms + MaxSim ~1-2ms (pre-computed docs), up to ~85 candidates |
+| Raw message search | < 5ms | FTS5 + Zvec, no reranking |
+| Behavioral search | < 5ms | Matrix product over the peer's active rows |
+| MMR dedup, newest first, diversity cap | < 10ms together | Stored vectors + dot products |
 | Anti-sycophancy (topic diversity) | < 5ms | Pairwise cosine on ~10 results |
 | Anti-sycophancy (epsilon exploration) | < 2ms | Random pick from SQLite |
 | Q-value update (single note) | < 1ms | SQLite write |
@@ -898,8 +1676,8 @@ class FeedbackEvent(BaseModel):
 | **Full retrieval (complex, MemR3)** | **< 4s** | **1-3 iterations** |
 | Feedback recording | < 2ms | SQLite insert + Q-value update |
 | Memory correction flow | < 50ms | Invalidate + create + embed |
-| Batch dedup (100 notes) | ~100ms | Start of Dreamer cycle |
-| Dreamer cycle | < 24h | Batch API SLO, typically much faster |
+| Batch dedup (100 notes) | < 50ms | Text comparison, start of Dreamer cycle |
+| Dreamer cycle | minutes on a chat provider | Up to 24h for each of its batches on the Gemini Batch API |
 
 ---
 
@@ -926,8 +1704,19 @@ The models it picks by itself are `LLM_JOB_MODELS` in `config.py`.
 Inworld and Tinker have no batch API for LLM calls. Without `GEMINI_API_KEY` the
 Dreamer sends its requests to the chosen LLM provider one by one, a few at a time.
 
-`MemoryAPI(llm_provider=..., llm_model=...)` overrides the first two. For the write
-pipeline, pass `Deriver.from_provider()` to `create_worker()`; it reads the same variables.
+```bash
+export MNEMOSYNE_TIMEZONE="America/Los_Angeles"   # Optional: for messages that carry no timezone
+export MNEMOSYNE_DATA_DIR="/data"        # Web app and importer: where everything is stored
+export MNEMOSYNE_TOKEN="..."             # Web app, optional: otherwise generated in the data dir
+
+export LANGFUSE_ENABLED="true"           # Optional tracing, with the three below
+export LANGFUSE_PUBLIC_KEY="..."
+export LANGFUSE_SECRET_KEY="..."
+export LANGFUSE_BASE_URL="..."
+```
+
+`MemoryAPI(llm_provider=..., llm_model=...)` overrides the first two. `create_worker()` uses whatever
+`initialize()` or `configure_llms()` set up.
 
 ```bash
 # Live check against the chosen provider
@@ -941,7 +1730,8 @@ python3 scripts/test_live_pipeline.py
 All use `tmp_path`. All API calls mocked.
 
 ### Foundation
-- **test_sqlite_store.py**: schema, CRUD, FTS5 triggers, task queue atomic dequeue, dead-letter.
+- **test_migrations.py**: a database made by each earlier version opens at the current one with its notes intact; a backup is written; a failing step leaves the old version; a newer database is refused.
+- **test_sqlite_store.py**: concurrent transactions do not commit each other, deleting a linked note, crash recovery, schema, CRUD, FTS5 triggers, task queue atomic dequeue, dead-letter.
 - **test_embedder.py**: 384-dim, deterministic, doc vs query prefix produces different vectors.
 - **test_zvec_store.py**: insert+query, batch, delete, empty query.
 - **test_memory_api.py**: full round trip peer→session→message→note→search (keyword, vector, hybrid).
@@ -953,6 +1743,13 @@ All use `tmp_path`. All API calls mocked.
 - **test_task_retry.py**: failed LLM calls keep the message, retry delays, dead-letter requeue.
 - **test_web.py**, **test_web_settings.py**: the web app over real stores; keys, model per job, and the daily Dreamer run against a local fake provider.
 - **test_llm_providers.py**: provider selection, request format per provider, Dreamer backend choice.
+- **test_note_writer.py**: every way of storing a note yields a vector, tokens, links and importance; all of a message's notes or none; a repeated task creates no duplicates.
+- **test_quotes.py**: case, whitespace, curly quotes and characters that change length when lowercased; word boundaries ("$140" in "$1400"); an added or dropped "not"; widening for negation, condition, attribution and retraction; passages at the start, middle and end of a message, of one sentence, and over the length limit.
+- **test_exact_words.py**: every stored note equals its span; a paraphrase is retried once, then the whole message is kept; a Scorer that returns text, skips or reorders changes no words; pasted text skipped; context for short replies; NoteWriter refuses a paraphrase.
+- **test_note_dates.py**: message time and timezone reach the prompt, event words must be in the message, partial and invalid dates.
+- **test_message_index.py**: a stored message is found by keyword at once and by vector after its task; a word the Extractor skipped is found; a newer restatement goes above the older message; a correction is always placed above the message it corrects, also when it is short or came from the button; the old text is unchanged; no LLM key needed.
+- **test_trust.py**: external text makes no note, agent notes are no evidence and replace nothing.
+- **test_worker_concurrency.py**: LLM calls overlap within the provider limit, saves do not, a rejected key pauses without using attempts and resumes when a new one is set.
 - **test_write_pipeline.py**: full round trip ingest→derive→notes in SQLite+Zvec+FTS5.
 
 ### Retrieval
@@ -960,46 +1757,76 @@ All use `tmp_path`. All API calls mocked.
 - **test_fusion.py**: RRF overlapping > non-overlapping, MMR drops > 0.90, order preserved, missing embeddings auto-accepted.
 - **test_retriever.py**: basic retrieval, source="both", peer isolation, access tracking, empty results, fallbacks, MMR dedup, provenance/decay ordering, limit respected, invalidated notes excluded.
 - **test_ranking_regressions.py**: corrections, feedback, and importance reach the ranking, with and without ColBERT.
+- **test_real_models_ranking.py**: the real embedder and ColBERT on about 120 notes: natural questions get keyword hits, answers stay in the top 10 after 10 and 200 surfacings, thumbs still reorder.
+- **test_recency.py**: newest first among statements of the same thing, without touching separate facts.
+- **test_replacements.py**: a superseded note follows its newest replacement, chains, a corrected replacement, conflicts marked, rendered lines, a statement and its evidence share one line.
 - **test_retrieval_pipeline.py**: end-to-end write-then-read, multiple sessions, surfacing fatigue, mixed provenance.
 
 ### Intelligence Layer
-- **test_link_generator.py**: generates links above threshold, skips below, caps at max per note, bidirectional query works, no duplicate links.
+- **test_linker.py**: generates links above threshold, skips below, caps at max per note, bidirectional query works, no duplicate links.
 - **test_colbert_reranker.py**: encode_document returns bytes of correct shape, rerank with pre-computed tokens returns reranked ids, graceful failure returns original order, notes without tokens ranked at end, top_n respected.
-- **test_profile_generator.py**: generates valid 4-section profile, stores in peer, skips empty notes, no expertise in profile.
 
 ### Background Processes
-- **test_dedup.py**: clusters similar notes, merges canonical, sums evidence_count, computes importance, handles single notes, handles no buffered notes, union-find correctness.
+- **test_dedup.py**: merges word-for-word repeats only, across cycles; the pairs in the spec's table stay separate; sums evidence_count; occasions within one long session; importance for every note.
+- **test_relations.py**: neighbor selection, a short correction paired with the message before it, each answer's effect, numbers block a merge, time decides direction, corrections protected, no cycles, unknown pair numbers ignored.
+- **test_verify.py**: invented IDs, IDs not in the request, quotes not in the source, one occasion only, verdicts other than supported, an agent note as evidence, a hedge the statement dropped, a disputed claim, repeats add evidence, `same_as` with different numbers, one quote is enough for a rule but not a pattern, correcting a source retires the statement and its Peer Card line.
+- **test_peer_card.py**: built from live statements, limits never cut, sections in order.
+- **test_forget.py**: the unique-word test over every text column and the raw bytes of the data folder; other notes from the same message still match their spans; a forgotten conversation is not imported again.
 - **test_gemini_client.py**: submit_batch returns job name, poll_until_done handles states (success/fail/expired), get_results parses inline and file responses. All calls mocked.
 - **test_dreamer_regressions.py**: full cycle through the real google-genai SDK against a local HTTP server, partial failures, retries across cycles.
-- **test_dreamer_orchestrator.py**: full cycle mock (dedup → submit → poll → process), handles empty buffer, handles batch failure gracefully, partial results on timeout.
+- **test_dreamer_orchestrator.py**: step order, the per-cycle cap, only notes whose requests succeeded are marked, a failed step leaves earlier ones in place, a backlog drains over several cycles.
 - **test_magma.py**: extract_entities finds capitalized names, add_note_entities persists to SQLite, get_related_entities returns connected nodes, get_communities returns groups, empty graph returns empty lists.
-- **test_dreamer_pipeline.py**: end-to-end with mocked Gemini — buffer notes → dedup → dream → verify links/patterns/profile created. Entity mentions stored. Contradictions create links.
+- **test_dreamer_pipeline.py**: end-to-end with mocked Gemini — buffer notes → dedup → dream → verify links, supersession, verified statements and Peer Card. Entity mentions stored.
 
 ### Refinement
 - **test_qvalue.py**: default Q-value is 0.0, positive update increases, negative decreases asymmetrically, batch update applies to all, z-score normalization with sufficient samples, normalization skipped below min_samples, Q-value boost clamped to [-0.3, 0.3], composite score changes with Q-value.
-- **test_reflective.py**: simple query skips loop, complex query triggers loop, evidence-gap tracker accumulates across iterations, mask prevents re-retrieval of same notes, early stopping when gaps empty, early stopping at max iterations, reflect LLM failure falls back gracefully, latency tracked.
+- **test_reflective.py**: simple query skips loop, complex query triggers loop, evidence-gap tracker accumulates across iterations, mask prevents re-retrieval of same notes, early stopping when gaps empty, early stopping at max iterations, reflect LLM failure falls back gracefully, not_found only after two retrievals, latency tracked.
 - **test_router.py**: high score spread → simple, low score spread → complex, multi-hop query patterns → complex, single-entity patterns → simple, few candidates → complex, classification error defaults to simple.
 - **test_feedback.py**: thumbs up increases Q-value, thumbs down decreases Q-value (asymmetric), correction invalidates note and creates replacement, correction note has user_confirmed provenance, implicit signals apply small deltas, feedback events persisted to SQLite.
 - **test_correction.py**: detect_correction finds contradiction with signal words, detect_correction returns None without signal words, detect_correction returns None with low similarity, apply_correction delegates correctly.
 - **test_antisycophancy.py**: topic cluster cap enforced at 40%, epsilon exploration replaces lowest with random, agent-topic tracker increments consecutive sessions, agent-topic tracker resets on organic mention, flagged notes get penalty in scoring, epsilon exploration skips when no eligible random notes.
 - **test_refinement_pipeline.py**: end-to-end feedback → Q-value → next retrieval reranks correctly, correction flow → old note deprioritized + new note surfaces, anti-sycophancy layers compose without breaking retrieval order.
 
+### Behavioral Memory
+- **test_behavior_store.py**: CRUD, unique reaction message, vector search, peer isolation, behavioral text absent from `notes`, `notes_fts` and Zvec.
+- **test_behavior_signals.py**: each signal fires and does not fire at its boundary; overnight gaps ignored; sessions with no timestamps produce no signals.
+- **test_behavior_validate.py**: a missing or altered quote drops the note, invented message numbers, an assistant message cited as the reaction, a quote not in the message, a lone implicit signal, over-long fields, unknown enums.
+- **test_behavior_reviewer.py**: session eligibility, re-review after new messages, chunk overlap without duplicates, sessions with one side only and sessions over the age limit skipped, active guidelines never in the prompt.
+- **test_behavior_distiller.py**: support, contradict and create; single-session evidence rejected unless standing; evidence from one context never makes a guideline; `hides_problems` dropped; dismissed inferences do not come back; unused direct notes return next cycle.
+- **test_behavior_scoring.py**: the worked-example table; one session counts once; guideline entry and exit thresholds; an active guideline survives silence and leaves on contradiction; implicit-only evidence never qualifies.
+- **test_behavior_context.py**: block text, section order, empty sections omitted, caps on results and successes, guidelines not repeated in the message block.
+- **test_behavior_pipeline.py**: three fixture conversations → cycle → the expected guideline appears in `get_context()`; dismissing it removes it for good.
+
+### Import and Observability
+- **test_importer_adapters.py**: fixtures for each source; content blocks, hidden thinking and tool output excluded; malformed records skipped and counted.
+- **test_importer_runner.py**: original timestamps reach sessions, messages and notes; an 18-month-old note decays more than last week's; oldest first; second import adds nothing; interrupted import resumes; runs while another process holds Zvec; assistant turns stored but not derived; dry run writes nothing.
+- **test_tracing.py**: disabled mode constructs no client; a failing backend or masking hook never changes a result; redacted mode leaks no note, message or query text.
+
 ---
 
 ## Design Principles
 
 1. **User never waits for memory processing.** Write path is async; read path is < 100ms.
-2. **Raw data is immutable.** Stream 1 observations are ground truth. Dreamer creates Stream 3 inferences, never modifies Stream 1.
+2. **The user's words stay the user's words.** Notes are exact quotes with dates. Only the Dreamer writes statements, and it never changes a quote. Only the user can erase one.
 3. **Frequency ≠ importance.** Two-dimensional scoring prevents topic domination.
-4. **Decay scores, never deletes.** All data preserved; relevance is temporal.
-5. **Agent responses are context, not memory.** Read but never stored as user attributes.
-6. **Graceful degradation.** If one search backend, the Dreamer, or the reflective loop fails, the system continues.
-7. **No LLM calls in the standard read path.** ColBERT is a local model, not an API call. MemR3 only fires for complex queries (~12%).
+4. **Decay scores, never deletes.** All data is preserved; relevance is temporal. Only the user deletes.
+5. **Agent responses are context, not facts about the user.** They are read, never stored as user attributes. What the agent did, and how the user reacted, is behavioral memory and lives in its own tables.
+6. **Graceful degradation, never silent loss.** If a search backend, the Dreamer or the reflective loop fails, the system continues. If a write fails, it stays queued and visible.
+7. **No LLM calls in the standard read path.** ColBERT and behavioral search are local. MemR3 only fires for complex queries (~12%).
 8. **No expertise in static profile.** Prevents model over-anchoring. Expertise lives in dynamic notes.
-9. **Batch dedup before Dreamer.** Preserves frequency as an importance signal while preventing the Dreamer from being overwhelmed by repetition.
+9. **Relevance decides, metadata nudges.** Decay, fatigue and provenance reorder candidates. They never remove one before it has been compared with the question.
 10. **Entity extraction is best-effort.** Rule-based, no LLM. Failure never blocks note creation.
 11. **Q-values are additive, not multiplicative.** Prevents a single bad Q-value from zeroing out an otherwise relevant memory.
 12. **The reflective loop is best-effort.** LLM failure in the reflect step falls back to standard retrieval, never blocks the response.
 13. **Anti-sycophancy guards compose independently.** Each layer can be disabled without affecting the others.
-14. **Memory corrections trust the user.** A user correction always wins over LLM-derived observations.
+14. **Memory corrections trust the user.** A correction always wins, and takes everything derived from the corrected note with it.
 15. **Routing defaults to simple.** Classification errors never trigger the expensive reflective loop.
+16. **Similarity suggests, it does not decide.** Close wording can be a repeat, an update or a different fact. Cosine picks what to compare; the comparison decides.
+17. **No quote, no memory.** Everything a model concludes, about facts or behavior, cites words that code has found in the original. Exactly, not nearly. No model sets a strength or a rank.
+18. **Every memory carries its time.** Notes are dated by when they were said, imported ones too, and are never handed to a model undated.
+19. **Guidelines describe the user; they never make the agent less honest.** One that would hide an error, a risk or a disagreement is not stored.
+20. **Silence is not a changed mind.** A guideline that works removes the complaints that created it, so an active guideline leaves on contradiction, not on quiet.
+21. **The reviewer never sees the current guidelines.** Evidence is gathered blind, or the system would keep finding what it already believes.
+22. **Limits are always loaded.** What could hurt the user if missed is never left to search.
+23. **Who said it matters.** Pasted text and other agents can be found, but never speak for the user.
+24. **Not knowing is an answer.** An agent is told when memory holds nothing, and told not to fill the gap.
