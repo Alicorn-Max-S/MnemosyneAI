@@ -232,6 +232,7 @@ DEFAULT_TIMEZONE = "UTC"
 TASK_DERIVE = "derive"                      # LLM splits the message into facts
 TASK_DERIVE_VERBATIM = "derive_verbatim"    # message stored as one note, no LLM
 TASK_INDEX_MESSAGE = "index_message"        # raw message search, no LLM
+TASK_INDEX_NOTES = "index_notes"            # vectors, tokens, links and entities that notes lack, no LLM
 
 # Exact quotes
 QUOTE_RETRIES = 1                     # times the Extractor is told which quote failed
@@ -240,6 +241,9 @@ PASSAGE_MIN_SENTENCES = 2
 PASSAGE_MAX_CHARS = 800
 MESSAGE_CHUNK_CHARS = 1_000           # raw messages are indexed in pieces of whole sentences
 RAW_MESSAGE_RESULTS = 3
+CORRECTED_MIN_WORDS = 3               # a shorter corrected note is found in too many messages
+FOLLOW_UP_WINDOW = 3                  # user messages after a found one that may take it back
+FOLLOW_UP_OPENINGS = ("no,", "actually", "i meant", ...)  # the full list is in config.py
 WHEN_VECTOR_SUFFIX = "#when"
 
 DERIVE_MAX_ATTEMPTS = 6
@@ -543,14 +547,14 @@ A `supersedes` link counts only while its source note is not invalidated.
 | To version | Change |
 |---|---|
 | 2 | Rebuild `notes_fts` with the porter tokenizer. Undo merges made by similarity alone: clear `canonical_note_id`, reset `evidence_count` to 1, and return those notes to dedup and the Dreamer. Invalidate the copies of a corrected note that were merged with it and have its exact wording. Add the columns that older version 1 databases lack |
-| 3 | The new `notes` columns for exact words, context, trust and time; `messages.trust`; `messages_fts` and `message_chunks`, with an index task for every stored user message. Set the source span of notes whose text is in their message. One whose text is not was rewritten by the old Extractor: invalidate it and queue its message again |
+| 3 | The new `notes` columns for exact words, context, trust and time; `messages.trust`; `messages_fts` and `message_chunks`, with an index task for every stored user message, and for notes that have a "when it matters" line or no source message. Set the source span of notes whose text is in their message, and date them by it. A note whose text is not there was rewritten by the old Extractor: queue its message again, unless one of the message's notes is invalidated. The rewritten note stays until the task saves the exact words and is invalidated in that same transaction, because a server without a key may not run the task for a long time |
 | 4 | `notes.statement_kind` and `notes.card_section`. Invalidate old inferences, which were saved without evidence, return every note to the Dreamer, and clear `peers.static_profile` |
 | 5 | `source` and `source_id` on sessions and messages with their indexes, and `forgotten_sources` |
 | 6 | The four behavioral tables |
 
 Backups hold everything the database held, so one older than `MIGRATION_BACKUP_DAYS` is deleted at startup.
 
-**messages_fts** — FTS5 over `messages.content`, same tokenizer, with sync triggers. Only messages with `role = "user"` are indexed. A message is searchable by keyword the moment it is stored, before any model has seen it.
+**messages_fts** — FTS5 over `messages.content`, same tokenizer, with sync triggers. Only messages with `role = "user"` are indexed. It reads from the view `user_messages`, so that a rebuild never indexes assistant messages. A message is searchable by keyword the moment it is stored, before any model has seen it.
 
 **message_chunks** — `id` (`{message_id}:{n}`), `message_id`, `peer_id`, `start`, `end`. Pieces of whole sentences up to `MESSAGE_CHUNK_CHARS`, with their vectors in a second Zvec collection under the same IDs. The text is read from the message and never copied.
 
@@ -653,6 +657,8 @@ Behavioral rows never enter `notes`, `notes_fts`, `links`, `colbert_tokens` or Z
 **Transactions.** All coroutines share one connection, so a commit in one can commit another's half-finished work. Every write goes through `transaction()`, an async context manager that holds one lock, commits on success and rolls back on an exception. Calls nested inside it join the outer transaction.
 
 - `create_notes(peer_id, items)` → insert all of a message's notes, or none.
+- `replace_rewritten(note_ids)` → invalidate notes in a model's wording once the exact words are saved. Unlike `invalidate_note()` it does not take merged copies along: they may hold another message's exact words, and return to dedup and the Dreamer.
+- `get_unindexed_note_ids()`, `get_unindexed_message_ids()` → live notes without a vector, and user messages without chunks, that no waiting task covers. `MemoryAPI.initialize()` queues them.
 - `delete_note(note_id)` → first `retire_dependents()`, because the links it follows go next. Copies merged into the note return to dedup and the Dreamer. Also deletes its links, ColBERT tokens and entity mentions, and clears references to it in `canonical_note_id`, `invalidated_by` and `correction_of`. `MemoryAPI.delete_note()` removes its vectors as well. This removes a note. Erasing what the user said is `forget()`.
 - `recover_tasks()` → tasks left in "processing" by a crash go back to "pending", or to "dead_letter" if their attempts are used up. Called by `MemoryAPI.initialize()` once Zvec is open, because the lock proves that no other worker is running.
 
@@ -731,8 +737,8 @@ Already implemented. See source files for details.
 
 1. **intake.py**: `ingest_message()` writes to SQLite + enqueues a "derive" and an "index_message" task for user messages. Assistant messages stored but not derived. < 5ms. The task payload holds the message time and timezone. In the payload only, a message over `EXTRACT_MAX_CHARS` and a preceding turn over `CONTEXT_TURN_MAX_CHARS` keep their head and tail; the stored message is complete.
 2. **deriver.py**: `Deriver.extract()` → exact quotes from the user message, with dates. `Deriver.score()` → labels for each quote: emotional_weight, provenance, durability, keywords, tags, and the "when it matters" line. Both call the configured LLM provider (httpx, not openai SDK). Retry 3x with 1/2/4s backoff plus jitter, honouring `Retry-After`. A failed or unusable reply raises `DeriverError`; only an explicit empty `notes` list means "no facts".
-3. **handlers.py**: `handle_derive()` makes both LLM calls before it writes anything, then hands the quotes to `NoteWriter`. If the message already has notes, an earlier attempt was cut off after saving them, so it skips the LLM and only finishes their indexing.
-4. **worker.py**: polls task queue, dispatches to handlers, manages retries/dead-letter. A failed derive task waits `TASK_RETRY_DELAYS` between its `DERIVE_MAX_ATTEMPTS` (6, about 7 hours in all), then becomes `dead_letter`. `MemoryAPI.requeue_failed_messages()` puts those back in the queue.
+3. **handlers.py**: `handle_derive()` makes both LLM calls before it writes anything, then hands the quotes to `NoteWriter`. If the message already has notes, an earlier attempt was cut off after saving them, so it skips the LLM and only finishes their indexing. A task that extracts a message again carries `earlier_note_ids`. If any of those notes was corrected or deleted, at the start or by the time of the save, the redo is dropped and the message keeps the notes it has. Notes already in exact words are kept and not doubled.
+4. **worker.py**: polls task queue, dispatches to handlers, manages retries/dead-letter. A failed derive task waits `TASK_RETRY_DELAYS` between its `DERIVE_MAX_ATTEMPTS` (6, about 7 hours in all), then becomes `dead_letter`. `MemoryAPI.requeue_failed_messages()` puts those back in the queue, along with failed verbatim and index tasks.
 
 ### Exact words (extraction)
 
@@ -759,11 +765,11 @@ In a message over `EXTRACT_MAX_CHARS` the models see only its head and tail. Quo
 
 ### message_index.py — raw messages
 
-`index_message` tasks split a user message into chunks and store their vectors. They need no LLM, so they run without a key and during a pause. Assistant messages are stored but not indexed: what the agent said is not a memory of the user.
+`index_message` tasks split a user message into chunks and store their vectors. They need no LLM, so they run without a key and during a pause. Assistant messages are stored but not indexed: what the agent said is not a memory of the user. External text is indexed and makes no note.
 
 ### note_writer.py
 
-`NoteWriter.save(peer_id, items, *, session_id=None, source_message_id=None, created_at=None) → list[Note]` is the only way a note is stored. `handle_derive`, `add_note`, `record_correction` and the Dreamer's statements all use it, so every note gets its vectors, ColBERT tokens, semantic links, entities and an importance above zero. SQLite comes first and must succeed. Each later step is best-effort and logged. `index(notes)` repeats only those later steps and creates no duplicates. A lock lets one save run at a time. For an observation with a source message it checks that `content` equals the source span and refuses the note otherwise, so no caller can store a paraphrase as the user's words.
+`NoteWriter.save(peer_id, items, *, session_id=None, source_message_id=None, created_at=None) → list[Note]` is the only way a note is stored. `handle_derive`, `add_note`, `record_correction` and the Dreamer's statements all use it, so every note gets its vectors, ColBERT tokens, semantic links, entities and an importance above zero. SQLite comes first and must succeed. Each later step is best-effort and logged. `store()` is the SQLite half and may run inside a caller's transaction. `index(notes)` is the rest: it may be repeated, creates no duplicates, and holds a lock so that one runs at a time. `save()` does both. For an observation with a source message it checks that `content` equals the source span and refuses the note otherwise, so no caller can store a paraphrase as the user's words.
 
 ColBERT tokens cover the text and the "when it matters" line, encoded separately and stored one after the other. In a small hand-written test of ten requests that need something mentioned once ("help me plan dinner" and a note about shrimp), the right note reached the top 10 for 6 with the text alone, 7 or 8 with a second vector, and 8 to 10 with the line in the ColBERT tokens as well. Direct questions were unaffected.
 
@@ -853,7 +859,8 @@ Metadata never removes a candidate before ColBERT has compared it with the quest
 **Newest first, and a correction always comes along.** Messages are shown exactly as written. Nothing is cut from them, including what turned out wrong.
 
 - Among messages this search found, a newer one that says the same thing (cosine ≥ `RECENCY_SIMILARITY_THRESHOLD`) goes above the older one, as with notes.
-- When a message holds the words of an invalidated or superseded note, the replacing note is placed directly above it and the message is marked: `(corrected on 2026-06-10)` or `(replaced on 2026-06-10)`. The replacement does not use up one of the `RAW_MESSAGE_RESULTS`.
+- When a message holds the words of an invalidated or superseded note, the replacing note is placed directly above it and the message is marked: `(corrected on 2026-06-10)` or `(replaced on 2026-06-10)`. The replacement does not use up one of the `RAW_MESSAGE_RESULTS`. In a message the note did not come from, the words count only if there are at least `CORRECTED_MIN_WORDS` of them and the message is older than the correction.
+- When no replacement is known, the first of the next `FOLLOW_UP_WINDOW` user messages in that session that opens like a correction ("no, it's $1400") is placed directly above, labelled "You said afterwards". This is a guess, so it marks and hides nothing.
 
 The second rule is needed because search has no sense of time. In a ten-pair test, the original message ranked above a full restatement for 7 of 10 questions, which the first rule turns around. It ranked above a short correction ("no, it's $1400") for 10 of 10, where the first rule helps none, because the two messages are not alike enough. And a correction made with the web app's button is a note, not a message, so this search would never find it.
 
@@ -1529,7 +1536,7 @@ The importer only writes sessions, messages and derive tasks, through `SQLiteSto
 
 **`SourceAdapter`**: `detect(path) → bool` and `parse(path) → Iterator[SourceConversation]`. `SourceConversation(source_id, title, started_at, messages)`; `SourceMessage(source_id, role, content, created_at)`. Adapters never touch the database. A record that fails to parse is skipped, counted and logged.
 
-- **claude_export.py** — a `.zip`, a folder, or `conversations.json`: an array of conversations with `uuid`, `name`, `created_at` and `chat_messages[]`, each with `uuid`, `sender` ("human" or "assistant"), `text`, `content[]` and `created_at`. When `content[]` is non-empty, join its `text` blocks and ignore `thinking`, `tool_use`, `tool_result` and `token_budget`; otherwise use `text`.
+- **claude_export.py** — a `.zip`, a folder, or `conversations.json`: an array of conversations with `uuid`, `name`, `created_at` and `chat_messages[]`, each with `uuid`, `sender` ("human" or "assistant"), `text`, `content[]` and `created_at`. When `content[]` is non-empty, join its `text` blocks and ignore every other type, among them `thinking`, `tool_use`, `tool_result`, `token_budget`, `voice_note` and `injected_prompt_block`, which sits in human messages but was not typed by the user; otherwise use `text`. Messages form a tree through `parent_message_uuid`, because an edit or a retry starts a new branch. Import only the final version: follow the parents back from the latest message.
 - **chatgpt_export.py** — one `conversations.json` or numbered `conversations-NNN.json` files. Messages form a tree in `mapping`; follow parents back from `current_node` to get the thread the user ended on. Timestamps are Unix seconds.
 - **jsonl.py** — one object per line with `conversation_id`, `role`, `content`, `created_at`.
 
@@ -1597,8 +1604,10 @@ class MessageResult(BaseModel):
     created_at: str
     trust: str
     excerpt: str              # exact words
+    is_excerpt: bool = False  # the message is longer than the excerpt
     score: float
     replaced_by: list[Note] = []   # corrections and updates of what it says, newest first
+    followed_by: MessageResult | None = None   # else a later message that opens like a correction
 ```
 
 ### ReflectiveResult (models.py)
