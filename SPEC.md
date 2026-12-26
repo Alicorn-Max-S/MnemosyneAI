@@ -176,6 +176,7 @@ LLM_DEFAULT_PROVIDER = PROVIDER_NOUSRESEARCH
 LLM_PROVIDER_ENV = "MNEMOSYNE_LLM_PROVIDER"
 LLM_MODEL_ENV = "MNEMOSYNE_LLM_MODEL"
 LLM_REASONING_EFFORT_ENV = "MNEMOSYNE_LLM_REASONING_EFFORT"
+LLM_MAX_CONCURRENCY_ENV = "MNEMOSYNE_LLM_MAX_CONCURRENCY"
 DREAMER_PROVIDER_ENV = "MNEMOSYNE_DREAMER_PROVIDER"
 DREAMER_MODEL_ENV = "MNEMOSYNE_DREAMER_MODEL"
 
@@ -2030,14 +2031,15 @@ export TINKER_API_KEY="your-key"         #   required for the Deriver and MemR3 
 export NOUSRESEARCH_API_KEY="your-key"
 export MNEMOSYNE_LLM_MODEL="..."         # Optional: another model on that provider
 export MNEMOSYNE_LLM_REASONING_EFFORT="none"  # Optional: sent as reasoning_effort
+export MNEMOSYNE_LLM_MAX_CONCURRENCY="4"      # Optional: requests at once, for every provider. Paid accounts allow more than the presets
 
 export GEMINI_API_KEY="your-key"         # Optional: runs the Dreamer on Gemini's half-price Batch API
 export MNEMOSYNE_DREAMER_PROVIDER="gemini"    # Optional: gemini | inworld | tinker | nousresearch
 export MNEMOSYNE_DREAMER_MODEL="..."     # Optional: another model for the Dreamer
 ```
 
-The web app ignores these variables, except that a provider's key may still come from
-its variable. It keeps keys and one model per job in `llm_settings.json` in the data dir
+The web app ignores these variables, except for `MNEMOSYNE_LLM_MAX_CONCURRENCY`, and a
+provider's key may still come from its variable. It keeps keys and one model per job in `llm_settings.json` in the data dir
 (mode 0600), edited in the Settings tab and passed on with `MemoryAPI.configure_llms()`.
 The models it picks by itself are `LLM_JOB_MODELS` in `config.py`.
 So a run with the variables alone does not test what the app does: Inworld's preset is

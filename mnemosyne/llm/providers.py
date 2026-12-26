@@ -6,6 +6,7 @@ how many requests may be in flight at once; those differences live in
 :class:`LLMProvider` so callers never branch on a provider's name.
 """
 
+import logging
 import os
 from dataclasses import dataclass, field, replace
 
@@ -14,6 +15,7 @@ from mnemosyne.config import (
     INWORLD_MAX_CONCURRENCY,
     INWORLD_MODEL,
     LLM_DEFAULT_PROVIDER,
+    LLM_MAX_CONCURRENCY_ENV,
     LLM_MODEL_ENV,
     LLM_PROVIDER_ENV,
     LLM_REASONING_EFFORT_ENV,
@@ -29,6 +31,8 @@ from mnemosyne.config import (
     TINKER_REASONING_EFFORT,
     TINKER_REASONING_SUBSTITUTES,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class LLMConfigError(ValueError):
@@ -135,7 +139,21 @@ def get_provider(
         extra_body.pop("reasoning_effort", None)
     if reasoning_effort:
         extra_body["reasoning_effort"] = reasoning_effort
-    return replace(provider, model=model or provider.model, extra_body=extra_body)
+    return replace(
+        provider, model=model or provider.model, extra_body=extra_body,
+        max_concurrency=_max_concurrency(provider.max_concurrency),
+    )
+
+
+def _max_concurrency(preset: int) -> int:
+    """Return how many requests may run at once. Accounts of one provider differ in that."""
+    given = os.environ.get(LLM_MAX_CONCURRENCY_ENV, "").strip()
+    if not given:
+        return preset
+    if given.isdecimal() and int(given) > 0:
+        return int(given)
+    logger.warning("%s is no number above 0, using %d", LLM_MAX_CONCURRENCY_ENV, preset)
+    return preset
 
 
 def provider_from_env(

@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from mnemosyne.api.memory_api import MemoryAPI
+from mnemosyne.config import INWORLD_MAX_CONCURRENCY, LLM_JOB_MODELS
 from mnemosyne.dreamer import ChatBatchClient, GeminiClient, create_dreamer_backend
 from mnemosyne.dreamer.task_builder import build_verify_requests
 from mnemosyne.llm import LLMConfigError, get_provider, provider_from_env
@@ -19,6 +20,7 @@ from tests.fakes import FakeEmbedder
 
 _ENV = [
     "MNEMOSYNE_LLM_PROVIDER", "MNEMOSYNE_LLM_MODEL", "MNEMOSYNE_LLM_REASONING_EFFORT",
+    "MNEMOSYNE_LLM_MAX_CONCURRENCY",
     "MNEMOSYNE_DREAMER_PROVIDER", "MNEMOSYNE_DREAMER_MODEL",
     "NOUSRESEARCH_API_KEY", "INWORLD_API_KEY", "TINKER_API_KEY", "GEMINI_API_KEY",
 ]
@@ -72,6 +74,17 @@ class TestSelection:
         monkeypatch.setenv("MNEMOSYNE_LLM_MODEL", "other")
         monkeypatch.setenv("MNEMOSYNE_LLM_REASONING_EFFORT", "low")
         assert provider_from_env("tinker").extra_body == {"reasoning_effort": "low"}
+
+    @pytest.mark.parametrize("given, expected", [
+        ("", INWORLD_MAX_CONCURRENCY), (" 5 ", 5),
+        ("0", INWORLD_MAX_CONCURRENCY), ("many", INWORLD_MAX_CONCURRENCY),
+    ])
+    def test_requests_at_once_depend_on_the_account(self, monkeypatch, given, expected):
+        monkeypatch.setenv("MNEMOSYNE_LLM_MAX_CONCURRENCY", given)
+        assert get_provider("inworld").max_concurrency == expected
+        settings = LLMSettings(keys={"inworld": "key"})
+        for job in LLM_JOB_MODELS:
+            assert settings.resolve(job)[0].max_concurrency == expected
 
 
 class TestRequests:
