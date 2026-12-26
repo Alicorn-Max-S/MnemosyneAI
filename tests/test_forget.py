@@ -852,6 +852,9 @@ async def _reactions(world: World) -> dict[str, str]:
             "INSERT INTO session_reviews (session_id, peer_id, message_count) VALUES (?, ?, 7)",
             (chat, world.peer_id),
         )
+        await world.db.connection.execute(
+            "INSERT INTO review_failures VALUES (?, 1, '2026-06-02T00:00:00.000Z')", (chat,)
+        )
     return ids
 
 
@@ -902,7 +905,8 @@ async def test_a_conversation_takes_all_its_reactions_with_it(api, world):
     await world.forget(session_id=ids["chat"])
     left = {elsewhere[n] for n in ("tied", "by word", "other", "both", "alone", "opposed")}
     assert _behaviors(api) == left | {ids["opposed"]}
-    assert _query(api, "SELECT session_id FROM session_reviews") == [(elsewhere["chat"],)]
+    for table in ("session_reviews", "review_failures"):
+        assert _query(api, f"SELECT session_id FROM {table}") == [(elsewhere["chat"],)]
 
 
 async def test_a_reaction_seen_since_the_preview_needs_a_new_one(api, world):

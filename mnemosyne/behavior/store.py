@@ -16,6 +16,7 @@ from mnemosyne.config import (
     BEHAVIOR_MAX_INFERENCES,
     BEHAVIOR_MAX_RESULTS,
     BEHAVIOR_MAX_SUCCESSES,
+    BEHAVIOR_RETRY_DAYS,
     BEHAVIOR_REVIEW_MAX_AGE_DAYS,
     BEHAVIOR_SESSION_IDLE_HOURS,
     BEHAVIOR_SIMILARITY_FLOOR,
@@ -90,30 +91,34 @@ class BehaviorStore:
         """Initialize with the store that owns the connection."""
         self._db = db
 
-    async def sessions_to_review(self, peer_id: str) -> list[str]:
+    async def sessions_to_review(self, peer_id: str, due_only: bool = False) -> list[str]:
         """Return the conversations that wait for a review, the latest first.
 
         They have at least one answer and two user messages, messages that no review has
         seen, and are over: ended, or silent for BEHAVIOR_SESSION_IDLE_HOURS. Those older
         than BEHAVIOR_REVIEW_MAX_AGE_DAYS are left out, and those with something forgotten.
+        With `due_only` also those whose review failed not long ago.
         """
         now = datetime.now(UTC)
         cursor = await self._db.connection.execute(
             """SELECT s.id FROM sessions AS s
                JOIN messages AS m ON m.session_id = s.id
                LEFT JOIN session_reviews AS r ON r.session_id = s.id
+               LEFT JOIN review_failures AS f ON f.session_id = s.id
                WHERE s.peer_id = ?
                GROUP BY s.id
                HAVING SUM(m.role = 'assistant') >= 1 AND SUM(m.role = 'user') >= 2
                   AND COUNT(*) > COALESCE(r.message_count, 0)
                   AND MAX(m.created_at) >= ?
                   AND (s.ended_at >= MAX(m.created_at) OR MAX(m.created_at) <= ?)
+                  AND (NOT ? OR f.retry_at IS NULL OR f.retry_at <= ?)
                   AND """ + _NOTHING_FORGOTTEN + """
                ORDER BY MAX(m.created_at) DESC, s.id DESC""",
             (
                 peer_id,
                 to_timestamp(now - timedelta(days=BEHAVIOR_REVIEW_MAX_AGE_DAYS)),
                 to_timestamp(now - timedelta(hours=BEHAVIOR_SESSION_IDLE_HOURS)),
+                due_only, to_timestamp(now),
                 FORGOTTEN_CHAR,
             ),
         )
@@ -135,6 +140,27 @@ class BehaviorStore:
             session, messages, frozenset(stored[reviewed:]), reviewed,
             following and following.started_at, following and await self._first_message(following),
         )
+
+    async def record_failures(self, session_ids: Collection[str]) -> None:
+        """Let conversations wait before their next review, twice as long each time.
+
+        One that no model can answer for would else be paid for every day. It is never given
+        up, since the provider may have been down, but until it is too old to be reviewed
+        that is eight tries at most.
+        """
+        now = datetime.now(UTC)
+        async with self._db.transaction():
+            for session_id in session_ids:
+                cursor = await self._db.connection.execute(
+                    "SELECT attempts FROM review_failures WHERE session_id = ?", (session_id,)
+                )
+                row = await cursor.fetchone()
+                attempts = 1 if row is None else row["attempts"] + 1
+                wait = timedelta(days=BEHAVIOR_RETRY_DAYS * 2 ** (attempts - 1))
+                await self._db.connection.execute(
+                    """INSERT OR REPLACE INTO review_failures (session_id, attempts, retry_at)
+                       VALUES (?, ?, ?)""", (session_id, attempts, to_timestamp(now + wait)),
+                )
 
     async def _reviewed(self, session_id: str) -> int:
         """Return how many messages the last review of a conversation had seen."""
@@ -221,6 +247,7 @@ class BehaviorStore:
                        reviewed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')""",
                 (session.id, session.peer_id, len(review.messages)),
             )
+            await db.execute("DELETE FROM review_failures WHERE session_id = ?", (session.id,))
         return True
 
     async def list_notes(

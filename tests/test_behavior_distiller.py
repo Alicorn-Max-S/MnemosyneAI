@@ -337,7 +337,7 @@ async def test_it_waits_while_many_conversations_can_still_be_reviewed(
     async def _waiting(peer_id):
         return waiting
 
-    monkeypatch.setattr(orchestrator._reviewer, "waiting", _waiting)
+    monkeypatch.setattr(orchestrator._reviewer, "due", _waiting)
     monkeypatch.setattr("mnemosyne.dreamer.orchestrator.BEHAVIOR_REVIEWS_PER_CYCLE", 20)
 
     async def _no_review(*args):

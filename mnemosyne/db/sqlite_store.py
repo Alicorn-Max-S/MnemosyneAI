@@ -458,6 +458,15 @@ class SQLiteStore:
                 PRIMARY KEY (peer_id, rank)
             );
 
+            -- Conversations whose review failed, so that they are not paid for every day.
+            -- Without a foreign key: a program that does not know this table can still
+            -- delete a session. It holds nothing the user said.
+            CREATE TABLE IF NOT EXISTS review_failures (
+                session_id TEXT PRIMARY KEY,
+                attempts INTEGER NOT NULL,
+                retry_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS session_reviews (
                 session_id TEXT PRIMARY KEY REFERENCES sessions(id),
                 peer_id TEXT NOT NULL REFERENCES peers(id),

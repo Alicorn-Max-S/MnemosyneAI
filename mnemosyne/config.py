@@ -143,6 +143,7 @@ BEHAVIOR_CONTEXTS = ["coding", "research", "writing", "school", "planning", "per
 BEHAVIOR_SESSION_IDLE_HOURS = 6       # a session is reviewable after this much silence
 BEHAVIOR_REVIEW_MAX_AGE_DAYS = 180    # for the cost, and older ones are about older models
 BEHAVIOR_REVIEWS_PER_CYCLE = 20
+BEHAVIOR_RETRY_DAYS = 1               # after a failed review; doubles with each further one
 BEHAVIOR_REVIEW_CHUNK_CHARS = 80_000
 BEHAVIOR_REVIEW_OVERLAP = 6           # messages repeated between chunks, and before new ones
 BEHAVIOR_ASSISTANT_CHARS = 8_000      # of an answer: cut out, what the user means cannot be quoted

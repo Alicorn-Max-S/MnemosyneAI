@@ -103,6 +103,14 @@ class SessionReviewer:
         """Return the conversations that wait for a review, the latest first."""
         return await self._store.sessions_to_review(peer_id)
 
+    async def due(self, peer_id: str) -> list[str]:
+        """Return those that wait, without the ones whose review failed not long ago."""
+        return await self._store.sessions_to_review(peer_id, due_only=True)
+
+    async def put_off(self, session_ids: Sequence[str]) -> None:
+        """Try these again later, because their review failed."""
+        await self._store.record_failures(session_ids)
+
     async def review(self, session_ids: Sequence[str], send: Send, check: Send) -> ReviewResult:
         """Review conversations, and store what was seen in them.
 

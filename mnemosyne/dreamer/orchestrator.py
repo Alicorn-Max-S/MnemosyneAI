@@ -182,13 +182,16 @@ class DreamerOrchestrator:
         """Review the latest conversations that wait. Never raises.
 
         If the batch fails as a whole, all that wait count as failed. The next ones would
-        fail as well, and there can be hundreds.
+        fail as well, and there can be hundreds. A conversation whose review failed is put
+        off, unless the provider refused the account: that says nothing about it.
         """
         waiting: list[str] = []
+        chosen: list[str] = []
         try:
             waiting = await self._reviewer.waiting(peer_id)
             result.sessions_waiting = len(waiting)
-            chosen = [i for i in waiting if i not in skipped][:BEHAVIOR_REVIEWS_PER_CYCLE]
+            due = await self._reviewer.due(peer_id)
+            chosen = [i for i in due if i not in skipped][:BEHAVIOR_REVIEWS_PER_CYCLE]
             # An account that was just refused is refused again.
             if not chosen or result.stopped_status is not None:
                 return
@@ -206,9 +209,16 @@ class DreamerOrchestrator:
             result.behaviors_dropped = len(reviews.dropped)
             result.failed_session_ids = reviews.failed_session_ids
             result.sessions_waiting = len(await self._reviewer.waiting(peer_id))
+            to_put_off = reviews.failed_session_ids
         except Exception:
             logger.warning("Reviewing conversations failed", exc_info=True)
             result.failed_session_ids = waiting
+            to_put_off = chosen
+        if to_put_off and result.stopped_status is None:
+            try:
+                await self._reviewer.put_off(to_put_off)
+            except Exception:
+                logger.warning("Could not put off failed reviews", exc_info=True)
 
     async def _distill(self, peer_id: str, skipped: set[str], result: CycleResult) -> None:
         """Find out what the user's reactions say, and choose the guidelines. Never raises.
@@ -224,7 +234,7 @@ class DreamerOrchestrator:
             result.behaviors_waiting = len(waiting)
             to_try = [i for i in waiting if i not in skipped]
             still_to_review = [
-                i for i in await self._reviewer.waiting(peer_id)
+                i for i in await self._reviewer.due(peer_id)
                 if i not in skipped and i not in result.failed_session_ids
             ]
             is_early = (

@@ -338,6 +338,58 @@ async def test_a_failed_review_changes_nothing_about_the_notes(world):
     assert len(result.failed_session_ids) == result.sessions_waiting == 22  # also the unsent ones
 
 
+async def _days_pass(world: World, days: float) -> None:
+    """Let the time until the next try shrink."""
+    async with world.db.transaction():
+        await world.db.connection.execute(
+            "UPDATE review_failures SET retry_at = strftime('%Y-%m-%dT%H:%M:%fZ', retry_at, ?)",
+            (f"-{days} days",),
+        )
+
+
+async def test_a_conversation_that_always_fails_is_tried_less_and_less(world):
+    session_id = await world.talk()
+    dreamer = _Dreamer(lambda p: {"observations": "none"})
+    orchestrator = _orchestrator(world, dreamer)
+    days_tried = []
+    for day in range(40):
+        before = len(dreamer.batches)
+        result = await orchestrator.run_cycle(world.peer_id)
+        if len(dreamer.batches) > before:
+            days_tried.append(day)
+            assert result.failed_session_ids == [session_id]
+        assert result.sessions_waiting == 1  # it still waits, and is counted
+        await _days_pass(world, 1)
+    assert days_tried == [0, 1, 3, 7, 15, 31]
+
+
+async def test_a_second_look_that_always_fails_is_put_off_as_well(world, monkeypatch):
+    await world.talk()
+    monkeypatch.setattr("tests.fakes.all_hold", lambda payload: {"checks": []})
+    dreamer = _Dreamer()
+    orchestrator = _orchestrator(world, dreamer)
+    await orchestrator.run_cycle(world.peer_id)
+    sent = len(dreamer.batches)
+    await orchestrator.run_cycle(world.peer_id)
+    assert (sent, len(dreamer.batches)) == (2, 2)
+
+    monkeypatch.undo()
+    await _days_pass(world, 1)
+    assert (await orchestrator.run_cycle(world.peer_id)).sessions_reviewed == 1
+    rows = await world.db.connection.execute("SELECT * FROM review_failures")
+    assert await rows.fetchall() == []
+
+
+async def test_one_put_off_does_not_hold_up_the_others(world):
+    bad = await world.talk()
+    await world.reviewer.put_off([bad])
+    good = await world.talk(age=timedelta(days=3))
+    result = await _orchestrator(world, _Dreamer()).run_cycle(world.peer_id)
+    assert (result.sessions_reviewed, result.sessions_waiting) == (1, 1)
+    assert await world.reviewer.waiting(world.peer_id) == [bad] and good != bad
+    assert await world.reviewer.due(world.peer_id) == []
+
+
 async def test_an_error_of_the_reviewer_is_none_of_the_cycle(world, monkeypatch):
     session_id = await world.talk()
 
@@ -356,6 +408,7 @@ async def test_a_refused_account_stops_the_run_and_is_not_asked_again(world):
     dreamer.refusal = Refusal(402, "inworld", "no credits")
     result = await _orchestrator(world, dreamer).run_cycle(world.peer_id)
     assert (result.stopped_status, result.failed_session_ids != []) == (402, True)
+    assert await world.reviewer.due(world.peer_id) != []  # no fault of the conversation
 
     # Refused while it still worked on the notes: no review is sent.
     await world.db.create_note(world.peer_id, "I live in Berlin", is_buffered=False)

@@ -21,7 +21,9 @@ SAYS_MORE = "lesson_says_more"
 MISSES_THE_POINT = "misses_the_point"
 ONLY_THIS_CASE = "only_this_case"
 
-_IS = {"mistake": "objects", "success": "praises"}
+# What the user can have done for a note to hold. Saying how they like it is worth as much
+# as a complaint.
+_IS = {"mistake": ("objects", "states"), "success": ("praises", "states")}
 
 
 def shown_text(message: Message) -> str:
@@ -105,7 +107,7 @@ def recheck(
 
 def _refusal(item: Observation, answer: dict) -> str | None:
     """Return the rule by which a note goes, or None."""
-    if answer.get("is") != _IS[item.valence]:
+    if answer.get("is") not in _IS[item.valence]:
         return NO_REACTION
     if answer.get("whose") != "agent":
         return NOT_THE_AGENTS_DOING

@@ -663,6 +663,9 @@ class Forgetter:
             await db.execute(
                 "DELETE FROM session_reviews WHERE session_id = ?", (plan.session.id,)
             )
+            await db.execute(
+                "DELETE FROM review_failures WHERE session_id = ?", (plan.session.id,)
+            )
 
     async def _erase_messages(self, plan: _Plan) -> None:
         """Overwrite or delete the messages, with their chunks, tasks and conversation."""

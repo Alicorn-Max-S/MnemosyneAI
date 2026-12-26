@@ -74,7 +74,9 @@ def test_what_goes(answer, rule):
 
 def test_what_stays_is_unchanged():
     assert look(note()) == ([note()], [])
+    assert look(note(), **{"is": "states"}) == ([note()], [])  # how they like it, no complaint
     praise = note(valence="success")
+    assert look(praise, **{"is": "states"}) == ([praise], [])
     assert look(praise, **{"is": "praises"}) == ([praise], [])
     assert look(praise)[0] == []
 
