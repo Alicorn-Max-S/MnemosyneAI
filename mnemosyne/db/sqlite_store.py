@@ -574,15 +574,24 @@ class SQLiteStore:
         peer_id: str,
         metadata: dict | None = None,
         created_at: str | None = None,
+        source: str | None = None,
+        source_id: str | None = None,
     ) -> Session:
-        """Create a new session, which began at `created_at`, by default now."""
+        """Create a new session, which began at `created_at`, by default now.
+
+        `source` and `source_id` say which conversation of an export it is.
+        """
         session_id = generate_id()
         meta_json = json.dumps(metadata or {})
         async with self.transaction():
             await self._db.execute(
-                """INSERT INTO sessions (id, peer_id, metadata, started_at)
-                   VALUES (?, ?, ?, COALESCE(?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))""",
-                (session_id, peer_id, meta_json, created_at and to_timestamp(created_at)),
+                """INSERT INTO sessions (id, peer_id, metadata, source, source_id, started_at)
+                   VALUES (?, ?, ?, ?, ?,
+                           COALESCE(?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))""",
+                (
+                    session_id, peer_id, meta_json, source, source_id,
+                    created_at and to_timestamp(created_at),
+                ),
             )
         return await self.get_session(session_id)
 
@@ -597,15 +606,15 @@ class SQLiteStore:
         return Session.from_row(dict(row))
 
     async def end_session(
-        self, session_id: str, summary: str | None = None
+        self, session_id: str, summary: str | None = None, ended_at: str | None = None
     ) -> Session | None:
-        """End a session by setting ended_at."""
+        """End a session, at `ended_at` or now."""
         async with self.transaction():
             await self._db.execute(
                 """UPDATE sessions
                    SET ended_at = ?, summary = ?
                    WHERE id = ?""",
-                (_utcnow(), summary, session_id),
+                (to_timestamp(ended_at) if ended_at else _utcnow(), summary, session_id),
             )
         return await self.get_session(session_id)
 
@@ -618,7 +627,35 @@ class SQLiteStore:
         rows = await cursor.fetchall()
         return [Session.from_row(dict(r)) for r in rows]
 
+    async def find_imported(self, peer_id: str, source: str, source_id: str) -> Session | None:
+        """Get the session that a conversation of an export was stored as."""
+        cursor = await self._db.execute(
+            "SELECT * FROM sessions WHERE peer_id = ? AND source = ? AND source_id = ?",
+            (peer_id, source, source_id),
+        )
+        row = await cursor.fetchone()
+        return Session.from_row(dict(row)) if row is not None else None
+
+    async def is_forgotten(self, peer_id: str, source: str, source_id: str) -> bool:
+        """Whether the user had this conversation of an export forgotten."""
+        cursor = await self._db.execute(
+            """SELECT 1 FROM forgotten_sources
+               WHERE peer_id = ? AND source = ? AND source_id = ?""",
+            (peer_id, source, source_id),
+        )
+        return await cursor.fetchone() is not None
+
     # ── Messages ────────────────────────────────────────────────────
+
+    async def get_imported_ids(self, peer_id: str, source: str, ids: list[str]) -> set[str]:
+        """Return which messages of an export are stored already."""
+        placeholders = ", ".join("?" for _ in ids)
+        cursor = await self._db.execute(
+            f"""SELECT source_id FROM messages
+                WHERE peer_id = ? AND source = ? AND source_id IN ({placeholders})""",
+            [peer_id, source, *ids],
+        )
+        return {row["source_id"] for row in await cursor.fetchall()}
 
     async def add_message(
         self,
@@ -629,6 +666,8 @@ class SQLiteStore:
         metadata: dict | None = None,
         created_at: str | None = None,
         trust: str | None = None,
+        source: str | None = None,
+        source_id: str | None = None,
     ) -> Message:
         """Add a message to a session.
 
@@ -642,12 +681,13 @@ class SQLiteStore:
         async with self.transaction():
             await self._db.execute(
                 """INSERT INTO messages
-                   (id, session_id, peer_id, role, content, metadata, trust, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?,
+                   (id, session_id, peer_id, role, content, metadata, trust, source,
+                    source_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
                            COALESCE(?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))""",
                 (
                     msg_id, session_id, peer_id, role, content, meta_json, trust,
-                    created_at and to_timestamp(created_at),
+                    source, source_id, created_at and to_timestamp(created_at),
                 ),
             )
         return await self.get_message(msg_id)

@@ -1,14 +1,19 @@
 """Search index over raw messages, so that nothing the Extractor skips is lost."""
 
+from __future__ import annotations
+
 import asyncio
 import logging
+from typing import TYPE_CHECKING
 
 from mnemosyne.config import MESSAGE_CHUNK_CHARS
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import Message, TaskItem
 from mnemosyne.utils.text import hide_forgotten, is_forgotten, split_sentences
-from mnemosyne.vectors.embedder import Embedder
-from mnemosyne.vectors.zvec_store import ZvecStore
+
+if TYPE_CHECKING:  # the importer reads this module, and Zvec belongs to the app's process
+    from mnemosyne.vectors.embedder import Embedder
+    from mnemosyne.vectors.zvec_store import ZvecStore
 
 logger = logging.getLogger(__name__)
 

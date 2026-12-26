@@ -33,12 +33,16 @@ async def ingest_message(
     created_at: str | None = None,
     timezone: str | None = None,
     trust: str | None = None,
+    priority: int = 0,
+    source: str | None = None,
+    source_id: str | None = None,
 ) -> str:
     """Store a message and, for a user message, the tasks that process it.
 
     Both are saved together, so a stored message never misses its tasks. External
     text is searchable but never becomes a note. `derive=False` makes no notes
-    either. With `verbatim` the message becomes one note without an LLM.
+    either. With `verbatim` the message becomes one note without an LLM. The importer sets
+    a lower `priority`, and `source` and `source_id` to know the message again.
 
     Returns the message ID.
     """
@@ -46,7 +50,7 @@ async def ingest_message(
         message = await db.add_message(
             session_id, peer_id, role, content,
             metadata={"timezone": timezone} if timezone else None,
-            created_at=created_at, trust=trust,
+            created_at=created_at, trust=trust, source=source, source_id=source_id,
         )
         if role == "user":
             if derive and message.trust != TRUST_EXTERNAL:
@@ -69,11 +73,13 @@ async def ingest_message(
                             for m in preceding if m.id != message.id
                         ],
                     },
+                    priority=priority,
                     max_attempts=DERIVE_MAX_ATTEMPTS,
                 )
             await db.enqueue_task(
                 TASK_INDEX_MESSAGE,
                 payload={"message_id": message.id},
+                priority=priority,
                 max_attempts=_INDEX_MAX_ATTEMPTS,
             )
     logger.info("Ingested message %s (role=%s)", message.id, role)

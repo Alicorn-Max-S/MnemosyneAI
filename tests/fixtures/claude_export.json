@@ -1,0 +1,389 @@
+[
+ {
+  "uuid": "conv-lighthouse",
+  "name": "Lighthouse holiday",
+  "summary": "SUMMARY-BY-A-MODEL",
+  "created_at": "2025-06-20T09:00:00.123456Z",
+  "updated_at": "2025-06-20T09:00:00.123456Z",
+  "account": {
+   "uuid": "acc"
+  },
+  "chat_messages": [
+   {
+    "uuid": "l1",
+    "text": "I collect model lighthouses",
+    "content": [
+     {
+      "type": "injected_prompt_block",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "prompt": "INJECTED",
+      "injection_source": "style",
+      "initial_turn_only": true,
+      "skip_on_truncated_continuation": false
+     },
+     {
+      "type": "text",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "text": "I collect model lighthouses",
+      "citations": []
+     }
+    ],
+    "sender": "human",
+    "created_at": "2025-06-20T09:00:00.123456Z",
+    "updated_at": "2025-06-20T09:00:00.123456Z",
+    "attachments": [],
+    "files": [],
+    "parent_message_uuid": "00000000-0000-4000-8000-000000000000"
+   },
+   {
+    "uuid": "l2",
+    "text": "How many do you have?\n```\nThis block is not supported\n```\nI found a shop.",
+    "content": [
+     {
+      "type": "thinking",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "thinking": "HIDDEN-THINKING",
+      "summaries": [],
+      "hidden": false
+     },
+     {
+      "type": "text",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "text": "How many do you have?",
+      "citations": []
+     },
+     {
+      "type": "tool_use",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "name": "search",
+      "input": {
+       "q": "TOOL-INPUT"
+      }
+     },
+     {
+      "type": "tool_result",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "name": "search",
+      "content": [
+       {
+        "type": "text",
+        "text": "TOOL-RESULT"
+       }
+      ],
+      "is_error": false
+     },
+     {
+      "type": "token_budget",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "remaining": null
+     },
+     {
+      "type": "voice_note",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "title": "v",
+      "text": "VOICE-NOTE"
+     },
+     {
+      "type": "text",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "text": "I found a shop.",
+      "citations": []
+     }
+    ],
+    "sender": "assistant",
+    "created_at": "2025-06-20T09:00:09.500000Z",
+    "updated_at": "2025-06-20T09:00:09.500000Z",
+    "attachments": [],
+    "files": [],
+    "parent_message_uuid": "l1"
+   },
+   {
+    "uuid": "l3-old",
+    "text": "I have eleven of them",
+    "content": [
+     {
+      "type": "text",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "text": "I have eleven of them",
+      "citations": []
+     }
+    ],
+    "sender": "human",
+    "created_at": "2025-06-20T09:01:00.000000Z",
+    "updated_at": "2025-06-20T09:01:00.000000Z",
+    "attachments": [],
+    "files": [],
+    "parent_message_uuid": "l2"
+   },
+   {
+    "uuid": "l4-old",
+    "text": "Eleven is a lot.",
+    "content": [
+     {
+      "type": "text",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "text": "Eleven is a lot.",
+      "citations": []
+     }
+    ],
+    "sender": "assistant",
+    "created_at": "2025-06-20T09:01:05.000000Z",
+    "updated_at": "2025-06-20T09:01:05.000000Z",
+    "attachments": [],
+    "files": [],
+    "parent_message_uuid": "l3-old"
+   },
+   {
+    "uuid": "l3",
+    "text": "I have twelve of them",
+    "content": [
+     {
+      "type": "text",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "text": "I have twelve of them",
+      "citations": []
+     }
+    ],
+    "sender": "human",
+    "created_at": "2025-06-20T09:02:00.000000Z",
+    "updated_at": "2025-06-20T09:02:00.000000Z",
+    "attachments": [
+     {
+      "file_name": "list.txt",
+      "file_size": 9,
+      "file_type": "txt",
+      "extracted_content": "ATTACHED-TEXT"
+     }
+    ],
+    "files": [
+     {
+      "file_uuid": "f",
+      "file_name": "FILE-NAME"
+     }
+    ],
+    "parent_message_uuid": "l2"
+   },
+   {
+    "uuid": "l4",
+    "text": "Twelve is a lot.",
+    "content": [
+     {
+      "type": "text",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "text": "Twelve is a lot.",
+      "citations": []
+     }
+    ],
+    "sender": "assistant",
+    "created_at": "2025-06-20T09:02:05.000000Z",
+    "updated_at": "2025-06-20T09:02:05.000000Z",
+    "attachments": [],
+    "files": [],
+    "parent_message_uuid": "l3"
+   }
+  ]
+ },
+ {
+  "uuid": "conv-files",
+  "name": "Only files",
+  "summary": "SUMMARY-BY-A-MODEL",
+  "created_at": "2025-08-01T10:00:00.000000Z",
+  "updated_at": "2025-08-01T10:00:00.000000Z",
+  "account": {
+   "uuid": "acc"
+  },
+  "chat_messages": [
+   {
+    "uuid": "f1",
+    "text": "TEXT-FIELD-NOT-USED",
+    "content": [
+     {
+      "type": "image",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "source": null,
+      "file_uuid": "f"
+     },
+     {
+      "type": "document",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "file_uuid": "g",
+      "title": "DOCUMENT"
+     }
+    ],
+    "sender": "human",
+    "created_at": "2025-08-01T10:00:00.000000Z",
+    "updated_at": "2025-08-01T10:00:00.000000Z",
+    "attachments": [],
+    "files": [],
+    "parent_message_uuid": "00000000-0000-4000-8000-000000000000"
+   },
+   {
+    "uuid": "f2",
+    "text": "A nice picture.",
+    "content": [
+     {
+      "type": "text",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "text": "A nice picture.",
+      "citations": []
+     }
+    ],
+    "sender": "assistant",
+    "created_at": "2025-08-01T10:00:05.000000Z",
+    "updated_at": "2025-08-01T10:00:05.000000Z",
+    "attachments": [],
+    "files": [],
+    "parent_message_uuid": "f1"
+   }
+  ]
+ },
+ {
+  "uuid": "conv-old-format",
+  "name": "",
+  "summary": "SUMMARY-BY-A-MODEL",
+  "created_at": "2025-09-01T10:00:00.000000Z",
+  "updated_at": "2025-09-01T10:00:00.000000Z",
+  "account": {
+   "uuid": "acc"
+  },
+  "chat_messages": [
+   {
+    "uuid": "o1",
+    "text": "I play the bassoon",
+    "content": [],
+    "sender": "human",
+    "created_at": "2025-09-01T10:00:00.000000Z",
+    "updated_at": "2025-09-01T10:00:00.000000Z",
+    "attachments": [],
+    "files": [],
+    "parent_message_uuid": null
+   },
+   {
+    "uuid": "o2",
+    "text": "",
+    "content": [],
+    "sender": "assistant",
+    "created_at": "2025-09-01T10:00:05.000000Z",
+    "updated_at": "2025-09-01T10:00:05.000000Z",
+    "attachments": [],
+    "files": [],
+    "parent_message_uuid": "o1"
+   }
+  ]
+ },
+ {
+  "uuid": "conv-empty",
+  "name": "",
+  "summary": "SUMMARY-BY-A-MODEL",
+  "created_at": "2025-10-01T10:00:00.000000Z",
+  "updated_at": "2025-10-01T10:00:00.000000Z",
+  "account": {
+   "uuid": "acc"
+  },
+  "chat_messages": []
+ },
+ {
+  "uuid": "conv-without-a-time",
+  "name": "broken",
+  "chat_messages": []
+ },
+ {
+  "uuid": "conv-bad-message",
+  "name": "Tea",
+  "summary": "SUMMARY-BY-A-MODEL",
+  "created_at": "2026-12-20T10:00:00.000000Z",
+  "updated_at": "2026-12-20T10:00:00.000000Z",
+  "account": {
+   "uuid": "acc"
+  },
+  "chat_messages": [
+   {
+    "uuid": "b0",
+    "text": "SYSTEM",
+    "content": [
+     {
+      "type": "text",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "text": "SYSTEM",
+      "citations": []
+     }
+    ],
+    "sender": "system",
+    "created_at": "2026-12-20T09:59:00.000000Z",
+    "updated_at": "2026-12-20T09:59:00.000000Z",
+    "attachments": [],
+    "files": [],
+    "parent_message_uuid": "00000000-0000-4000-8000-000000000000"
+   },
+   {
+    "uuid": "b-broken",
+    "sender": "human",
+    "content": [
+     {
+      "type": "text",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "text": "NO-TIME",
+      "citations": []
+     }
+    ],
+    "parent_message_uuid": "00000000-0000-4000-8000-000000000000"
+   },
+   {
+    "uuid": "b1",
+    "text": "I only drink green tea",
+    "content": [
+     {
+      "type": "text",
+      "start_timestamp": null,
+      "stop_timestamp": null,
+      "flags": null,
+      "text": "I only drink green tea",
+      "citations": []
+     }
+    ],
+    "sender": "human",
+    "created_at": "2026-12-20T10:00:00.000000Z",
+    "updated_at": "2026-12-20T10:00:00.000000Z",
+    "attachments": [],
+    "files": [],
+    "parent_message_uuid": "00000000-0000-4000-8000-000000000000"
+   }
+  ]
+ }
+]

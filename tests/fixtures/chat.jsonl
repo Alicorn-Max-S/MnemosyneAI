@@ -1,0 +1,7 @@
+{"conversation_id": "a", "title": "Bread", "role": "user", "content": "I bake rye bread", "created_at": "2025-07-01T12:00:00+02:00"}
+not json
+{"conversation_id": "a", "role": "user", "content": "NO-TIME"}
+{"conversation_id": "b", "id": "own-id", "role": "user", "content": "I juggle", "created_at": 1750410000}
+
+{"conversation_id": "a", "role": "assistant", "content": "With seeds?", "created_at": "2025-07-01T10:00:09Z"}
+{"conversation_id": "a", "role": "tool", "content": "TOOL", "created_at": "2025-07-01T10:00:10Z"}

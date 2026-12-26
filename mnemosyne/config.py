@@ -128,6 +128,13 @@ TASK_INDEX_NOTES = "index_notes"            # vectors, tokens, links of stored n
 BACKFILL_PRIORITY = -1                # work on old data waits for new messages
 INDEX_NOTES_BATCH = 20                # notes per index_notes task
 
+# Import
+IMPORT_SOURCES = ["claude", "chatgpt", "jsonl"]
+IMPORT_TASK_PRIORITY = -1             # live messages always go first
+
+# Behavioral memory. The rest comes with it; the import's dry run already needs this one.
+BEHAVIOR_REVIEW_MAX_AGE_DAYS = 180    # older reactions would have decayed to almost nothing
+
 # Forgetting. The mark takes the place of every character, so that the positions of other
 # notes stay right. Not "█": people paste progress bars, but nobody types this one.
 FORGOTTEN_CHAR = "␡"

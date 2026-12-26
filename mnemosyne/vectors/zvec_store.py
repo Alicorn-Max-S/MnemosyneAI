@@ -17,7 +17,11 @@ _MAX_WRITE_BATCH = 1024  # Zvec raises above this
 
 
 class ZvecStore:
-    """Manages one Zvec collection of embeddings."""
+    """Manages one Zvec collection of embeddings.
+
+    Searches run side by side, and every write runs alone. Zvec 0.9.0 locks up for good
+    when a collection is searched from several threads while it is written or optimized.
+    """
 
     def __init__(
         self,
@@ -28,8 +32,8 @@ class ZvecStore:
         """Open or create a collection in data_dir, by default the one for notes."""
         self._path = os.path.join(data_dir, directory)
         self._gate = threading.Condition()
-        self._users = 0
-        self._is_replacing = False
+        self._readers = 0
+        self._is_writing = False
         self._settle_folders()
         self._schema = zvec.CollectionSchema(
             name=name,
@@ -43,16 +47,33 @@ class ZvecStore:
             logger.info("Created new Zvec collection at %s", self._path)
 
     @contextmanager
-    def _open(self) -> Iterator[zvec.Collection]:
-        """Lend the collection to one call. While rebuild() replaces it, calls wait."""
+    def _reading(self) -> Iterator[zvec.Collection]:
+        """Lend the collection to a call that only reads. Waits while another writes."""
         with self._gate:
-            self._gate.wait_for(lambda: not self._is_replacing)
-            self._users += 1
+            self._gate.wait_for(lambda: not self._is_writing)
+            self._readers += 1
         try:
             yield self._collection
         finally:
             with self._gate:
-                self._users -= 1
+                self._readers -= 1
+                self._gate.notify_all()
+
+    @contextmanager
+    def _writing(self) -> Iterator[zvec.Collection]:
+        """Lend the collection to a call that changes it, once nobody else uses it.
+
+        Whoever wants to read from then on waits, so that searches cannot hold it up.
+        """
+        with self._gate:
+            self._gate.wait_for(lambda: not self._is_writing)
+            self._is_writing = True
+            self._gate.wait_for(lambda: self._readers == 0)
+        try:
+            yield self._collection
+        finally:
+            with self._gate:
+                self._is_writing = False
                 self._gate.notify_all()
 
     def _settle_folders(self) -> None:
@@ -74,20 +95,16 @@ class ZvecStore:
         about 1.5 s for 20,000 vectors. Searches and writes wait for that long.
         """
         fresh, old = f"{self._path}.new", f"{self._path}.old"
-        with self._gate:
-            self._gate.wait_for(lambda: not self._is_replacing)
-            self._is_replacing = True
-            self._gate.wait_for(lambda: self._users == 0)
-        try:
+        with self._writing() as current:
             ids = list(keep)
-            stored = self._collection.fetch(ids) if ids else {}
+            stored = current.fetch(ids) if ids else {}
             shutil.rmtree(fresh, ignore_errors=True)
             collection = zvec.create_and_open(path=fresh, schema=self._schema)
             try:
                 _write(collection, [(i, doc.vector("embedding")) for i, doc in stored.items()])
             finally:
                 collection.close()
-            self._collection.close()
+            current.close()
             try:
                 os.rename(self._path, old)
                 os.rename(fresh, self._path)
@@ -95,14 +112,11 @@ class ZvecStore:
                 self._settle_folders()
                 self._collection = zvec.open(path=self._path)
             logger.info("Rebuilt %s with %d vectors", self._path, len(stored))
-        finally:
-            with self._gate:
-                self._is_replacing = False
-                self._gate.notify_all()
 
     def close(self) -> None:
         """Release the folder, so that it can be opened again at once."""
-        self._collection.close()
+        with self._writing() as collection:
+            collection.close()
 
     def insert(self, note_id: str, embedding: list[float]) -> None:
         """Store one embedding, replacing an older one with this ID."""
@@ -116,7 +130,7 @@ class ZvecStore:
                 document and raises nothing itself.
         """
         try:
-            with self._open() as collection:
+            with self._writing() as collection:
                 _write(collection, items)
             logger.debug("Stored %d vectors", len(items))
         except Exception:
@@ -126,7 +140,7 @@ class ZvecStore:
     def search(self, query_embedding: list[float], top_k: int = 20) -> list[dict]:
         """Search for nearest neighbors, returning list of {id, score} dicts."""
         try:
-            with self._open() as collection:
+            with self._reading() as collection:
                 results = collection.query(
                     zvec.VectorQuery("embedding", vector=query_embedding),
                     topk=top_k,
@@ -139,7 +153,7 @@ class ZvecStore:
     def fetch(self, note_ids: list[str]) -> dict[str, list[float]]:
         """Return the stored vectors by note ID. IDs without one are left out."""
         try:
-            with self._open() as collection:
+            with self._reading() as collection:
                 docs = collection.fetch(note_ids)
             return {nid: list(doc.vector("embedding")) for nid, doc in docs.items()}
         except Exception:
@@ -149,7 +163,7 @@ class ZvecStore:
     def delete(self, note_id: str) -> None:
         """Delete a document from the collection."""
         try:
-            with self._open() as collection:
+            with self._writing() as collection:
                 collection.delete(ids=note_id)
             logger.debug("Deleted note %s from vector store", note_id)
         except Exception:
@@ -158,13 +172,13 @@ class ZvecStore:
 
     def optimize(self) -> None:
         """Rebuild the HNSW index."""
-        with self._open() as collection:
+        with self._writing() as collection:
             collection.optimize()
 
     def stats(self) -> dict:
         """Return collection info."""
         try:
-            with self._open() as collection:
+            with self._reading() as collection:
                 info = collection.info()
             return {"path": self._path, "info": str(info)}
         except Exception:

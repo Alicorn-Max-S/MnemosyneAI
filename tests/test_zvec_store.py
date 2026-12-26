@@ -1,6 +1,8 @@
 """Tests for the ZvecStore vector store."""
 
 import random
+import subprocess
+import sys
 
 import pytest
 
@@ -106,3 +108,37 @@ def test_storing_again_replaces(store):
 def test_more_vectors_than_one_write_takes(store):
     store.insert_batch([(str(i), [1.0] + [0.0] * 383) for i in range(1500)])
     assert len(store.fetch(["0", "1499"])) == 2
+
+
+def test_searches_during_writes_do_not_lock_up(tmp_path):
+    """Run in a process of its own, because Zvec's lock-up could not be ended otherwise."""
+    code = """
+import sys, threading, time
+import numpy as np
+from mnemosyne.vectors.zvec_store import ZvecStore
+store = ZvecStore(sys.argv[1])
+rows = np.random.default_rng(0).normal(size=(500, 384)).tolist()
+store.insert_batch([(f"n{i}", row) for i, row in enumerate(rows)])
+end, done = time.monotonic() + 3, []
+def search():
+    while time.monotonic() < end:
+        assert len(store.search(rows[0], 20)) == 20
+    done.append("search")
+def write():
+    n = 0
+    while time.monotonic() < end:
+        n += 1
+        store.insert_batch([(f"w{n}", rows[n % 500])])
+        store.delete(f"w{n}")
+    done.append("write")
+threads = [threading.Thread(target=t) for t in (search, search, search, search, write)]
+[t.start() for t in threads]
+[t.join() for t in threads]
+store.close()
+print(sorted(done))
+"""
+    done = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", code, str(tmp_path)],
+        capture_output=True, text=True, timeout=45,
+    )
+    assert "['search', 'search', 'search', 'search', 'write']" in done.stdout, done.stderr[-2000:]

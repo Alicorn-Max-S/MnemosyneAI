@@ -1,0 +1,203 @@
+[
+ {
+  "id": "gpt-1",
+  "conversation_id": "gpt-1",
+  "title": "Kites",
+  "create_time": 1750410000.5,
+  "update_time": 1750410100.0,
+  "current_node": "g6",
+  "mapping": {
+   "root": {
+    "id": "root",
+    "parent": null,
+    "children": [
+     "g0"
+    ],
+    "message": null
+   },
+   "g0": {
+    "id": "g0",
+    "parent": "root",
+    "children": [
+     "g1"
+    ],
+    "message": {
+     "id": "g0",
+     "author": {
+      "role": "system"
+     },
+     "create_time": null,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "SYSTEM"
+      ]
+     },
+     "metadata": {},
+     "recipient": "all"
+    }
+   },
+   "g1": {
+    "id": "g1",
+    "parent": "g0",
+    "children": [
+     "g2"
+    ],
+    "message": {
+     "id": "g1",
+     "author": {
+      "role": "user"
+     },
+     "create_time": 1750410000.5,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "I fly kites"
+      ]
+     },
+     "metadata": {},
+     "recipient": "all"
+    }
+   },
+   "g2": {
+    "id": "g2",
+    "parent": "g1",
+    "children": [
+     "g3",
+     "g3-old"
+    ],
+    "message": {
+     "id": "g2",
+     "author": {
+      "role": "assistant"
+     },
+     "create_time": 1750410005.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "TOOL-CALL"
+      ]
+     },
+     "metadata": {},
+     "recipient": "web"
+    }
+   },
+   "g3-old": {
+    "id": "g3-old",
+    "parent": "g2",
+    "children": [],
+    "message": {
+     "id": "g3-old",
+     "author": {
+      "role": "user"
+     },
+     "create_time": 1750410006.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "ABANDONED"
+      ]
+     },
+     "metadata": {},
+     "recipient": "all"
+    }
+   },
+   "g3": {
+    "id": "g3",
+    "parent": "g2",
+    "children": [
+     "g4"
+    ],
+    "message": {
+     "id": "g3",
+     "author": {
+      "role": "assistant"
+     },
+     "create_time": 1750410010.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "In which wind?"
+      ]
+     },
+     "metadata": {},
+     "recipient": "all"
+    }
+   },
+   "g4": {
+    "id": "g4",
+    "parent": "g3",
+    "children": [
+     "g5"
+    ],
+    "message": {
+     "id": "g4",
+     "author": {
+      "role": "assistant"
+     },
+     "create_time": 1750410011.0,
+     "content": {
+      "content_type": "thoughts",
+      "parts": [
+       "THOUGHT"
+      ]
+     },
+     "metadata": {},
+     "recipient": "all"
+    }
+   },
+   "g5": {
+    "id": "g5",
+    "parent": "g4",
+    "children": [
+     "g6"
+    ],
+    "message": {
+     "id": "g5",
+     "author": {
+      "role": "user"
+     },
+     "create_time": 1750410020.0,
+     "content": {
+      "content_type": "multimodal_text",
+      "parts": [
+       {
+        "content_type": "image_asset_pointer",
+        "asset_pointer": "FILE"
+       },
+       "Only in a light breeze"
+      ]
+     },
+     "metadata": {},
+     "recipient": "all"
+    }
+   },
+   "g6": {
+    "id": "g6",
+    "parent": "g5",
+    "children": [],
+    "message": {
+     "id": "g6",
+     "author": {
+      "role": "user"
+     },
+     "create_time": 1750410021.0,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "HIDDEN"
+      ]
+     },
+     "metadata": {
+      "is_visually_hidden_from_conversation": true
+     },
+     "recipient": "all"
+    }
+   }
+  }
+ },
+ {
+  "id": "gpt-broken",
+  "title": "x"
+ }
+]
