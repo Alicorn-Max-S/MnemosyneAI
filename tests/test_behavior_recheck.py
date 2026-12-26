@@ -72,6 +72,11 @@ def test_what_goes(answer, rule):
     assert kept == [] and [d.rule for d in dropped] == [rule]
 
 
+@pytest.mark.parametrize("nothing", ["none", "None.", "null", "Nothing", "no", " ", False])
+def test_a_word_for_nothing_adds_nothing(nothing):
+    assert look(note(), adds=nothing) == ([note()], [])
+
+
 def test_what_stays_is_unchanged():
     assert look(note()) == ([note()], [])
     assert look(note(), **{"is": "states"}) == ([note()], [])  # how they like it, no complaint

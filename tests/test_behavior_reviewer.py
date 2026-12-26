@@ -21,7 +21,7 @@ REACTION = "That failed. It has to be python3 here."
 BASE = [("user", ASKED), ("assistant", ANSWER), ("user", REACTION)]
 
 
-def observation(answer: int = 2, reaction: int = 3, **changes: object) -> dict:
+def observation(answer: int = 2, reaction: int | None = 3, **changes: object) -> dict:
     """Return what a model says about BASE."""
     return {
         "valence": "mistake", "about": "delivery", "agent_was_right": False, "context": "coding",
@@ -327,6 +327,21 @@ async def test_the_cycle_reviews_without_any_note(world):
     assert (result.sessions_reviewed, result.behaviors_recorded, result.sessions_waiting) == (1, 1, 0)
     # The second one looks for what the new reaction has in common with others.
     assert result.requests_sent == 3 and result.stopped is None  # with the second look, and the distiller
+
+
+async def test_notes_without_words_are_counted(world):
+    turns = [*BASE, ("assistant", "Use python3 then."), ("user", ASKED)]
+    session_id = await world.talk(turns)
+    async with world.db.transaction():  # a long silence before the same question
+        await world.db.connection.execute(
+            """UPDATE messages SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+1 hour')
+               WHERE rowid = (SELECT MAX(rowid) FROM messages WHERE session_id = ?)""", (session_id,),
+        )
+    silent = observation(2, None, reaction_quote=None, confirmation="implicit_signal",
+                         signals=["long_gap", "repeated_request"])
+    dreamer = _Dreamer(lambda p: {"observations": [observation(), silent]})
+    result = await _orchestrator(world, dreamer).run_cycle(world.peer_id)
+    assert (result.behaviors_recorded, result.behaviors_without_words) == (2, 1)
 
 
 async def test_a_failed_review_changes_nothing_about_the_notes(world):

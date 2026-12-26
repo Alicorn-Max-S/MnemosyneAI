@@ -52,6 +52,7 @@ class ReviewResult:
 
     reviewed: int = 0
     recorded: int = 0
+    without_words: int = 0  # of those recorded: only signals, no words of the user
     failed_session_ids: list[str] = field(default_factory=list)  # they wait for another try
     dropped: list[tuple[str, Dropped]] = field(default_factory=list)  # with their session ID
     signals_removed: int = 0
@@ -152,8 +153,8 @@ class SessionReviewer:
                 logger.warning("Could not store a review", exc_info=True)
                 result.failed_session_ids.append(review.session.id)
         logger.info(
-            "Reviewed %d sessions: %d behavioral notes, %d failed, dropped %s",
-            result.reviewed, result.recorded, len(result.failed_session_ids),
+            "Reviewed %d sessions: %d behavioral notes, %d without words, %d failed, dropped %s",
+            result.reviewed, result.recorded, result.without_words, len(result.failed_session_ids),
             dict(result.dropped_by_rule),
         )
         return result
@@ -169,6 +170,7 @@ class SessionReviewer:
             return  # it is gone, or no longer to be reviewed
         result.reviewed += 1
         result.recorded += len(found)
+        result.without_words += sum(o.reaction_message is None for o in found)
         result.signals_removed += sum(c.signals_removed for c in checked)
         result.standing_cleared += sum(c.standing_cleared for c in checked)
         session_id = review.session.id

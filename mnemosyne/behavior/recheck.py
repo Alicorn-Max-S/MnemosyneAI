@@ -26,6 +26,10 @@ ONLY_THIS_CASE = "only_this_case"
 _IS = {"mistake": ("objects", "states"), "success": ("praises", "states")}
 
 
+# How a model may write that a lesson adds nothing, instead of null.
+_NOTHING = ("", "none", "null", "nothing", "no", "n/a")
+
+
 def shown_text(message: Message) -> str:
     """Return a message as a model sees it, head and tail if it is long."""
     limit = BEHAVIOR_USER_CHARS if message.role == "user" else BEHAVIOR_ASSISTANT_CHARS
@@ -113,7 +117,7 @@ def _refusal(item: Observation, answer: dict) -> str | None:
         return NOT_THE_AGENTS_DOING
     if answer.get("is_the_point") is not True:
         return MISSES_THE_POINT
-    if answer.get("adds"):
+    if str(answer.get("adds") or "").strip(" .").casefold() not in _NOTHING:
         return SAYS_MORE
     if answer.get("helps_elsewhere") is not True:
         return ONLY_THIS_CASE

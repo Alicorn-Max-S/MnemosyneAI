@@ -65,6 +65,7 @@ class CycleResult:
     # Behavioral memory: conversations reviewed, and what was seen in them.
     sessions_reviewed: int = 0
     behaviors_recorded: int = 0
+    behaviors_without_words: int = 0  # of those recorded: they rest on signals alone
     behaviors_dropped: int = 0
     sessions_waiting: int = 0
     failed_session_ids: list[str] = field(default_factory=list)
@@ -206,6 +207,7 @@ class DreamerOrchestrator:
             )
             result.sessions_reviewed = reviews.reviewed
             result.behaviors_recorded = reviews.recorded
+            result.behaviors_without_words = reviews.without_words
             result.behaviors_dropped = len(reviews.dropped)
             result.failed_session_ids = reviews.failed_session_ids
             result.sessions_waiting = len(await self._reviewer.waiting(peer_id))
