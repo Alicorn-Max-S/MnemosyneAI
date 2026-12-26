@@ -18,9 +18,11 @@ from mnemosyne.config import (
     DEFAULT_CONFIDENCE_INFERENCE,
     DURABILITY_CONTEXTUAL,
     DURABILITY_PERMANENT,
+    LIMIT_KINDS,
     NOTE_TYPE_INFERENCE,
     PROFILE_LIMIT_SECTIONS,
     PROVENANCE_INFERRED,
+    STATEMENT_FACT,
     STATEMENT_GROUP_NOTES,
     STATEMENT_KNOWN_SHOWN,
     STATEMENT_NEIGHBOR_SIMILARITY,
@@ -41,6 +43,7 @@ from mnemosyne.dreamer.verify import (
     accept,
     card_section,
     evidence_quote,
+    limit_kind,
     words_gone,
 )
 from mnemosyne.models import Evidence, Message, NewNote, Note
@@ -174,8 +177,14 @@ class StatementMaker:
             against.setdefault(a, []).append(number[b])
         described = await self._describe(members, gone)
         shown = []
+        talks: dict[str, int] = {}
         for note in members:
             entry = {"n": number[note.id], "new": note.id in new, **described[note.id]}
+            if note.id not in new:
+                # The model would quote from it what belongs to a note of another group.
+                entry.pop("passage", None)
+            if note.session_id is not None:
+                entry["talk"] = talks.setdefault(note.session_id, len(talks) + 1)
             if note.id in against:
                 entry["conflicts_with"] = sorted(set(against[note.id]))
             shown.append(entry)
@@ -261,7 +270,8 @@ class StatementMaker:
         for claim in pooled:
             if claim.refused is not None:
                 logger.debug("Refused %r: %s", claim.content, claim.refused)
-        return pooled
+        # The widest first: one that says less can then be added to it.
+        return sorted(pooled, key=lambda c: (len(c.evidence), len(c.content)), reverse=True)
 
     async def questions(self, peer_id: str, claims: list[Claim]) -> list[dict]:
         """Return what the second call sees of each claim: its words, quotes and rivals.
@@ -357,12 +367,13 @@ class StatementMaker:
                     claim.refused = USER_CORRECTED
             if claim.refused is None:
                 try:
-                    section = card_section(claim, verdict)
+                    section, limit = card_section(claim, verdict), limit_kind(claim, verdict)
                     if target is not None:
-                        claim.stored = await self._add_evidence(target, claim, section)
+                        claim.stored = await self._add_evidence(target, claim, section, limit)
                     else:
                         claim.stored = await self._create(
-                            peer_id, claim, section, retires=verdict.get("keeps") is True
+                            peer_id, claim, section, limit,
+                            retires=verdict.get("keeps") is True,
                         )
                 except _Outdated:
                     claim.refused = "a note behind it changed meanwhile"
@@ -385,10 +396,13 @@ class StatementMaker:
         """Return the statement that already says this, if the model names one.
 
         An earlier claim that was refused itself is none. Neither is one with other
-        numbers, whatever the model says.
+        numbers, whatever the model says. One that leaves numbers out says less, not else.
         """
         rival = claim.similar.get(str(verdict.get("same_as")))
-        if rival is None or numbers(rival.content) != numbers(claim.content):
+        if rival is None:
+            return None
+        ours, theirs = numbers(claim.content), numbers(rival.content)
+        if not (ours <= theirs or theirs <= ours):
             return None
         return rival.stored if isinstance(rival, Claim) else rival
 
@@ -417,19 +431,23 @@ class StatementMaker:
                     raise _Outdated
 
     async def _create(
-        self, peer_id: str, claim: Claim, section: str | None, retires: bool
+        self, peer_id: str, claim: Claim, section: str | None, limit: str | None,
+        retires: bool,
     ) -> Note:
         """Store a new statement with its evidence, or neither."""
         old = claim.replaces
+        tags = [limit] if limit else []
         async with self._db.transaction():
             await self._still_stands(claim)
             if old is not None and old.card_section in PROFILE_LIMIT_SECTIONS and retires:
-                section = old.card_section  # a limit does not lose its place by growing
+                # A limit does not lose its place by growing.
+                section, tags = old.card_section, tags or old.tags
             is_pattern = claim.kind == STATEMENT_PATTERN
             note, = await self._writer.store(peer_id, [NewNote(
                 content=claim.content,
                 context_description=claim.when,
                 keywords=claim.keywords,
+                tags=tags,
                 note_type=NOTE_TYPE_INFERENCE,
                 statement_kind=claim.kind,
                 card_section=section,
@@ -447,7 +465,9 @@ class StatementMaker:
         await self._writer.index([note])
         return note
 
-    async def _add_evidence(self, target: Note, claim: Claim, section: str | None) -> Note:
+    async def _add_evidence(
+        self, target: Note, claim: Claim, section: str | None, limit: str | None
+    ) -> Note:
         """Let an existing statement rest on more."""
         async with self._db.transaction():
             await self._still_stands(claim)
@@ -456,7 +476,7 @@ class StatementMaker:
                 raise _Outdated
             await self._link(live, claim.evidence)
             if section in PROFILE_LIMIT_SECTIONS and live.card_section not in PROFILE_LIMIT_SECTIONS:
-                await self._db.update_note(live.id, card_section=section)
+                await self._db.update_note(live.id, card_section=section, tags=[limit])
             await self._retire_outgrown(live, section or live.card_section, claim.evidence)
         return target
 
@@ -513,9 +533,12 @@ class _Outdated(Exception):
 def _pack(waiting: list[Note], matrix: np.ndarray, row: dict[str, int]) -> list[list[str]]:
     """Divide the waiting notes, oldest first, so that similar ones come together.
 
-    The notes of one message stay together. They stand in each other's passages, and a
-    model quotes what it sees there, which counts only if that note is in the request.
+    Those of one conversation go first, as far as they fit: what somebody argues there in
+    ten messages is one view. The notes of one message always stay together. They stand in
+    each other's passages, and a model quotes what it sees there, which counts only if that
+    note is in the request.
     """
+    talk = {note.id: note.session_id for note in waiting}
     messages: dict[str, list[str]] = {}
     for note in waiting:
         messages.setdefault(note.source_message_id or note.id, []).append(note.id)
@@ -531,8 +554,13 @@ def _pack(waiting: list[Note], matrix: np.ndarray, row: dict[str, int]) -> list[
                 unit[0]: float((matrix[[row[i] for i in unit]] @ matrix[[row[i] for i in seed]].T).max())
                 for unit in left
             }
-            for unit in sorted(left, key=lambda u: likeness[u[0]], reverse=True):
-                if likeness[unit[0]] < STATEMENT_NEIGHBOR_SIMILARITY:
+            def _is_same_talk(unit: list[str]) -> bool:
+                return talk[unit[0]] is not None and talk[unit[0]] == talk[seed[0]]
+
+            for unit in sorted(
+                left, key=lambda u: (_is_same_talk(u), likeness[u[0]]), reverse=True
+            ):
+                if not _is_same_talk(unit) and likeness[unit[0]] < STATEMENT_NEIGHBOR_SIMILARITY:
                     break
                 if len(group) + len(unit) <= size:
                     left.remove(unit)
@@ -581,12 +609,16 @@ def read_statements(reply: object, group: Group) -> list[Claim] | None:
         if not isinstance(entry, dict):
             continue
         keywords = entry.get("keywords")
+        kind, limit = str(entry.get("kind")), entry.get("limit")
+        if kind in LIMIT_KINDS:  # a model writes "promise" in either place
+            kind, limit = STATEMENT_FACT, limit or kind
         claims.append(Claim(
-            kind=str(entry.get("kind")),
+            kind=kind,
             content=_text(entry.get("content")) or "",
             about=_text(entry.get("about")) or "",
             when=(_text(entry.get("when")) or "")[:STATEMENT_WHEN_MAX_CHARS] or None,
             section=_text(entry.get("section")),
+            limit=limit if limit in LIMIT_KINDS else None,
             keywords=[k for k in keywords if isinstance(k, str)][:5]
             if isinstance(keywords, list) else [],
             cited=_cited(entry.get("evidence"), group),

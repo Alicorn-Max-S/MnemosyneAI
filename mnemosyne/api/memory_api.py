@@ -756,7 +756,7 @@ class MemoryAPI:
         Built from the live statements each time, without a model. render_peer_card()
         turns it into text for one.
         """
-        return await build_peer_card(self._sqlite, peer_id)
+        return await build_peer_card(self._sqlite, peer_id, all_quotes=True)
 
     async def count_statements(self, peer_id: str) -> int:
         """Count the live statements that the Dreamer drew about a peer."""

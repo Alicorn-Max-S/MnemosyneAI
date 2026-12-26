@@ -2,7 +2,7 @@
 
 import pytest
 
-from mnemosyne.config import PROFILE_MAX_FACTS, PROFILE_SECTIONS
+from mnemosyne.config import LIMITS_WITH_QUOTES, PROFILE_MAX_FACTS, PROFILE_SECTIONS
 from mnemosyne.models import NewNote, Note, RetrievalResult
 from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.refinement.antisycophancy import apply_epsilon_exploration
@@ -62,7 +62,6 @@ async def test_limits_are_never_cut_and_come_first(world):
         await world.conclude(f"The user likes thing{i}.", said, section="preferences",
                              importance=i / 100)
     await world.conclude("The user is called Kim.", said, section="identity", importance=0.9)
-    await world.conclude("The user tends to nap.", said, section="limits", kind="pattern")
     await world.conclude("The user napped once.", said)
     sections = (await build_peer_card(world.store, world.peer_id)).sections
     assert list(sections) == [s for s in PROFILE_SECTIONS if s in sections]
@@ -94,6 +93,51 @@ async def test_a_corrected_fact_leaves_the_card_at_once(world):
     await world.conclude("The user can't eat nuts or crab.", nuts, crab, section="limits")
     await world.store.invalidate_note(crab.id)
     assert (await build_peer_card(world.store, world.peer_id)).sections == {}
+
+
+async def test_limits_are_ordered_by_kind(world):
+    said = await world.say("I said a lot")
+    for kind in ("money", "promise", "house", "diet", "fear", "body"):
+        await world.conclude(f"The user has a {kind}.", said, section="limits", tags=[kind])
+    await world.conclude("The user has one from before.", said, section="limits")
+    await world.conclude("The user usually gets a rash.", said, section="limits", kind="pattern", tags=["body"])
+    lines = (await build_peer_card(world.store, world.peer_id)).sections["limits"]
+    assert [r.note.tags for r in lines] == [
+        ["body"], ["body"], ["fear"], ["diet"], ["house"], ["promise"], ["money"], [],
+    ]
+
+
+async def test_many_limits_stand_without_quotes_except_where_the_user_also_denied(world):
+    nuts, said = await world.say("nuts and me, never again"), await world.say("crab is out")
+    await world.conclude("The user can't eat nuts.", nuts, section="limits")
+    for i in range(LIMITS_WITH_QUOTES - 1):
+        await world.conclude(f"The user can't eat thing{i}.", said, section="limits")
+    await world.conclude("The user likes crabs.", said, section="preferences")
+    card = render_peer_card(await build_peer_card(world.store, world.peer_id))
+    assert card.count("crab is out") == LIMITS_WITH_QUOTES
+    await world.conclude("The user can't eat one more.", said, section="limits")
+    against = await world.say("I'm not allergic to anything", "2026-06-10")
+    await world.store.create_link(against.id, nuts.id, "contradicts", metadata={"old_quote": "x"})
+    card = await build_peer_card(world.store, world.peer_id)
+    assert render_peer_card(card).count("crab is out") == 1  # the preference keeps its own
+    assert 'never again") But on 2026-06-10' in render_peer_card(card)
+    assert len(card.sections["limits"]) == LIMITS_WITH_QUOTES + 1
+    whole = await build_peer_card(world.store, world.peer_id, all_quotes=True)
+    assert render_peer_card(whole).count("crab is out") == LIMITS_WITH_QUOTES + 1
+
+
+@pytest.mark.parametrize(("words", "dates", "tag", "stands"), [
+    ("id feed the cat till may", {"event_start": "2020-05"}, "promise", False),
+    ("id feed the cat from the 1st to the 9th", {"event_start": "2020-05-01", "event_end": "2020-05-09"}, "promise", False),
+    ("id feed the cat next year", {"event_start": "2199"}, "promise", True),
+    ("id feed the cat every day from may", {"event_start": "2020-05"}, "promise", True),
+    ("id feed the cat", {}, "promise", True),
+    ("i broke my hip in may", {"event_start": "2020-05"}, "body", True),
+])
+async def test_only_a_promise_leaves_when_its_date_has_passed(world, words, dates, tag, stands):
+    said = await world.say(words, **dates)
+    await world.conclude("The user has something to keep.", said, section="limits", tags=[tag])
+    assert bool((await build_peer_card(world.store, world.peer_id)).sections) is stands
 
 
 # ── Search results ──────────────────────────────────────────────────

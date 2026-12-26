@@ -341,11 +341,11 @@ async def _throat(world: _World) -> Note:  # noqa: F811
     return await world.say(THROAT, unclear=[_word("it", "prawns", "walnuts")], emotional_weight=0.9)
 
 
-def _writes(*contents: str, section: str = "limits", quote: str = THROAT):
+def _writes(*contents: str, limit: str | None = "body", quote: str = THROAT):
     """Write these statements whenever the note is there and new."""
     def _write(n: dict[str, int], payload: dict) -> list[dict]:
         new = {note["n"] for note in payload["notes"] if note["new"]}
-        return [statement(c, (n[quote], quote), section=section) for c in contents if n.get(quote) in new]
+        return [statement(c, (n[quote], quote), limit=limit) for c in contents if n.get(quote) in new]
     return _write
 
 
@@ -456,7 +456,7 @@ async def test_neither_meaning_withdraws_the_open_limit_at_once(world):  # noqa:
 
 async def test_an_open_line_that_is_no_limit_goes_at_once(world):  # noqa: F811
     note = await _rusty(world)
-    await world.dream(_writes("Either the user's car or bike is rusty.", section=None, quote="It's rusty"))
+    await world.dream(_writes("Either the user's car or bike is rusty.", limit=None, quote="It's rusty"))
     assert len(await world.statements()) == 1
     await world.writer.settle(world.peer_id, note.id, "it", "the bike")
     assert await world.statements() == []

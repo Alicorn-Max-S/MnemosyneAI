@@ -81,6 +81,13 @@ def event_problem(start: object, end: object, words: str) -> str | None:
     return None
 
 
+def last_day(value: str) -> date:
+    """Return the last day of a partial ISO date: "2027-02" is over after 28 February."""
+    year, month, day = (list(map(int, value.split("-"))) + [0, 0])[:3]
+    month = month or 12
+    return date(year, month, day or calendar.monthrange(year, month)[1])
+
+
 def _in_words(value: str) -> str:
     """Return "28 December 2026", "December 2026" or "2026"."""
     year, *rest = value.split("-")

@@ -15,9 +15,10 @@ from mnemosyne.config import (
     DREAMER_VERIFY_TEMPERATURE,
     LINK_NOTES_PER_REQUEST,
     GEMINI_MODEL,
+    LIMIT_KINDS,
+    PROFILE_LIMIT_SECTIONS,
     PROFILE_SECTIONS,
     RELATION_PAIRS_PER_REQUEST,
-    SECTION_LIMITS_OF_OTHERS,
     STATEMENT_MAX_CHARS,
 )
 from mnemosyne.dreamer.gemini_client import (
@@ -254,11 +255,14 @@ class TestPrompts:
 
     def test_statement_prompts_name_what_code_reads(self):
         for word in ("kind", "content", "about", "when", "section", "keywords", "evidence",
-                     "disputed_by", "replaces", "supported", "refused",
-                     *(s for s in PROFILE_SECTIONS if s != SECTION_LIMITS_OF_OTHERS)):
+                     "limit", "talk", "disputed_by", "replaces", "supported", "refused",
+                     *(s for s in PROFILE_SECTIONS if s not in PROFILE_LIMIT_SECTIONS)):
             assert f'"{word}"' in STATEMENT_PROMPT
-        for word in ("about", "meant", "over", "adds", "verdict", "same_as", "limit", "keeps", "kind"):
+        for word in ("about", "meant", "over", "adds", "verdict", "same_as", "clear", "lasts", "harm",
+                     "limit", "keeps", "kind"):
             assert f'"{word}"' in VERIFY_PROMPT
+        for word in LIMIT_KINDS:
+            assert f'"{word}"' in STATEMENT_PROMPT and f'"{word}"' in VERIFY_PROMPT
         assert str(STATEMENT_MAX_CHARS) in STATEMENT_PROMPT
 
     def test_only_checked_code_creates_replacements_and_conflicts(self):

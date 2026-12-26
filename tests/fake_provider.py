@@ -40,7 +40,7 @@ def _answer(body: dict) -> dict:
     if system.startswith("You turn"):
         return {"statements": [
             {"kind": "fact", "content": f"The user said: {n['words']}", "about": "user",
-             "section": "limits", "evidence": [{"n": n["n"], "quote": n["words"]}]}
+             "limit": "body", "evidence": [{"n": n["n"], "quote": n["words"]}]}
             for n in json.loads(user)["notes"] if n["new"]
         ]}
     if system.startswith("You check"):

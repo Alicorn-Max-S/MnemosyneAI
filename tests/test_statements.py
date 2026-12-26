@@ -72,7 +72,7 @@ ALLERGIC = "The user is allergic to shrimp."
 def _allergy(n: dict[str, int], payload: dict) -> list[dict]:
     """Write the allergy whenever its note is there and new."""
     new = {note["n"] for note in payload["notes"] if note["new"]}
-    return [statement(ALLERGIC, (n[SHRIMP], SHRIMP), section="limits")] if n.get(SHRIMP) in new else []
+    return [statement(ALLERGIC, (n[SHRIMP], SHRIMP), limit="body")] if n.get(SHRIMP) in new else []
 
 
 # ── One cycle ───────────────────────────────────────────────────────
@@ -119,7 +119,7 @@ async def test_a_refused_statement_gets_one_second_try(world):
 
     def _writes(n: dict, payload: dict) -> list[dict]:
         text = ALLERGIC if payload.get("refused") else too_strong
-        return [statement(text, (n[SHRIMP], SHRIMP), section="limits")]
+        return [statement(text, (n[SHRIMP], SHRIMP), limit="body")]
 
     result = await world.dream(
         _writes, lambda i: {"adds": "nearly died"} if i["statement"] == too_strong else {}
@@ -133,7 +133,7 @@ async def test_a_refused_statement_gets_one_second_try(world):
 
     # Not a third time.
     await world.say("and scallops make my throat close up")
-    await world.dream(lambda n, p: [statement(too_strong, (1, p["notes"][0]["words"]), section="limits")],
+    await world.dream(lambda n, p: [statement(too_strong, (1, p["notes"][0]["words"]), limit="body")],
                       lambda i: {"adds": "nearly died"})
     assert len(world.model.written) == 2
 
@@ -253,7 +253,7 @@ async def test_notes_in_conflict_are_marked_and_each_keeps_its_statement(world):
     await world.say(nuts)
     await world.say(none, "2026-06-10")
     await world.dream(
-        lambda n, _: [statement("The user is allergic to nuts.", (n[nuts], nuts), section="limits"),
+        lambda n, _: [statement("The user is allergic to nuts.", (n[nuts], nuts), limit="body"),
                       statement("The user says they have no allergies.", (n[none], none))],
         relates=lambda a, b: "conflict",
     )
@@ -287,10 +287,10 @@ async def test_same_as_an_earlier_claim_of_the_batch(world):
 
     def _same(item: dict) -> dict:
         rivals = {s["statement"]: s["id"] for s in item.get("similar", [])}
-        return {"same_as": rivals.get(first)}
+        return {"same_as": rivals.get(second)}
 
     assert (await world.dream(writes, _same)).statements_found == 1
-    assert await world.quotes(first) == {a, b}
+    assert await world.quotes(second) == {a, b}  # the one that says more was judged first
     assert "similar" not in world.model.judged[0]
 
 
@@ -303,7 +303,7 @@ async def test_a_claim_stands_alone_when_the_one_it_repeats_was_refused(world):
                       statement("The user eats no nuts at all.", (n[b], b))],
         lambda i: {"adds": "x"} if "similar" not in i else {"same_as": i["similar"][0]["id"]},
     )
-    assert await world.statements() == ["The user eats no nuts at all."]
+    assert await world.statements() == ["The user eats no nuts."]
 
 
 async def test_same_as_with_another_number_is_no_repeat(world):
@@ -389,7 +389,7 @@ async def test_a_correction_reaches_what_was_read_beside_the_words(world):
         NewNote(content=p, source_start=text.index(p), source_end=text.index(p) + len(p)) for p in parts
     ], source_message_id=message.id)
     chest, year = "The user's chest got tight from lilies.", "The user's chest got tight last year too."
-    await world.dream(lambda n, _: [statement(chest, (n[parts[1]], parts[1]), section="limits"),
+    await world.dream(lambda n, _: [statement(chest, (n[parts[1]], parts[1]), limit="body"),
                                     statement(year, (n[parts[2]], parts[2]))])
     assert len(await world.statements()) == 2
     await world.feedback.record_correction(world.peer_id, None, lilies.id, "it was the incense")
@@ -434,3 +434,93 @@ async def test_a_statement_the_user_corrected_does_not_come_back(world):
     await world.say(again, "2099-01-01")
     await world.dream(lambda n, _: [statement(ALLERGIC, (n[again], again))])
     assert await world.statements() == [ALLERGIC]
+
+
+# ── Fewer and better ────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("long_words", "short_words", "wide", "narrow"), [
+    ("im not getting rid of the wallpaper app, it keeps my cpu at 12%", "nah the wallpaper app stays",
+     "The user is not getting rid of the wallpaper app, which keeps their CPU at 12%.",
+     "The user keeps the wallpaper app."),
+    ("i still have the rash despite the cream, mostly after washing up, cleaning and cold days",
+     "the rash is still there",
+     "The user still has a rash despite a cream, mostly after washing up, cleaning and cold days.",
+     "The user still has a rash."),
+])
+@pytest.mark.parametrize("wide_first", [True, False])
+async def test_one_that_says_less_is_added_to_the_one_that_says_more(
+    world, long_words, short_words, wide, narrow, wide_first
+):
+    """Also when only one of them has a number, and whichever the model writes first."""
+    await world.say(long_words)
+    await world.say(short_words, "2026-05-02")
+    both = [(wide, long_words), (narrow, short_words)]
+    await world.dream(
+        lambda n, _: [statement(c, (n[q], q)) for c, q in (both if wide_first else both[::-1]) if q in n],
+        lambda item: {"same_as": item["similar"][0]["id"]} if item["statement"] == narrow else {},
+    )
+    assert await world.statements() == [wide]
+    assert await world.quotes(wide) == {long_words, short_words}
+
+
+async def test_statements_with_different_numbers_are_never_the_same(world):
+    first, second = "i pay 40 for the gym", "i pay 55 for the gym"
+    await world.say(first)
+    await world.say(second)
+    await world.dream(
+        lambda n, _: [statement("The user pays 40 for the gym.", (n[first], first)),
+                      statement("The user pays 55 for the gym.", (n[second], second))],
+        lambda item: {"same_as": item["similar"][0]["id"]} if item.get("similar") else {},
+    )
+    assert len(await world.statements()) == 2
+
+
+@pytest.mark.parametrize("as_limit", [None, "promise"])
+async def test_a_limit_named_in_the_wrong_field_is_not_lost(world, as_limit):
+    words = "i told her id drive her on mondays"
+    await world.say(words)
+    said = "The user promised to drive her on Mondays."
+    await world.dream(
+        lambda n, _: [statement(said, (n[words], words), kind="promise", limit=as_limit)],
+        lambda _: {"limit": "promise"},
+    )
+    found, = await world.store.get_statements(world.peer_id)
+    assert (found.statement_kind, found.card_section, found.tags) == ("fact", "limits", ["promise"])
+
+
+async def test_a_conversation_is_read_together_as_far_as_it_fits(world):
+    """What somebody argues in ten messages is one view, whatever the words are."""
+    talks = [await world.store.create_session(world.peer_id) for _ in range(2)]
+    size = STATEMENT_NEW_NOTES + 5
+    for i in range(size):
+        for t, talk in enumerate(talks[:1] if i >= 6 else talks):
+            await world.writer.save(
+                world.peer_id, [NewNote(content=f"word{t}x{i} other{t}x{i}")],
+                session_id=talk.id, created_at=f"2026-03-02T12:{i:02}:00Z",
+            )
+    await world.dream()
+    new = [[n for n in p["notes"] if n["new"]] for p in world.model.written]
+    assert [len(g) for g in new][0] == STATEMENT_NEW_NOTES
+    assert {n["words"][:5] for n in new[0]} == {"word0"} and len({n["talk"] for n in new[0]}) == 1
+    second = [n["words"][:5] for g in new[1:] for n in g]
+    assert sorted(second) == ["word0"] * 5 + ["word1"] * 6
+
+
+async def test_only_new_notes_are_shown_with_what_stood_around_them(world):
+    """The model would quote from it what belongs to a note of another group."""
+    async def _tell(text: str, part: str) -> None:
+        session = await world.store.create_session(world.peer_id)
+        message = await world.store.add_message(session.id, world.peer_id, "user", text)
+        at = text.index(part)
+        await world.writer.save(world.peer_id, [
+            NewNote(content=part, source_start=at, source_end=at + len(part))
+        ], source_message_id=message.id)
+
+    await _tell("Rainy day. The shrimp soup was cold. Then home.", "The shrimp soup was cold.")
+    await world.dream()
+    await _tell("Sunny day. The shrimp soup was hot. Then out.", "The shrimp soup was hot.")
+    await world.dream()
+    old, new = world.model.written[0]["notes"]
+    assert (old["new"], "passage" in old) == (False, False)
+    assert new["new"] and "Sunny day" in new["passage"]

@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from mnemosyne.config import (
+    LIMIT_KINDS,
+    LIMIT_KINDS_THAT_HURT,
     NOTE_TYPE_INFERENCE,
     PATTERN_MIN_OCCASIONS,
     PROFILE_LIMIT_SECTIONS,
@@ -46,6 +48,9 @@ STATEMENT_KINDS = (STATEMENT_FACT, STATEMENT_RULE, STATEMENT_PATTERN)
 VERDICT_SUPPORTED = "supported"
 NOT_MEANT = "it was not meant seriously"
 IS_OVER = "it is over"
+ONE_MOMENT = "it tells how things stood at one moment"
+NO_DATE = "it speaks of now, which will be long ago: say when, or leave it out"
+UNNAMED = "it points at something without saying what"
 USER_CORRECTED = "the user corrected this"
 
 
@@ -58,6 +63,7 @@ class Claim:
     about: str = "user"
     when: str | None = None
     section: str | None = None
+    limit: str | None = None      # one of LIMIT_KINDS, by the first model's word
     keywords: list[str] = field(default_factory=list)
     cited: list[tuple[str, str]] = field(default_factory=list)  # note ID, quote
     disputed_by: str | None = None
@@ -135,6 +141,21 @@ _OF_OTHERS = re.compile(
 )
 # "the user's flatmate Jo", "Jo, the user's flatmate" is left to the model.
 _INTRODUCED = re.compile(rf"(?i:the\ user's\ (?:[\w-]+\ ){{0,2}})((?i:{_FAMILY}))\ ([A-Z][\w-]+)", re.VERBOSE)
+# "the user's mum thinks the user should ..." is about the user after all.
+_SAYS_OF_USER = re.compile(
+    rf"\s*the\ user's\ (?:[\w-]+\ ){{0,2}}(?:{_FAMILY})\ (?:\w+\ )?"
+    r"(?:thinks|says|said|believes|told|tells|wants|worries|suspects)\b.*\bthe\ user\b",
+    re.IGNORECASE | re.VERBOSE,
+)
+_NOW = re.compile(
+    r"\b(?:currently|right now|at the moment|at present|presently|so far|for now|as of now"
+    r"|is (?:asking|trying|wondering|testing|looking into))\b", re.IGNORECASE,
+)
+_YEAR = re.compile(r"\b(?:19|20)\d\d\b")
+_POINTS = re.compile(
+    r"\bsuch an? (?:act|action|approach|case|decision|idea|situation|step|thing|way)\b"
+    r"|\bdoing (?:so|this|that)\b", re.IGNORECASE,
+)
 _OF_USER = re.compile(r"\s*(?:the|this) user\b(?!')", re.IGNORECASE)
 
 
@@ -145,10 +166,10 @@ def _says_who(text: str, who: str, name: str) -> bool:
 
 
 def _digits(text: str) -> set[str]:
-    """Return the numbers written in digits: "1,400" is "1400" and "04" is "4"."""
+    """Return the numbers written in digits: "1,400" is "1400" and "04" is "4". 3D is none."""
     return {
         re.sub(r"[.,](?=\d{3}(?:\D|$))", "", found).lstrip("0") or "0"
-        for found in _DIGITS.findall(text)
+        for found in _DIGITS.findall(re.sub(r"\b[23]d\b", "", text, flags=re.IGNORECASE))
     }
 
 
@@ -170,6 +191,14 @@ def form_problem(claim: Claim) -> str | None:
         return "empty or too long"
     if is_user(claim.about) and claim.adds_to is None and "user" not in claim.content.lower():
         return "it does not say that it is about the user"
+    if claim.adds_to is None:
+        if _POINTS.search(claim.content):
+            return UNNAMED
+        if (
+            claim.limit not in LIMIT_KINDS_THAT_HURT
+            and _NOW.search(claim.content) and not _YEAR.search(claim.content)
+        ):
+            return NO_DATE
     return None
 
 
@@ -368,13 +397,17 @@ def read_verdicts(reply: object) -> dict[int, dict] | None:
 def may_try_again(claim: Claim) -> bool:
     """Whether a refused claim is worth one more try, with the reason in hand.
 
-    Most that are refused say a word too much, and what is true in them would be lost.
-    With a limit nothing but the user's own correction is final.
+    Many that are refused say a word too much, and what is true in them would be lost.
+    With a limit nothing but the user's own correction is final. What was so for a moment
+    is not worth it, nor is one quote that has no place on the card.
     """
     if claim.adds_to is not None or claim.refused == USER_CORRECTED:
         return False
-    is_limit = claim.section in PROFILE_LIMIT_SECTIONS
-    return is_limit or claim.refused not in (NOT_MEANT, IS_OVER)
+    if claim.limit is not None or claim.refused == NO_DATE:
+        return True
+    if claim.refused in (NOT_MEANT, IS_OVER, ONE_MOMENT):
+        return False
+    return claim.section is not None or len(claim.cited) > 1
 
 
 def accept(claim: Claim, verdict: dict) -> str | None:
@@ -390,6 +423,10 @@ def accept(claim: Claim, verdict: dict) -> str | None:
         return NOT_MEANT
     if verdict.get("over") is not False:
         return IS_OVER
+    if verdict.get("clear") is False:
+        return UNNAMED
+    if verdict.get("lasts") is False and limit_kind(claim, verdict) not in LIMIT_KINDS_THAT_HURT:
+        return ONE_MOMENT
     if verdict["verdict"] != VERDICT_SUPPORTED:
         return "it does not follow from the quotes"
     if not includes_user(str(verdict.get("about"))) and _OF_USER.match(claim.content):
@@ -397,19 +434,35 @@ def accept(claim: Claim, verdict: dict) -> str | None:
     return None
 
 
+def limit_kind(claim: Claim, verdict: dict) -> str | None:
+    """Return what kind of limit a claim is, or None.
+
+    The second call decides, because it has to say first what would go wrong. The first
+    model alone can only add what may hurt somebody.
+    """
+    kind = verdict.get("limit")
+    if kind not in LIMIT_KINDS:
+        kind = claim.limit if claim.limit in LIMIT_KINDS_THAT_HURT else None
+    if claim.kind == STATEMENT_PATTERN and kind not in LIMIT_KINDS_THAT_HURT:
+        return None  # "tends to spend little" is no budget
+    return kind
+
+
 def card_section(claim: Claim, verdict: dict) -> str | None:
     """Return the place of an accepted claim on the Peer Card, or None.
 
-    One model that calls it a limit is enough, because a missed one can hurt. It is the
-    user's own only if both say so, each without knowing what the other said, and the
-    statement does not begin with somebody else.
+    A limit is the user's own only if both models say so, each without knowing what the
+    other said, and the statement does not begin with somebody else.
     """
-    is_limit = claim.section in PROFILE_LIMIT_SECTIONS or verdict.get("limit") is True
-    if claim.kind == STATEMENT_PATTERN or not is_limit and claim.section not in PROFILE_SECTIONS:
+    is_limit = limit_kind(claim, verdict) is not None
+    if not is_limit and (
+        claim.kind == STATEMENT_PATTERN or claim.section not in PROFILE_SECTIONS
+        or claim.section in PROFILE_LIMIT_SECTIONS
+    ):
         return None
     is_own = (
         includes_user(claim.about) and includes_user(str(verdict.get("about")))
-        and not _OF_OTHERS.match(claim.content)
+        and (not _OF_OTHERS.match(claim.content) or _SAYS_OF_USER.match(claim.content))
     )
     if is_limit:
         return SECTION_LIMITS if is_own else SECTION_LIMITS_OF_OTHERS

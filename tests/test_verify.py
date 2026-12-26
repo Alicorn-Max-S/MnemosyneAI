@@ -4,18 +4,29 @@ import pytest
 
 from mnemosyne.dreamer.verify import (
     IS_OVER,
+    NO_DATE,
     NOT_MEANT,
+    ONE_MOMENT,
+    UNNAMED,
     USER_CORRECTED,
     Claim,
     EvidenceChecker,
     accept,
     card_section,
     evidence_quote,
+    form_problem,
+    limit_kind,
     may_try_again,
     read_verdicts,
 )
 from mnemosyne.models import NewNote, Note
 from tests.fakes import SUPPORTED
+
+
+def _known(content: str) -> Note:
+    """A statement that is stored already."""
+    now = "2026-03-02T12:00:00Z"
+    return Note(id="a", peer_id="p", content=content, created_at=now, updated_at=now)
 
 
 class _Desk:
@@ -312,13 +323,18 @@ def test_every_part_of_a_verdict_has_to_agree(verdict, why):
     assert refused is None if why is None else why in refused
 
 
-@pytest.mark.parametrize(("section", "why", "again"), [
-    (None, "it says more than the quotes: daily", True),
-    (None, NOT_MEANT, False), (None, IS_OVER, False), (None, USER_CORRECTED, False),
-    ("limits", NOT_MEANT, True), ("limits", IS_OVER, True), ("limits", USER_CORRECTED, False),
+@pytest.mark.parametrize(("fields", "why", "again"), [
+    ({}, "it says more than the quotes: daily", False),  # one quote with no place on the card
+    ({"section": "professional"}, "it says more than the quotes: daily", True),
+    ({"cited": [("a", "x"), ("b", "y")]}, "it says more than the quotes: daily", True),
+    ({}, NO_DATE, True),
+    *(({"section": "professional"}, why, False) for why in (NOT_MEANT, IS_OVER, ONE_MOMENT, USER_CORRECTED)),
+    *(({"limit": kind}, why, True) for kind in ("body", "money") for why in (NOT_MEANT, IS_OVER, ONE_MOMENT)),
+    ({"limit": "body"}, USER_CORRECTED, False),
+    ({"limit": "body", "adds_to": _known("x")}, "it says more than the quotes: x", False),
 ])
-def test_what_gets_a_second_try(section, why, again):
-    assert may_try_again(Claim("fact", "x", section=section, refused=why)) is again
+def test_what_gets_a_second_try(fields, why, again):
+    assert may_try_again(Claim("fact", "x", refused=why, **fields)) is again
 
 
 def test_verdicts_are_read_by_number():
@@ -328,25 +344,82 @@ def test_verdicts_are_read_by_number():
         assert read_verdicts(reply) is None
 
 
-@pytest.mark.parametrize(("content", "writer", "checker", "section", "place"), [
-    ("The user is allergic to nuts.", "user", "user", "limits", "limits"),
-    ("The user's knee is injured.", "user", "user", "limits", "limits"),
-    ("The user and their brother spend at most 40.", "user", "user and brother", "limits", "limits"),
-    ("The user can't eat nuts.", "user", "user's brother", "limits", "limits_of_others"),
-    ("The user's sister is allergic to nuts.", "user", "user", "limits", "limits_of_others"),
-    ("The user's little brother Teo can't eat nuts.", "user", "user", "limits", "limits_of_others"),
-    ("The user's dog can't have grapes.", "user", "user", "limits", "limits_of_others"),
-    ("Bram can't eat gluten.", "cousin", "user", "limits", "limits_of_others"),
-    ("Bram can't eat gluten.", "user", "cousin", "limits", "limits_of_others"),
-    ("The user's sister is a vet.", "sister", "sister", "professional", "relationships"),
-    ("The user is a vet.", "user", "user", "professional", "professional"),
-    ("The user is a vet.", "user", "user", "hobbies", None),
-    ("The user is a vet.", "user", "user", None, None),
+@pytest.mark.parametrize(("content", "writer", "checker", "limit", "section", "place"), [
+    ("The user is allergic to nuts.", "user", "user", "body", None, "limits"),
+    ("The user's knee is injured.", "user", "user", "body", None, "limits"),
+    ("The user and their brother spend at most 40.", "user", "user and brother", "money", None, "limits"),
+    ("The user can't eat nuts.", "user", "user's brother", "body", None, "limits_of_others"),
+    ("The user's sister is allergic to nuts.", "user", "user", "body", None, "limits_of_others"),
+    ("The user's little brother Teo can't eat nuts.", "user", "user", "body", None, "limits_of_others"),
+    ("The user's dog can't have grapes.", "user", "user", "body", None, "limits_of_others"),
+    ("Bram can't eat gluten.", "cousin", "user", "diet", None, "limits_of_others"),
+    ("Bram can't eat gluten.", "user", "cousin", "diet", None, "limits_of_others"),
+    ("The user's mum thinks the user should not drive.", "user", "user", "body", None, "limits"),
+    ("The user's mum thinks nuts are deadly.", "user", "user", "body", None, "limits_of_others"),
+    ("The user's sister is a vet.", "sister", "sister", None, "professional", "relationships"),
+    ("The user is a vet.", "user", "user", None, "professional", "professional"),
+    ("The user is a vet.", "user", "user", None, "hobbies", None),
+    ("The user is a vet.", "user", "user", None, "limits", None),  # only a kind makes a limit
+    ("The user is a vet.", "user", "user", None, None, None),
 ])
-def test_a_limit_of_somebody_else_is_never_the_users_own(content, writer, checker, section, place):
-    claim = Claim("fact", content, about=writer, section=section)
-    assert card_section(claim, {**SUPPORTED, "about": checker}) == place
-    if section != "limits":  # the second call saw what the first forgot
-        limit = card_section(claim, {**SUPPORTED, "about": checker, "limit": True})
-        assert limit in ("limits", "limits_of_others")
-    assert card_section(Claim("pattern", content, section=section), SUPPORTED) is None
+def test_a_limit_of_somebody_else_is_never_the_users_own(content, writer, checker, limit, section, place):
+    claim = Claim("fact", content, about=writer, section=section, limit=limit)
+    assert card_section(claim, {**SUPPORTED, "about": checker, "limit": limit}) == place
+    pattern = Claim("pattern", content, section=section)
+    assert card_section(pattern, SUPPORTED) is None
+
+
+HURT, OTHER = ("body", "fear", "diet"), ("house", "promise", "money")
+
+
+@pytest.mark.parametrize("writer", [None, *HURT, *OTHER])
+@pytest.mark.parametrize("checker", [None, "nonsense", True, *HURT, *OTHER])
+def test_the_checker_decides_and_the_writer_can_only_add_what_hurts(writer, checker):
+    """A missed allergy can hurt. "Will not buy the red one" is no budget."""
+    verdict = {**SUPPORTED, "limit": checker}
+    named = checker if checker in (*HURT, *OTHER) else writer if writer in HURT else None
+    assert limit_kind(Claim("fact", "The user x.", limit=writer), verdict) == named
+    in_pattern = limit_kind(Claim("pattern", "The user x.", limit=writer), verdict)
+    assert in_pattern == (named if named in HURT else None)
+
+
+@pytest.mark.parametrize(("limit", "verdict", "why"), [
+    (None, {"lasts": False}, ONE_MOMENT),
+    ("money", {"lasts": False}, ONE_MOMENT),
+    ("body", {"lasts": False}, None),            # a broken arm heals, and matters until then
+    (None, {"lasts": False, "limit": "fear"}, None),
+    (None, {"clear": False}, UNNAMED),
+    ("body", {"clear": False}, UNNAMED),
+])
+def test_a_moment_and_what_nobody_can_place_are_refused(limit, verdict, why):
+    assert accept(Claim("fact", "The user x.", limit=limit), {**SUPPORTED, **verdict}) == why
+
+
+@pytest.mark.parametrize(("content", "limit", "why"), [
+    ("The user's printer is currently broken.", None, NO_DATE),
+    ("The user is asking about the older model.", None, NO_DATE),
+    ("The user currently has 40 a week.", "money", NO_DATE),
+    ("The user's printer was broken for now in May 2026.", None, None),
+    ("The user currently can't lift anything.", "body", None),
+    ("The user thinks such an action is wrong.", None, UNNAMED),
+    ("The user thinks doing this is wrong.", None, UNNAMED),
+    ("The user finds such a thing cruel.", "body", UNNAMED),
+    ("The user thinks fox hunting is wrong.", None, None),
+])
+def test_words_of_the_moment_and_pointers_are_seen_by_code(content, limit, why):
+    assert form_problem(Claim("fact", content, limit=limit)) == why
+    # More evidence for a statement that stands is not judged by its words again.
+    assert form_problem(Claim("fact", content, limit=limit, adds_to=_known(content))) is None
+
+
+async def test_a_quote_may_say_currently(desk):
+    note = await desk.note("the printer is currently in the garage next to my bike")
+    claim = await desk.check("The user has a bike.", (note, "next to my bike"))
+    assert claim.refused is None
+
+
+async def test_3d_is_a_word_and_no_number(desk):
+    note = await desk.note("ive got a printer from prusa")
+    assert (await desk.check("The user has a 3D printer.", (note, "a printer from prusa"))).refused is None
+    refused = (await desk.check("The user has 7 printers.", (note, "a printer from prusa"))).refused
+    assert "number" in refused

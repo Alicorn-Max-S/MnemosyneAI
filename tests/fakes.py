@@ -26,7 +26,7 @@ from mnemosyne.pipeline.extraction import Extraction, Reply, Source, build
 # What the second call says of a statement that follows from its quotes.
 SUPPORTED = {
     "about": "user", "meant": True, "over": False, "adds": None, "verdict": "supported",
-    "same_as": None, "limit": False, "keeps": None,
+    "clear": True, "lasts": True, "same_as": None, "harm": None, "limit": None, "keeps": None,
 }
 
 
