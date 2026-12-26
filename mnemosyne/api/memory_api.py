@@ -226,13 +226,15 @@ class MemoryAPI:
         if self._llm_settings is not None:
             self.configure_llms(self._llm_settings)
         elif llm_provider.api_key():
-            self._deriver = Deriver.from_provider(
+            client = Deriver.from_provider(
                 llm_provider, slot=self._gate(llm_provider).message
             )
+            # One model does both, and also looks again at what code refused.
+            self._deriver = SplitDeriver(client, client)
             self._llm_slots = llm_provider.max_concurrency
             # Someone waits for this one's answers, so it does not queue behind messages.
             reflect_client = Deriver.from_provider(llm_provider)
-            self._llm_clients += [self._deriver, reflect_client]
+            self._llm_clients += [client, reflect_client]
             logger.info(
                 "LLM client uses %s (%s)", llm_provider.name, llm_provider.model
             )

@@ -11,7 +11,7 @@ from mnemosyne.api.memory_api import MemoryAPI
 from mnemosyne.dreamer import ChatBatchClient, GeminiClient, create_dreamer_backend
 from mnemosyne.dreamer.task_builder import build_verify_requests
 from mnemosyne.llm import LLMConfigError, get_provider, provider_from_env
-from mnemosyne.pipeline.deriver import Deriver
+from mnemosyne.pipeline.deriver import Deriver, SplitDeriver
 from mnemosyne.pipeline.extraction import Source
 from mnemosyne.utils.jsonparse import parse_json_object
 from tests.fakes import FakeEmbedder
@@ -194,7 +194,10 @@ class TestMemoryAPI:
         api = MemoryAPI(str(tmp_path), embedder=FakeEmbedder(), llm_provider="tinker")
         await api.initialize()
         try:
-            assert "thinkingmachines" in api._deriver._base_url
+            # Split also with one model, or what code refused is never looked at again.
+            assert isinstance(api._deriver, SplitDeriver)
+            assert api._deriver._extractor is api._deriver._scorer
+            assert "thinkingmachines" in api._deriver._extractor._base_url
             assert isinstance(api._dreamer_backend, ChatBatchClient)
         finally:
             await api.close()
