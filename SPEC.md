@@ -53,6 +53,8 @@ mnemosyne/
 │   │   ├── messages.py         # Search over raw messages
 │   │   ├── render.py           # Note or message → dated line of text for a model
 │   │   ├── replacements.py     # Puts what holds now before what it replaced, marks conflicts
+│   │   ├── evidence.py         # Joins a statement and the words it rests on
+│   │   ├── peer_card.py        # The Peer Card, from live statements
 │   │   └── retriever.py        # Orchestrator
 │   ├── intelligence/
 │   │   ├── linker.py           # Cosine-similarity link creation (threshold 0.75)
@@ -61,7 +63,7 @@ mnemosyne/
 │   ├── dreamer/                # Background processing
 │   │   ├── dedup.py            # Merges word-for-word repeats
 │   │   ├── relations.py        # Same / update / conflict / separate, for pairs of similar notes
-│   │   ├── statements.py       # Standing facts, rules and patterns, and the Peer Card
+│   │   ├── statements.py       # Asks for standing facts, rules and patterns, and stores them
 │   │   ├── verify.py           # Checks the evidence behind every statement
 │   │   ├── backend.py          # Picks Gemini batch or a chat provider
 │   │   ├── gemini_client.py    # Gemini Batch API wrapper (google-genai SDK)
@@ -306,7 +308,8 @@ LINK_EXPANSION_TOP_SEEDS = 5
 
 # Static profile
 PROFILE_MAX_FACTS = 30                # limits are always included and do not count
-PROFILE_SECTIONS = ["limits", "preferences", "identity", "professional", "relationships"]
+PROFILE_LIMIT_SECTIONS = ["limits", "limits_of_others"]   # others: people and pets around the user
+PROFILE_SECTIONS = [*PROFILE_LIMIT_SECTIONS, "preferences", "identity", "professional", "relationships"]
 
 # ColBERT token dimensions
 COLBERT_TOKEN_DIM = 96
@@ -321,13 +324,19 @@ RELATION_SAID_BEFORE_CHARS = 300      # of the turn before a note that points at
 
 # Dreamer statements and their verification
 DREAM_NOTES_PER_CYCLE = 200
-STATEMENT_GROUP_NOTES = 40
+STATEMENT_NEW_NOTES = 20              # waiting notes per request; each is in exactly one
+STATEMENT_GROUP_NOTES = 40            # with the known notes most like them
 STATEMENT_NEIGHBOR_SIMILARITY = 0.60
-STATEMENT_SOURCE_CHARS = 1_000        # of each original message shown to the Dreamer
-STATEMENT_REPLY_CHARS = 500           # of the assistant reply that followed it
+STATEMENT_KNOWN_SHOWN = 15            # existing statements per request
+STATEMENT_REPLY_CHARS = 500           # of the assistant reply that followed a note
 STATEMENT_MAX_CHARS = 200
+STATEMENT_WHEN_MAX_CHARS = 300
+STATEMENT_QUOTE_MIN_WORDS = 3         # unless the note is shorter
 PATTERN_MIN_OCCASIONS = 2             # facts and rules need one quote
 VERIFY_CLAIMS_PER_REQUEST = 10
+VERIFY_SIMILAR_SHOWN = 5              # other statements that may say the same
+VERIFY_QUOTES_SHOWN = 12              # the newest ones behind a statement
+EVIDENCE_SHOWN = 3                    # quotes under a statement in results
 
 # Importance = emotional weight and cross-session frequency
 IMPORTANCE_EMOTIONAL_WEIGHT = 0.6
@@ -342,6 +351,7 @@ DREAMER_TEMPERATURE = 0.3
 DREAMER_POLL_INTERVAL = 30.0
 DREAMER_MAX_POLL_TIME = 86400
 DREAMER_LINK_TEMPERATURE = 0.3
+DREAMER_MAX_OUTPUT_TOKENS = 8_000     # requests without reasoning; now and then one never ends
 DREAMER_STATEMENT_TEMPERATURE = 0.3
 DREAMER_RELATION_TEMPERATURE = 0.1
 DREAMER_VERIFY_TEMPERATURE = 0.0
@@ -482,6 +492,7 @@ WEB_TOKEN_FILE = "access_token"       # in the data dir; used when MNEMOSYNE_TOK
 WEB_DREAM_FILE = "last_dream.json"       # in the data dir
 WEB_DREAM_INTERVAL_HOURS = 24
 WEB_DREAM_CHECK_SECONDS = 600
+WEB_DREAM_AFTER_CORRECTION_SECONDS = 180.0  # after the last of a burst of corrections
 WEB_SHUTDOWN_GRACE_SECONDS = 45.0     # must stay under stop_grace_period in deploy/compose.yaml
 ```
 
@@ -498,7 +509,7 @@ PRAGMA foreign_keys=ON;
 
 All PKs are TEXT (ULIDs). Timestamps: `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
 
-**Tables:** config, peers, sessions, messages, notes, links, task_queue, peer_profiles, entity_mentions, colbert_tokens, feedback_events, agent_topic_tracker, behavioral_notes, behavioral_evidence, behavioral_guidelines, session_reviews. See `sqlite_store.py` for full DDL. The critical table is **notes**:
+**Tables:** config, peers, sessions, messages, notes, links, task_queue, entity_mentions, colbert_tokens, feedback_events, agent_topic_tracker, behavioral_notes, behavioral_evidence, behavioral_guidelines, session_reviews. See `sqlite_store.py` for full DDL. The critical table is **notes**:
 
 | Column group | Columns |
 |---|---|
@@ -556,7 +567,7 @@ A `supersedes` link counts only while its source note is not invalidated.
 |---|---|
 | 2 | Rebuild `notes_fts` with the porter tokenizer. Undo merges made by similarity alone: clear `canonical_note_id`, reset `evidence_count` to 1, and return those notes to dedup and the Dreamer. Invalidate the copies of a corrected note that were merged with it and have its exact wording. Add the columns that older version 1 databases lack |
 | 3 | The new `notes` columns for exact words, context, trust and time; `messages.trust`; `messages_fts` and `message_chunks`, with an index task for every stored user message, and for notes that have a "when it matters" line or no source message. Set the source span and passage of notes whose text is in their message, and date them by it. Rebuild `notes_fts` with `clear_text`. A note whose text is not there was rewritten by the old Extractor: queue its message again, unless one of the message's notes is invalidated. The rewritten note stays until the task saves the exact words and is invalidated in that same transaction, because a server without a key may not run the task for a long time |
-| 4 | `notes.statement_kind` and `notes.card_section`. Invalidate old inferences, which were saved without evidence, return every note to the Dreamer, and clear `peers.static_profile` |
+| 4 | `notes.statement_kind` and `notes.card_section`. A user's correction of an old inference was stored as an inference itself: it becomes an observation with user trust. Then invalidate the old inferences, which were saved without evidence, delete `contradicts` links without quotes, return every note to the Dreamer, and clear `peers.static_profile`. New databases have neither that column nor `peer_profiles` |
 | 5 | `source` and `source_id` on sessions and messages with their indexes, and `forgotten_sources` |
 | 6 | The four behavioral tables |
 
@@ -712,7 +723,8 @@ Behavioral rows never enter `notes`, `notes_fts`, `links`, `colbert_tokens` or Z
 - `get_feedback_events(peer_id, limit=50)` → return recent feedback events.
 - `invalidate_note(note_id, invalidated_by)` → in one transaction: invalidate the note and every note merged with it, then `retire_dependents()`.
 - `supersede_note(old_id, new_id, old_quote, new_quote)` → add the `supersedes` link from new to old, with the words of the old note that no longer hold, then `retire_dependents()`. Refuses a link that would close a cycle.
-- `retire_dependents(note_ids)` → invalidate the statements (`note_type = "inference"` only) with a `derived_from` link to any of them, and set `dreamed_at` to NULL on the evidence that remains so the next cycle can look again. The Peer Card is built from live statements, so it changes in the same moment.
+- `retire_dependents(note_ids)` → invalidate the statements (`note_type = "inference"` only) with a `derived_from` link to any of them or to a note of the same message whose passage holds their words, because the Dreamer read those too. Set `dreamed_at` to NULL on the evidence that remains so the next cycle can look again. The Peer Card is built from live statements, so it changes in the same moment.
+- `get_statements(peer_id)`, `get_corrected_statements(peer_id)`, `get_evidence(statement_ids)`, `get_opposing(note_ids)` → the live statements, those the user corrected with the time of that, the live notes and quotes behind each, and the notes that contradict a note while both still hold.
 - `get_notes_by_qvalue(peer_id, limit)` → notes sorted by q_value descending.
 
 ---
@@ -896,7 +908,7 @@ Scores cannot reveal that a question has no answer. The best match for a questio
 
 ### render.py — text for a model
 
-`render_note(result)` and `render_message(result)` are used wherever memory reaches an LLM: the reflect prompt, the Dreamer and `get_context()`. The user's words are always in quotation marks and dated. The clear version follows as the meaning, and the passage whenever it says more than the quote. A passage next to a clear version stays, because it is the only thing that shows a word filled in wrongly. A context the user said themselves is "about what the user said before", never something they were answering. If part of a passage was since corrected or replaced, that is noted after it. The Dreamer's are not in quotation marks and name their newest evidence.
+`render_note(result)` and `render_message(result)` are used wherever memory reaches an LLM: the reflect prompt, the Dreamer and `get_context()`. The user's words are always in quotation marks and dated. The clear version follows as the meaning, and the passage whenever it says more than the quote. A passage next to a clear version stays, because it is the only thing that shows a word filled in wrongly. A context the user said themselves is "about what the user said before", never something they were answering. If part of a passage was since corrected or replaced, that is noted after it. The Dreamer's statements are not in quotation marks. Up to `EVIDENCE_SHOWN` quotes they rest on follow, first those the search found itself, then the newest, and then whatever the user said against them.
 
 ```
 2026-06-10, user: "my rent's $1400 now"
@@ -937,8 +949,10 @@ Generates typed bidirectional links between notes using embedding cosine similar
 
 What an agent should always know, without having to search for it. An allergy must not depend on whether "help me plan dinner" happens to match it.
 
-- It is not stored and no model writes it as a whole. `get_static_profile(peer_id)` collects the live "fact" and "rule" statements that have a `card_section`, so every line has verified evidence, and a corrected fact is gone at once.
-- Sections, in order: **limits** (allergies, things the user cannot or will not do), **preferences**, **identity**, **professional**, **relationships**. How the user likes to be talked to is behavioral memory.
+- It is not stored and no model writes it as a whole. `get_static_profile(peer_id) → PeerCard` (`retrieval/peer_card.py`) collects the live "fact" and "rule" statements that have a `card_section`, so every line has verified evidence, and a corrected fact is gone at once. `render_peer_card(card)` turns it into text for a model.
+- Sections, in order: **limits** (what the user cannot, must not or will not do: allergies, injuries, fears, budgets, promises, rules of the house), **limits of others** (the same for people and pets around the user, so that a sister's allergy never reads as the user's), **preferences**, **identity**, **professional**, **relationships**. How the user likes to be talked to is behavioral memory and has no section.
+- One of the two models calling something a limit is enough. It counts as the user's own only if both say it is about the user and the statement does not begin with somebody else.
+- **It has to be loaded in every conversation.** In two of the test stores, search did not bring a fear of boats into the first ten for "plan a long weekend on one of the islands".
 - Limits are always all included. The other sections share `PROFILE_MAX_FACTS`, highest importance first.
 - **No expertise/skill level.** This causes models to over-anchor. Expertise lives in dynamic memory.
 
@@ -1023,26 +1037,30 @@ System prompts for each factual Dreamer task, as string constants. All require J
 
 **`LINK_GENERATION_PROMPT`** — given a set of notes, identify which pairs should be linked, with link type and strength. Types offered: semantic, causal, temporal, supports. Code drops any other type and any unknown note ID. Return `{"links": [{"source_id": ..., "target_id": ..., "link_type": ..., "strength": ...}]}`.
 
-**`STATEMENT_PROMPT`** — given a group of related notes with dates, the messages they came from, the assistant reply that followed each, and the statements already drawn from them. This is where broad ideas come from: "doesn't eat a, b or c". Return:
+**`STATEMENT_PROMPT`** — given a group of numbered notes with dates, clear versions and passages, the assistant reply that followed each, and the statements that exist already. The second try also gets what was refused and why. Reasoning is off: it found the same facts and took three times as long. This is where broad ideas come from: "doesn't eat a, b or c". Return:
 
 ```json
 {"statements": [{"kind": "fact",
                  "content": "The user is allergic to shellfish",
                  "when": "Matters when planning meals, ordering food or choosing a restaurant",
-                 "card_section": "limits",
+                 "about": "user",
+                 "section": "limits",
                  "keywords": ["shellfish", "allergy"],
-                 "evidence": [{"note_id": "...", "quote": "shrimp made my throat close up again"}],
-                 "disputed_by": null}],
- "supported": [{"statement_id": "...", "evidence": [{"note_id": "...", "quote": "..."}]}]}
+                 "evidence": [{"n": 4, "quote": "shrimp made my throat close up again"}],
+                 "disputed_by": null, "replaces": null}],
+ "supported": [{"id": "S2", "evidence": [{"n": 7, "quote": "..."}]}],
+ "nothing": [1, 2]}
 ```
 
 - **fact** and **rule**: something that stays true ("is allergic to", "never flies"). One explicit quote is enough. Restating a single note broadly is the point here.
 - **pattern**: "usually", "tends to". Needs evidence from two occasions.
 - An uncertain or second-hand source gives an uncertain or second-hand statement: "The user might switch to Go", "According to the user's father, ...".
 - If the assistant disputed what the user claimed, `disputed_by` quotes the assistant's words. The statement then says what the user believes, not that it is so.
-- `card_section` is set only for something an agent should know in every conversation.
+- `section` is set only for something an agent should know in every conversation.
+- `replaces` names an existing statement that this one makes wider. The old one goes only if the second call says that the new one `keeps` everything it said.
+- `when` names everyday situations in broad words, not the statement's own. In one test that moved a fear from below tenth place to first.
 
-**`VERIFY_PROMPT`** — given statements with their quotes, passages, dates and "disputed" quotes, plus the nearest existing statements. It does not see the reasoning or the other notes. Two questions: does every part of the statement follow from the quotes as they are meant in their passages, with nothing made more certain, more general or more current than they are? Does it say the same as an existing one? Return `{"verdicts": [{"n": 1, "verdict": "supported" | "partly" | "unsupported", "same_as": "statement_id" | null}]}`.
+**`VERIFY_PROMPT`** — given statements with their quotes, passages, dates and the assistant's replies, plus the most similar statements. It does not see the first model's reasoning or the other notes. It reasons, because without that, second-hand and disputed claims passed as facts. It answers in this order, so that it has named what is wrong before it judges: `about` (whom), `meant` (no joke or exaggeration, not taken back), `over`, `adds` (what the statement says and the quotes do not), `verdict` ("supported", "partly", "unsupported"), `same_as`, `limit` and `keeps`. Every part has to agree before a statement is stored.
 
 **`RELATION_PROMPT`** — given numbered pairs of dated notes. Return `{"relations": [{"pair": 1, "kind": "several" | "single" | "fixed", "still": true | false, "relation": "same" | "update" | "conflict" | "separate", "quote_a": ..., "quote_b": ...}]}`.
 
@@ -1054,9 +1072,9 @@ Constructs request payloads in one format, which both backends accept.
 
 **`build_relation_requests(pairs) → list[dict]`** — `RELATION_PAIRS_PER_REQUEST` pairs each.
 
-**`build_statement_requests(groups) → list[dict]`** — one request per group. A group starts from a note that has none yet and adds its nearest notes above `STATEMENT_NEIGHBOR_SIMILARITY`, up to `STATEMENT_GROUP_NOTES`, **from the whole store and not only this cycle**. A day's new notes rarely hold a pattern on their own. Merged and agent notes, notes that were replaced as a whole and existing statements are not offered as evidence. A note of which a part was replaced is offered with that part marked, because the rest still holds ("has a sister Ana"). Each note carries up to `STATEMENT_SOURCE_CHARS` of its message and `STATEMENT_REPLY_CHARS` of the reply.
+**`build_statement_requests(groups) → list[dict]`** — one request per group. `StatementMaker.groups()` packs the waiting notes, `STATEMENT_NEW_NOTES` per group and each in exactly one, with similar ones and **all notes of one message together**: they stand in each other's passages, and a quote counts only if its note is in the request. Then it adds the nearest notes above `STATEMENT_NEIGHBOR_SIMILARITY`, up to `STATEMENT_GROUP_NOTES`, **from the whole store and not only this cycle**, because a day's new notes rarely hold a pattern on their own. Merged and agent notes, notes that were replaced as a whole and notes that wait for a later cycle are not offered. A note of which a part was replaced is offered with that part marked, because the rest still holds ("has a sister Ana"). Words of a passage that were corrected since are shown as "[words that no longer hold]".
 
-**`build_verify_requests(statements) → list[dict]`** — `VERIFY_CLAIMS_PER_REQUEST` statements each.
+**`build_verify_requests(items) → list[dict]`** — `VERIFY_CLAIMS_PER_REQUEST` statements each.
 
 Each function returns request dicts in the format expected by `GeminiClient.submit_batch()`:
 ```python
@@ -1066,21 +1084,24 @@ Each function returns request dicts in the format expected by `GeminiClient.subm
         "system_instruction": {"parts": [{"text": system_prompt}]},
         "temperature": temp,
         "response_mime_type": "application/json",
+        # Without reasoning also: "thinking_config": {"thinking_level": "minimal"}, "max_output_tokens": ...
     },
 }
 ```
+
+Links, relations and statements run without reasoning, the check with it. Every request to a chat provider has a time limit for the whole reply, not only for the wait between bytes.
 
 ### Processor (processor.py)
 
 Writes results back into SQLite and Zvec.
 
-**`DreamerProcessor.__init__(db, note_writer)`**
+**`DreamerProcessor.__init__(db)`**
 
 **`DreamerProcessor.process_links(results) → int`** — parses link JSON, creates links in SQLite. Returns count created. Skips duplicates (UNIQUE constraint).
 
 **`DreamerProcessor.process_relations(results, pairs) → RelationCounts`** — applies the table in Relations.
 
-**`DreamerProcessor.process_statements(results, peer_id) → StatementCounts`** — stores verified statements through NoteWriter with `note_type="inference"`, `provenance="inferred"`, `created_at` of the newest evidence, "permanent" durability for facts and rules and "contextual" for patterns, and a `derived_from` link to each piece of evidence. The link's metadata holds the quote and any `disputed_by`.
+**`StatementMaker.process_statements(peer_id, claims, verdicts) → StatementCounts`** (statements.py) — stores verified statements through NoteWriter with `note_type="inference"`, `provenance="inferred"`, `created_at` of the newest evidence, "permanent" durability for facts and rules and "contextual" for patterns, and a `derived_from` link to each piece of evidence. The link's metadata holds the quote and any `disputed_by`.
 
 All processors are best-effort: failures are logged, never block the cycle.
 
@@ -1088,10 +1109,13 @@ All processors are best-effort: failures are logged, never block the cycle.
 
 No statement is stored because a model said so.
 
-1. **In code.** Every cited note must exist, belong to the peer, have been in the request, carry user trust, and be neither invalidated nor a statement itself. Every quote must be found by `find_quote` in the user's source message (or in the note, when it has none), at word boundaries, and be at least three words long unless the note is shorter. `disputed_by` must be in the assistant's reply. Quotes pass through `widen_quote`, so the check in step 2 sees the "not" or "if" around them. Evidence that fails is dropped. A fact or rule needs one quote left. A pattern needs `PATTERN_MIN_OCCASIONS` occasions. A statement over `STATEMENT_MAX_CHARS` or with an unknown kind is dropped.
-2. **By a second call** that sees only the statement, its quotes and the passages around them. Anything but `supported` is dropped. Both steps are needed. Genuine quotes do not prove the conclusion, and LLM checks alone let most unsupported claims through.
+1. **In code** (`EvidenceChecker`). Every cited note must exist, belong to the peer, have been in the request, carry user trust, and be neither invalidated, replaced as a whole nor a statement itself. Every quote must be found by `find_quote` in the note's `content`, at word boundaries, and be at least `STATEMENT_QUOTE_MIN_WORDS` long unless the note is shorter. A quote that belongs to another note of the same request is moved there, since models often copy the right words and name the note next to them. Words that were replaced since are cut off. `disputed_by` must be in the assistant's reply. Quotes pass through `widen_quote`, so step 2 sees the "not" or "if" around them. Evidence that fails is dropped. A fact or rule needs one quote left, a pattern `PATTERN_MIN_OCCASIONS` occasions. A number that nothing around the quotes holds, and a doubt that became a certainty, are refused. For "the user's flatmate Jo", code adds the user's own words that say who Jo is.
+2. **By a second call** that sees only the statement, its quotes and what stands around them. Both steps are needed. Genuine quotes do not prove the conclusion, and LLM checks alone let most unsupported claims through. New evidence for an existing statement is checked the same way.
 3. **Repeats.** Word-for-word repeats, and those the second call marks `same_as`, add their evidence to the existing statement. `same_as` is refused when the numbers differ. Similarity only picks which existing statements the checker is shown.
-4. **Later.** When a source note is corrected, superseded or forgotten, `retire_dependents()` invalidates the statement and sends the remaining evidence back to the Dreamer.
+4. **A second try.** What was refused goes back once with the reason, because most of it only says a word too much. Jokes and what is over get none, unless it is a limit. What the user corrected gets none, and comes back only if they say it again.
+5. **Later.** When a source note is corrected, superseded or forgotten, `retire_dependents()` invalidates the statement and sends the remaining evidence back to the Dreamer.
+
+In a test with 60 messages and prompts fixed before, all six important things (an allergy, a fear, a budget, a promise, a house rule, an injury) reached the card. Of ten statements made slightly too strong, three passed, such as "is deaf in the left ear" for "my left ear has been useless". That is why the quotes are always shown.
 
 The same `find_quote` guards every other place a model cites someone: extraction, relations and behavioral notes. When a quote fails, the Extractor falls back to the whole message. Everything else is dropped.
 
@@ -1102,15 +1126,15 @@ The same `find_quote` guards every other place a model cites someone: extraction
 1. **Dedup.** Local.
 2. **Relations.** If this batch fails as a whole, stop: the notes stay waiting.
 3. **Links and statements**, on what is still current after step 2.
-4. **Verify** the statements, then store them. The Peer Card follows by itself.
+4. **Verify** the statements, then store them, and try once more what was refused. The Peer Card follows by itself.
 5. **Entity graph.** Local.
 6. **Behavioral review**, then **distillation** and the choice of guidelines (see Behavioral Memory). Runs even when no notes are waiting.
 
-A note gets `dreamed_at` when every request of steps 2 and 3 that contained it returned a usable result. The others are retried next cycle, and repeating a step creates no duplicates. A failure in one step never undoes an earlier one.
+A note gets `dreamed_at` when every request of steps 2 and 3 that contained it returned a usable result and every statement drawn from it was judged. The others are retried next cycle, and repeating a step creates no duplicates. A failure in one step never undoes an earlier one.
 
 `CycleResult`: `notes_deduped`, `superseded`, `links_created`, `statements_found`, `statements_rejected`, `contradictions_found`, `sessions_reviewed`, `behaviors_recorded`, `guidelines`, `notes_dreamed`, `failed_note_ids`, `notes_waiting`, `sessions_waiting`, `requests_sent`, `requests_failed`, and `stopped` with its status and provider when there is no point in going on.
 
-The web app's `DreamRunner` repeats cycles until nothing is waiting or a cycle makes no progress. It tries each note once per run: one whose request failed waits for the next run, so that it is not paid for again and does not block those behind it. After a 401, a 402, a 429 that outlasted its retries, or two 403s without a success, the rest of a batch is not sent, the answers already received are applied, and the run ends.
+The web app's `DreamRunner` repeats cycles until nothing is waiting or a cycle makes no progress. It tries each note once per run: one whose request failed waits for the next run, so that it is not paid for again and does not block those behind it. When a correction retires a statement and the daily run is on, a run starts `WEB_DREAM_AFTER_CORRECTION_SECONDS` after the last correction, so that a limit does not stay off the card for a day. After a 401, a 402, a 429 that outlasted its retries, or two 403s without a success, the rest of a batch is not sent, the answers already received are applied, and the run ends.
 
 ---
 
@@ -1202,7 +1226,7 @@ Processes explicit and implicit feedback signals, routing them to Q-value update
 **`FeedbackProcessor.record_implicit(peer_id, session_id, note_ids, signal_type)`** — `signal_type` is `"positive"` (engaged response) or `"negative"` (topic change). Uses `QVALUE_IMPLICIT_POSITIVE` or `QVALUE_IMPLICIT_NEGATIVE`.
 
 **`FeedbackProcessor.record_correction(peer_id, session_id, note_id, correction_text) → Note`** — the memory correction flow:
-1. Create a replacement note through NoteWriter with `provenance="user_confirmed"`, `confidence=1.0`, `correction_of=note_id` and at least the old note's importance. It takes over any `supersedes` links the old note had.
+1. Create a replacement note through NoteWriter, always an observation, also when it corrects something the Dreamer wrote, with `provenance="user_confirmed"`, `confidence=1.0`, `correction_of=note_id` and at least the old note's importance. It takes over any `supersedes` links the old note had.
 2. `invalidate_note()` on the old note, which also retires the notes merged with it and the statements drawn from it, and so their lines in the Peer Card. Drop its confidence to `FEEDBACK_CORRECTION_CONFIDENCE` (0.3).
 3. Apply `QVALUE_NEGATIVE_REWARD` to the invalidated note.
 4. Record the event and return the replacement.
@@ -1509,6 +1533,7 @@ The **system block** changes only when a cycle runs, so an agent can cache it fo
 ```
 ## About the user
 Limits: <always all of them>
+Limits of people and pets around the user: <always all of them>
 <Peer Card: preferences, identity, professional, relationships>
 
 ## How this user likes to work
@@ -1617,6 +1642,8 @@ class RetrievalResult(BaseModel):
     passage_corrected_on: str | None = None
     passage_replaced_on: str | None = None
     context_role: str | None = None       # who wrote the words in context_quote
+    evidence: list[Evidence] = []         # what a Dreamer statement rests on
+    said_otherwise: list[dict[str, str]] = []   # what the user said against it: {"quote", "on"}
 ```
 
 ### MessageResult (models.py)
