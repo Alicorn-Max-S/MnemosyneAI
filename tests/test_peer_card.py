@@ -5,6 +5,7 @@ import pytest
 from mnemosyne.config import PROFILE_MAX_FACTS, PROFILE_SECTIONS
 from mnemosyne.models import NewNote, Note, RetrievalResult
 from mnemosyne.pipeline.note_writer import NoteWriter
+from mnemosyne.refinement.antisycophancy import apply_epsilon_exploration
 from mnemosyne.retrieval.evidence import add_evidence, fold, shown_notes
 from mnemosyne.retrieval.peer_card import build_peer_card, render_peer_card
 from mnemosyne.retrieval.render import render_note, unscored
@@ -170,3 +171,11 @@ async def test_marks_on_the_evidence_reach_the_line(world):
         'meaning: I live in Berlin with my sister Ana, of which "I live in Berlin" was replaced '
         'on 2026-05-01, which the assistant disputed: "no she isn\'t")'
     )
+
+
+async def test_exploration_never_trades_a_statement_for_its_own_words(world):
+    said = await world.say("nuts are out")
+    found = await world.conclude("The user eats no nuts.", said)
+    results = await fold(world.store, [_scored(found, 2), _scored(said, 1)])
+    explored = await apply_epsilon_exploration(results, world.peer_id, world.store, epsilon=1.0)
+    assert [r.note.id for r in explored] == [found.id]

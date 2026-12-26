@@ -17,16 +17,16 @@ Hostinger VPS: 4 vCPU, 16GB RAM, Ubuntu 24.04, Docker. CPU-only — no GPU.
 - `mnemosyne/models.py` — Pydantic data models
 - `mnemosyne/llm/` — LLM provider presets (Inworld, Tinker, NousResearch), chosen with `MNEMOSYNE_LLM_PROVIDER`, plus the per-job models and keys behind the web app's Settings tab; see SPEC.md "Environment Variables"
 - `mnemosyne/config.py` — all constants and configuration
-- `mnemosyne/intelligence/` — ColBERT reranker, A-MEM linker, static profiler
+- `mnemosyne/intelligence/` — ColBERT reranker, A-MEM linker
 - `mnemosyne/refinement/` — MemRL Q-values, user feedback, memory correction, adaptive routing, MemR3 reflective loop, anti-sycophancy guards
 - `tests/` — pytest test suite
 
 ## Commands
 - Use `python3` (not `python`) to run all commands.
 - Install: `python3 -m pip install -e ".[dev]"`
-- Test: `python3 -m pytest tests/ -v` — 610 tests (those that load the real models need Hugging Face access)
+- Test: `python3 -m pytest tests/ -v` — about 1,190 tests (those that load the real models need Hugging Face access)
 - Test single file: `python3 -m pytest tests/test_sqlite_store.py -v`
-- Phase 4 tests: `python3 -m pytest tests/test_reranker.py tests/test_linker.py tests/test_profiler.py tests/test_link_expansion.py tests/test_intelligence_pipeline.py -v`
+- Phase 4 tests: `python3 -m pytest tests/test_reranker.py tests/test_linker.py tests/test_link_expansion.py tests/test_intelligence_pipeline.py -v`
 - Phase 6 tests: `python3 -m pytest tests/test_qvalue.py tests/test_feedback.py tests/test_correction.py tests/test_router.py tests/test_reflective.py tests/test_antisycophancy.py tests/test_refinement_pipeline.py -v`
 
 ## Code Standards

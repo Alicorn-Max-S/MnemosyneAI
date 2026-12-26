@@ -8,7 +8,8 @@ import pytest
 from google.genai import types
 
 from mnemosyne.config import (
-        DREAMER_LINK_TEMPERATURE,
+    DREAMER_LINK_TEMPERATURE,
+    DREAMER_MAX_OUTPUT_TOKENS,
     DREAMER_RELATION_TEMPERATURE,
     DREAMER_STATEMENT_TEMPERATURE,
     DREAMER_VERIFY_TEMPERATURE,
@@ -256,7 +257,7 @@ class TestPrompts:
                      "disputed_by", "replaces", "supported", "refused",
                      *(s for s in PROFILE_SECTIONS if s != SECTION_LIMITS_OF_OTHERS)):
             assert f'"{word}"' in STATEMENT_PROMPT
-        for word in ("about", "meant", "over", "adds", "verdict", "same_as", "keeps", "kind"):
+        for word in ("about", "meant", "over", "adds", "verdict", "same_as", "limit", "keeps", "kind"):
             assert f'"{word}"' in VERIFY_PROMPT
         assert str(STATEMENT_MAX_CHARS) in STATEMENT_PROMPT
 
@@ -321,6 +322,7 @@ class TestBuildRelationRequests:
         request, = build_relation_requests(self._pairs(1))
         # Both backends know what to make of it; see ChatBatchClient.
         assert request["config"].pop("thinking_config") == {"thinking_level": "minimal"}
+        assert request["config"]["max_output_tokens"] == DREAMER_MAX_OUTPUT_TOKENS
         _assert_request_structure(request, DREAMER_RELATION_TEMPERATURE)
 
     def test_batches_are_numbered_from_one(self):

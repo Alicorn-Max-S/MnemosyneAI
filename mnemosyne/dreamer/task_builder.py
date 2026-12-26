@@ -5,6 +5,7 @@ import logging
 
 from mnemosyne.config import (
     DREAMER_LINK_TEMPERATURE,
+    DREAMER_MAX_OUTPUT_TOKENS,
     DREAMER_RELATION_TEMPERATURE,
     DREAMER_STATEMENT_TEMPERATURE,
     DREAMER_VERIFY_TEMPERATURE,
@@ -53,6 +54,7 @@ def _build_request(
     }
     if not reason:
         request["config"]["thinking_config"] = {"thinking_level": THINKING_MINIMAL}
+        request["config"]["max_output_tokens"] = DREAMER_MAX_OUTPUT_TOKENS
     return request
 
 

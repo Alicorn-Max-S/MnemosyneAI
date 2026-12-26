@@ -3,11 +3,15 @@
 import pytest
 
 from mnemosyne.dreamer.verify import (
+    IS_OVER,
+    NOT_MEANT,
+    USER_CORRECTED,
     Claim,
     EvidenceChecker,
     accept,
     card_section,
     evidence_quote,
+    may_try_again,
     read_verdicts,
 )
 from mnemosyne.models import NewNote, Note
@@ -212,6 +216,23 @@ async def test_a_number_must_come_from_somewhere(desk):
                              (words, words.content))).refused is None
 
 
+async def test_who_somebody_is_comes_with_the_users_words_for_it(desk, store):
+    milk = await desk.note("jo cant have milk so we got the oat one")
+    who = await desk.note("jo is my flatmate")
+    await desk.note("jo is not the flatmate i would have picked, but she is fine really")
+    claim = await desk.check("The user's flatmate Jo cannot have milk.", (milk, "jo cant have milk"))
+    assert claim.refused is None and [e.quote for e in claim.evidence][1:] == ["jo is my flatmate"]
+    # Not when it is there already, when nobody said so, or when it no longer holds.
+    claim = await desk.check("The user's flatmate Jo cannot have milk.", (milk, milk.content),
+                             (who, who.content))
+    assert len(claim.evidence) == 2
+    claim = await desk.check("The user's friend Jo cannot have milk.", (milk, milk.content))
+    assert len(claim.evidence) == 1
+    await store.invalidate_note(who.id)
+    claim = await desk.check("The user's sister Jo cannot have milk.", (milk, milk.content))
+    assert len(claim.evidence) == 1
+
+
 async def test_what_the_assistant_disputed_is_kept_in_its_own_words(desk):
     note = await desk.said("Garlic cures colds. Trust me", "Garlic cures colds",
                            reply="There is no  evidence for that, sadly.")
@@ -291,6 +312,15 @@ def test_every_part_of_a_verdict_has_to_agree(verdict, why):
     assert refused is None if why is None else why in refused
 
 
+@pytest.mark.parametrize(("section", "why", "again"), [
+    (None, "it says more than the quotes: daily", True),
+    (None, NOT_MEANT, False), (None, IS_OVER, False), (None, USER_CORRECTED, False),
+    ("limits", NOT_MEANT, True), ("limits", IS_OVER, True), ("limits", USER_CORRECTED, False),
+])
+def test_what_gets_a_second_try(section, why, again):
+    assert may_try_again(Claim("fact", "x", section=section, refused=why)) is again
+
+
 def test_verdicts_are_read_by_number():
     good = {"n": "2", **SUPPORTED}
     assert read_verdicts({"verdicts": [good, 3, {"n": 1}, {"verdict": "supported"}]}) == {2: good}
@@ -301,6 +331,8 @@ def test_verdicts_are_read_by_number():
 @pytest.mark.parametrize(("content", "writer", "checker", "section", "place"), [
     ("The user is allergic to nuts.", "user", "user", "limits", "limits"),
     ("The user's knee is injured.", "user", "user", "limits", "limits"),
+    ("The user and their brother spend at most 40.", "user", "user and brother", "limits", "limits"),
+    ("The user can't eat nuts.", "user", "user's brother", "limits", "limits_of_others"),
     ("The user's sister is allergic to nuts.", "user", "user", "limits", "limits_of_others"),
     ("The user's little brother Teo can't eat nuts.", "user", "user", "limits", "limits_of_others"),
     ("The user's dog can't have grapes.", "user", "user", "limits", "limits_of_others"),
@@ -314,4 +346,7 @@ def test_verdicts_are_read_by_number():
 def test_a_limit_of_somebody_else_is_never_the_users_own(content, writer, checker, section, place):
     claim = Claim("fact", content, about=writer, section=section)
     assert card_section(claim, {**SUPPORTED, "about": checker}) == place
+    if section != "limits":  # the second call saw what the first forgot
+        limit = card_section(claim, {**SUPPORTED, "about": checker, "limit": True})
+        assert limit in ("limits", "limits_of_others")
     assert card_section(Claim("pattern", content, section=section), SUPPORTED) is None

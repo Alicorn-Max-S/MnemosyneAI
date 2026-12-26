@@ -347,6 +347,7 @@ class Deriver:
         self._slot = slot or nullcontext
         self._extra_body = dict(extra_body or {})
         self._least_effort = least_effort(name, model)
+        self._timeout = timeout
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(timeout))
         self._headers = {
             "Content-Type": "application/json",
@@ -387,6 +388,7 @@ class Deriver:
         max_retries: int = DERIVER_MAX_RETRIES,
         retry_delays: list[float] = DERIVER_RETRY_DELAYS,
         reason: bool = True,
+        max_tokens: int | None = None,
     ) -> dict:
         """Send a chat completion request with retry logic. Returns parsed JSON content."""
         body = {
@@ -397,6 +399,8 @@ class Deriver:
         }
         if not reason and self._least_effort is not None:
             body["reasoning_effort"] = self._least_effort
+        if max_tokens is not None:
+            body["max_tokens"] = max_tokens
         if self._json_mode:
             body["response_format"] = {"type": "json_object"}
         parse_failures = 0
@@ -408,14 +412,16 @@ class Deriver:
 
         for attempt in range(max_retries):
             try:
-                async with self._slot():
+                # httpx limits only the wait for the next bytes. A reply that comes in
+                # drop by drop would never end, and the Dreamer with it.
+                async with self._slot(), asyncio.timeout(self._timeout):
                     response = await self._client.post(
                         f"{self._base_url}/chat/completions",
                         headers=self._headers,
                         json=body,
                     )
-            except httpx.HTTPError as exc:
-                logger.warning("HTTP error on attempt %d: %s", attempt + 1, exc)
+            except (httpx.HTTPError, TimeoutError) as exc:
+                logger.warning("HTTP error on attempt %d: %r", attempt + 1, exc)
                 if attempt < max_retries - 1:
                     await asyncio.sleep(_delay(attempt))
                     continue
@@ -466,6 +472,7 @@ class Deriver:
         max_retries: int = DERIVER_MAX_RETRIES,
         retry_delays: list[float] = DERIVER_RETRY_DELAYS,
         reason: bool = True,
+        max_tokens: int | None = None,
     ) -> dict:
         """Run a JSON-mode chat completion against the configured endpoint.
 
@@ -474,6 +481,7 @@ class Deriver:
         without standing up a second HTTP client. `max_retries` and
         `retry_delays` let a caller impose its own retry budget. With `reason`
         off, the model reasons as little as it can, whatever the job's level is.
+        `max_tokens` cuts a reply off that does not end.
 
         Raises:
             DeriverAPIError: On unrecoverable API errors or exhausted retries.
@@ -481,7 +489,7 @@ class Deriver:
         """
         return await self._call_api(
             messages, temperature, max_retries=max_retries, retry_delays=retry_delays,
-            reason=reason,
+            reason=reason, max_tokens=max_tokens,
         )
 
     async def extract(self, source: Source) -> Extraction:

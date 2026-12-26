@@ -95,6 +95,7 @@ class ChatBatchClient:
                     result = await self._client.call_json(
                         _to_messages(request), request["config"]["temperature"],
                         reason=thinking != THINKING_MINIMAL,
+                        max_tokens=request["config"].get("max_output_tokens"),
                     )
                     succeeded += 1
                     return result

@@ -1874,7 +1874,10 @@ class SQLiteStore:
         return [Note.from_row(dict(r)) for r in await cursor.fetchall()]
 
     async def retire_dependents(self, note_ids: list[str]) -> list[str]:
-        """Invalidate the inferences that rest on any of the given notes.
+        """Invalidate the inferences that rest on any of the given notes, or beside them.
+
+        Beside means on a note of the same message whose passage holds their words: the
+        Dreamer read those too.
 
         The other notes they rested on go back to the Dreamer, which can then
         conclude again from what is left. So does a note of which a part still
@@ -1885,7 +1888,16 @@ class SQLiteStore:
         """
         retired: list[str] = []
         async with self.transaction():
-            fallen = list(note_ids)
+            given = ", ".join("?" for _ in note_ids)
+            cursor = await self._db.execute(
+                f"""SELECT DISTINCT other.id FROM notes AS old
+                    JOIN notes AS other ON other.source_message_id = old.source_message_id
+                    WHERE old.id IN ({given}) AND other.is_invalidated = 0
+                      AND other.passage_start < old.source_end
+                      AND old.source_start < other.passage_end""",
+                note_ids,
+            )
+            fallen = list({*note_ids, *(row["id"] for row in await cursor.fetchall())})
             while fallen:
                 placeholders = ", ".join("?" for _ in fallen)
                 cursor = await self._db.execute(

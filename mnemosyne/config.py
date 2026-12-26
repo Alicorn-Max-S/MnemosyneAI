@@ -281,6 +281,9 @@ DREAMER_POLL_INTERVAL = 30.0
 DREAMER_MAX_POLL_TIME = 86400
 DREAMER_LINK_TEMPERATURE = 0.3
 LINK_NOTES_PER_REQUEST = 20
+# For requests that do not reason. Now and then a model repeats itself without end; the
+# reply is then cut off here, cannot be read, and is asked for again.
+DREAMER_MAX_OUTPUT_TOKENS = 8_000
 THINKING_MINIMAL = "minimal"          # Gemini's name for hardly any reasoning
 DREAMER_STATEMENT_TEMPERATURE = 0.3
 DREAMER_RELATION_TEMPERATURE = 0.1

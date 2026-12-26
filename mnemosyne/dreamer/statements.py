@@ -35,6 +35,7 @@ from mnemosyne.config import (
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.dreamer.verify import (
+    USER_CORRECTED,
     Claim,
     EvidenceChecker,
     accept,
@@ -42,7 +43,7 @@ from mnemosyne.dreamer.verify import (
     evidence_quote,
     words_gone,
 )
-from mnemosyne.models import Evidence, NewNote, Note
+from mnemosyne.models import Evidence, Message, NewNote, Note
 from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.retrieval.render import add_sources, note_fields, unscored
 from mnemosyne.retrieval.scorer import compute_importance
@@ -54,7 +55,7 @@ from mnemosyne.vectors.zvec_store import ZvecStore
 
 logger = logging.getLogger(__name__)
 
-USER_CORRECTED = "the user corrected this"
+_OUTDATED_MARK = "[words that no longer hold]"
 
 
 @dataclass
@@ -115,7 +116,7 @@ class StatementMaker:
                 del known[note_id]
             else:
                 gone[note_id] = words
-        waiting = [n.id for n in notes if n.id in known]
+        waiting = [n for n in notes if n.id in known]
         if not waiting:
             return []
 
@@ -182,12 +183,37 @@ class StatementMaker:
             note, fields = result.note, dict(note_fields(result))
             if note.source_message_id is not None:
                 message = await self._db.get_message(note.source_message_id)
+                if "passage" in fields:
+                    fields["passage"] = await self._passage(note, message)
                 if reply := await self._db.get_reply(message):
                     fields["assistant_replied"] = shorten(reply.content, STATEMENT_REPLY_CHARS)
             if gone.get(note.id):
                 fields["gone"] = gone[note.id]
             described[note.id] = fields
         return described
+
+    async def _passage(self, note: Note, message: Message) -> str:
+        """Return a note's passage without words that were corrected or replaced since.
+
+        Nothing is changed but what the model is shown. It would conclude the same again.
+        """
+        others = [
+            n for n in await self._db.get_notes_from_message(message.id)
+            if n.id != note.id and n.source_start is not None
+        ]
+        replaced = await self._db.get_replacements([n.id for n in others])
+        text = message.content[note.passage_start:note.passage_end]
+        own = (note.source_start - note.passage_start, note.source_end - note.passage_start)
+        # From the end, so that the places further left stay right.
+        for other in sorted(others, key=lambda n: n.source_start, reverse=True):
+            is_outdated = other.is_invalidated and other.invalidated_by is not None or (
+                other.id in replaced and replaced[other.id].is_whole
+            )
+            start = max(other.source_start, note.passage_start) - note.passage_start
+            end = min(other.source_end, note.passage_end) - note.passage_start
+            if is_outdated and start < end and (end <= own[0] or own[1] <= start):
+                text = f"{text[:start]}{_OUTDATED_MARK}{text[end:]}"
+        return text
 
     # ── What the model wrote ────────────────────────────────────────
 
@@ -449,21 +475,33 @@ class _Outdated(Exception):
 # ── Helpers ─────────────────────────────────────────────────────────
 
 
-def _pack(waiting: list[str], matrix: np.ndarray, row: dict[str, int]) -> list[list[str]]:
-    """Divide the waiting notes, oldest first, so that similar ones come together."""
-    left, packed = list(waiting), []
+def _pack(waiting: list[Note], matrix: np.ndarray, row: dict[str, int]) -> list[list[str]]:
+    """Divide the waiting notes, oldest first, so that similar ones come together.
+
+    The notes of one message stay together. They stand in each other's passages, and a
+    model quotes what it sees there, which counts only if that note is in the request.
+    """
+    messages: dict[str, list[str]] = {}
+    for note in waiting:
+        messages.setdefault(note.source_message_id or note.id, []).append(note.id)
+    size = STATEMENT_NEW_NOTES
+    left = [ids[i:i + size] for ids in messages.values() for i in range(0, len(ids), size)]
+    packed = []
     while left:
         group: list[str] = []
-        while left and len(group) < STATEMENT_NEW_NOTES:
-            seed = left.pop(0)
-            group.append(seed)
-            likeness = {i: float(matrix[row[i]] @ matrix[row[seed]]) for i in left}
-            near = sorted(
-                (i for i in left if likeness[i] >= STATEMENT_NEIGHBOR_SIMILARITY),
-                key=likeness.__getitem__, reverse=True,
-            )[:STATEMENT_NEW_NOTES - len(group)]
-            group += near
-            left = [i for i in left if i not in near]
+        while seed := next((u for u in left if len(group) + len(u) <= size), None):
+            left.remove(seed)
+            group += seed
+            likeness = {
+                unit[0]: float((matrix[[row[i] for i in unit]] @ matrix[[row[i] for i in seed]].T).max())
+                for unit in left
+            }
+            for unit in sorted(left, key=lambda u: likeness[u[0]], reverse=True):
+                if likeness[unit[0]] < STATEMENT_NEIGHBOR_SIMILARITY:
+                    break
+                if len(group) + len(unit) <= size:
+                    left.remove(unit)
+                    group += unit
         packed.append(group)
     return packed
 

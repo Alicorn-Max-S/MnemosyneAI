@@ -1,5 +1,6 @@
 """The Extractor picks quotes and the Scorer labels them, over a scripted chat API."""
 
+import asyncio
 import json
 from datetime import datetime
 from unittest.mock import AsyncMock
@@ -9,7 +10,7 @@ import httpx
 import pytest
 
 from mnemosyne.config import EXTRACT_MAX_CHARS
-from mnemosyne.pipeline.deriver import Deriver, DeriverParseError, SplitDeriver, VerbatimDeriver
+from mnemosyne.pipeline.deriver import Deriver, DeriverAPIError, DeriverParseError, SplitDeriver, VerbatimDeriver
 from mnemosyne.pipeline.extraction import Extraction, Source, Turn
 from tests.fakes import extracted
 
@@ -225,3 +226,29 @@ async def test_verbatim_keeps_everything():
     source = _source("  Am I? Kidding.\n")
     result = await VerbatimDeriver().extract(source)
     assert _texts(source, result) == [source.text]
+
+
+async def test_a_reply_that_never_ends_is_given_up():
+    """Bytes keep coming, so no single read takes too long."""
+    asked = 0
+
+    async def _drip(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal asked
+        asked += 1
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+        try:
+            while True:
+                writer.write(b" ")
+                await writer.drain()
+                await asyncio.sleep(0.02)
+        except ConnectionError:
+            writer.close()
+
+    server = await asyncio.start_server(_drip, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    deriver = Deriver(api_key="k", base_url=f"http://127.0.0.1:{port}", timeout=0.2)
+    with pytest.raises(DeriverAPIError):
+        await deriver.call_json([], 0.0, max_retries=2, retry_delays=[0.0])
+    assert asked == 2
+    await deriver.close()
+    server.close()

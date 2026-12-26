@@ -147,7 +147,8 @@ async def apply_epsilon_exploration(
     if random.random() >= epsilon:
         return list(results)
 
-    exclude = [r.note.id for r in results]
+    # The words behind a statement are part of its result and no news.
+    exclude = [i for r in results for i in (r.note.id, *(e.note.id for e in r.evidence))]
     note = await db.get_random_note(peer_id, exclude_ids=exclude)
     if note is None:
         logger.debug("No eligible note for exploration on peer %s, skipping", peer_id)

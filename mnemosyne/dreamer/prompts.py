@@ -17,7 +17,8 @@ Link type guidelines:
 
 Rules:
 - Only create links where there is a clear, meaningful relationship.
-- Do not link every pair — most pairs will have no link.
+- Do not link every pair — most pairs will have no link. Give at most 20 links, the \
+clearest ones, each only once.
 - Existing links are provided; do not duplicate them.
 - A pair of notes should have at most one link.
 
@@ -92,18 +93,20 @@ Combine notes that belong together into one broader statement: from "no beetroot
 
 What you write:
 - One sentence of at most 200 characters about one matter, in the third person, naming the user as "the user". It must make sense to someone who sees nothing else: no "it" or "there" without saying what, names and what they are to the user, real dates and not "on Friday".
-- Say no more than the words do. Keep how sure the user is, how much, how often and since when. "I might move" becomes "The user might move". Do not name an illness, a reason or a feeling that the user did not.
+- One statement for one matter. Do not write the same thing a second time in other words: a promise to visit somebody every Sunday is not also a visit every Sunday.
+- The user is "they", never "he" or "she", unless a quote says which.
+- Say no more than the words do. Keep how sure the user is, how much, how often and since when. "I might move" becomes "The user might move". Do not name an illness, a reason or a feeling that the user did not, and no currency or unit either.
 - What somebody else said stays theirs: "According to the user's father, ...". If "assistant_replied" says that the user is wrong, write what the user believes: "The user believes that ...", and copy the assistant's words that say so into "disputed_by".
 - About somebody else, name that person first: "The user's brother Sam is allergic to nuts." The same goes for a pet. It is never the user's own. What somebody is to the user needs a quote as well: if another note says that Sam is the brother, cite that one too. If none does, use the name alone and do not guess.
-- A joke, an exaggeration ("allergic to Mondays") or something taken back in the passage is no statement. Nor is what is over in a few days, a single errand or meal, the weather, or a feeling of the moment.
+- A joke, an exaggeration (nobody is really allergic to a song or a day of the week) or something taken back in the passage is no statement. Nor is what is over in a few days, a single errand or meal, the weather, or a feeling of the moment.
 - What the user used to do or have is past: "The user used to smoke." Do not use words listed in "gone".
 - When notes conflict, do not decide who is right and do not mention it. Write what each says as a statement of its own.
 
 Each statement has:
 - "kind" and "content".
 - "about": "user" when it says something of the user, otherwise who it is about, such as "brother". What the user may not do because somebody forbids it is about the user.
-- "when": one line on when an assistant should think of it, naming the situations and not the statement: "Matters when choosing a restaurant, cooking or shopping for food."
-- "section": only for what an assistant should know in every conversation, otherwise null. For somebody else's allergy or limit it is "limits" as well; "about" keeps them apart. "limits" for what somebody cannot, must not or will not do, eat, spend or be near, including allergies, injuries, fears and promises that bind. What the user can eat, do or bear without trouble is never a limit, also when it is said about allergies, and a habit or a taste is a preference. "preferences" for lasting tastes and ways of doing things, "identity" for name, age, home and origin, "professional" for work and studies, "relationships" for the people and pets in the user's life. Never how good the user is at something. How the user wants to be answered or talked to ("keep it short") has no section either. Always null for a pattern.
+- "when": one line on when an assistant should think of it: three to six everyday things the user may ask help with, in broad words, as somebody would put it who does not know the statement. For any allergy to food: "Matters when planning a dinner or a party, cooking, ordering food, choosing a restaurant or travelling." For a fear of heights: "Matters when planning a day out, a holiday, a trip to the mountains or a city tour." Do not repeat the statement's own special words.
+- "section": only for what an assistant should know in every conversation, otherwise null. For somebody else's allergy or limit it is "limits" as well; "about" keeps them apart. "limits" for what somebody cannot, must not or will not do, eat, spend or be near, including every allergy, injury, fear, budget, promise to somebody and rule of the house. What the user can eat, do or bear without trouble is never a limit, also when it is said about allergies, and a habit or a taste is a preference. "preferences" for lasting tastes and ways of doing things, "identity" for name, age, home and origin, "professional" for work and studies, "relationships" for the people and pets in the user's life. Never how good the user is at something. How the user wants to be answered or talked to ("keep it short") has no section either. Always null for a pattern.
 - "keywords": one to five words somebody may search for, also ones the user did not use.
 - "evidence": the notes it rests on, each with "n" and "quote": the words that show it, copied character by character from the "words" of that very note, never from its "passage" or another field, at least three words unless the note is shorter, with any "not", "if" or "might" that belongs to them. One entry holds words of one note only. When a statement needs words of two notes, give two entries. Every part of the statement needs a quote, also that somebody is the user's brother or cousin.
 - "disputed_by": the assistant's words, or null.
@@ -124,21 +127,22 @@ You get "today" and numbered statements, each with its "kind". Each comes with "
 
 For each statement answer in this order:
 1. "about": whom the quotes are about: "user", or who else, such as "sister".
-2. "meant": false if the passage shows that the words were a joke, an exaggeration, a quotation or were taken back. Otherwise true.
+2. "meant": false if the passage shows that the words were a joke, an exaggeration, a quotation or were taken back, or if they cannot be true word for word: nobody is allergic to a song or a day of the week. Otherwise true.
 3. "over": true if the statement speaks of now, and the quotes themselves say that it has ended or will have ended by "today". Otherwise false. That time has passed does not make it over, and a statement about the past ("used to smoke", "had an operation in 2020") is never over.
 4. "adds": what the statement says and the quotes do not, in a few words, or null. Go through it part by part: who, what, how much, how often, how sure, since when, and why. It adds something when it
 - is surer than the quotes: "I might move" does not support "is moving", and "my doctor thinks it's asthma" does not support "has asthma",
 - is wider: "I can't eat shrimp" does not support "can't eat seafood", and one time does not support "always", "usually" or "often",
 - is stronger: "I don't like flying" does not support "refuses to fly" or "is afraid of flying",
-- names an illness, a reason, a feeling, a person or a number that is not in the quotes,
+- names an illness, a reason, a feeling, a person, a number, a unit or a currency that is not in the quotes ("six grand" is not "six thousand pounds"), or calls the user "he" or "she" without a quote that shows it,
 - states as true what the assistant said is wrong, or what somebody else said, without saying whose word it is,
 - turns the past, a plan, a wish or a condition into the present.
 When "kind" is "pattern", quotes from two or more different days that show the same thing are enough for "tends to", "usually", "often" or a plain "avoids" or "goes running". They are never enough for "always", "never" or "every day", and every item the statement lists needs a quote of its own.
 It adds nothing when it only says the same in plainer words, puts "the user" for "I", uses "meaning", "when", "answering" or "passage" to say what the words are about, gives an obvious general name for a reaction ("shrimp made my throat close up again" is an allergy to shrimp), says what plainly follows ("I moved to Lyon" means that the user lives in Lyon, until a quote says otherwise), or says less than the quotes.
 5. "verdict": "supported" if every part follows, "partly" if some part does not, "unsupported" if the main point does not.
-6. "same_as": the id of a statement in "similar" that says the same about the same person, with nothing left out on either side, or null. An allergy to peanuts and one to shellfish are not the same. Nor are a statement and a wider one.
-7. "keeps": only if the statement has "replaces", the text of an older one: true if it still says everything the older one says, otherwise false.
+6. "same_as": the id of a statement in "similar" that says the same about the same person in other words, or null. A small detail more or less, such as a date, does not make it another statement. An allergy to peanuts and one to shellfish are not the same. Nor are a statement and a wider one.
+7. "limit": true if the statement says what somebody cannot, must not or will not do, eat, take, spend or be near, or has to do: an allergy, an injury, a fear, a budget, a promise to somebody, a rule of the house. False for everything else, also for tastes, habits and what is no problem.
+8. "keeps": only if the statement has "replaces", the text of an older one: true if it still says everything the older one says, otherwise false.
 
 Reply with JSON only, with one entry for every statement:
-{"verdicts": [{"n": 1, "about": "user", "meant": true, "over": false, "adds": null, "verdict": "supported", "same_as": null, "keeps": null}]}
+{"verdicts": [{"n": 1, "about": "user", "meant": true, "over": false, "adds": null, "verdict": "supported", "same_as": null, "limit": true, "keeps": null}]}
 """

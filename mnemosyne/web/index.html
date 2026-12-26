@@ -253,14 +253,16 @@ function evidenceRows({ evidence = [], said_otherwise = [] }, onCorrected) {
       fix.remove();
       correctionEditor(line, e.note_id, e.meaning || e.words, status, text => {
         words.textContent = text;
+        for (const old of quote.querySelectorAll(".around")) old.remove();
         onCorrected();
       });
     };
-    return el("div", { className: "quote" }, words,
+    const quote = el("div", { className: "quote" }, words,
       ...(e.meaning ? [el("div", { className: "meta around", textContent: "Meaning: " + e.meaning })] : []),
       ...e.replaced_parts.map(p => el("div", { className: "meta around", textContent: "“" + p.quote + "” was replaced on " + dayOf(p.on) + "." })),
       ...(e.disputed_by ? [el("div", { className: "meta around", textContent: "The assistant disagreed: “" + e.disputed_by + "”" })] : []),
       line, status);
+    return quote;
   };
   const more = evidence.slice(SHOWN);
   return [

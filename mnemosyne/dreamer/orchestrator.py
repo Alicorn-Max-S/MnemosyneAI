@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from mnemosyne.config import (
     DREAM_NOTES_PER_CYCLE,
     LINK_NOTES_PER_REQUEST,
-    PROFILE_LIMIT_SECTIONS,
     RELATION_PAIRS_PER_REQUEST,
     VERIFY_CLAIMS_PER_REQUEST,
 )
@@ -18,7 +17,6 @@ from mnemosyne.dreamer.gemini_client import GeminiClient, GeminiError
 from mnemosyne.dreamer.processor import DreamerProcessor
 from mnemosyne.dreamer.relations import RelationFinder, read_relations
 from mnemosyne.dreamer.statements import (
-    USER_CORRECTED,
     Group,
     StatementMaker,
     read_statements,
@@ -29,7 +27,7 @@ from mnemosyne.dreamer.task_builder import (
     build_statement_requests,
     build_verify_requests,
 )
-from mnemosyne.dreamer.verify import Claim, read_verdicts
+from mnemosyne.dreamer.verify import Claim, may_try_again, read_verdicts
 from mnemosyne.graph.magma import MAGMAGraph
 from mnemosyne.models import Note
 from mnemosyne.pipeline.note_writer import NoteWriter
@@ -234,12 +232,8 @@ class DreamerOrchestrator:
             return failed
 
         refused = await self._judge(peer_id, groups, drawn, result, failed)
-        # A limit is worth a second try: the model is told what was wrong with it.
-        again = [
-            c for c in refused
-            if c.section in PROFILE_LIMIT_SECTIONS and c.adds_to is None
-            and c.refused != USER_CORRECTED
-        ]
+        # One second try: the model is told what was wrong with each.
+        again = [c for c in refused if may_try_again(c)]
         wanted = {note_id for c in again for note_id, _ in c.cited} & cycle
         if not wanted or result.stopped is not None:
             return failed
@@ -248,7 +242,7 @@ class DreamerOrchestrator:
         )
         if groups:
             drawn = await self._send(
-                build_statement_requests(groups), f"limits-{peer_id}", result
+                build_statement_requests(groups), f"again-{peer_id}", result
             )
             if result.stopped is None:
                 await self._judge(peer_id, groups, drawn, result, failed)

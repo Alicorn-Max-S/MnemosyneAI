@@ -146,6 +146,8 @@ def test_the_dreamer_runs_on_request_and_reasons(make_client, fake, tmp_path):  
             "You analy": "none", "You turn ": "none", "You check": "high",
         }
         assert last["statements_found"] == 1
+        # And only what does not think is kept from going on forever.
+        assert all(("max_tokens" in r) == (r["reasoning_effort"] == "none") for r in fake.requests)
     with make_client() as client:
         settings = client.get("/api/settings").json()
         assert settings["dream"]["last"] == last and settings["nightly"] is False

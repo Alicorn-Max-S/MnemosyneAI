@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from mnemosyne.config import (
     NOTE_TYPE_INFERENCE,
     PATTERN_MIN_OCCASIONS,
+    PROFILE_LIMIT_SECTIONS,
     PROFILE_SECTIONS,
     SECTION_LIMITS,
     SECTION_LIMITS_OF_OTHERS,
@@ -42,6 +43,9 @@ logger = logging.getLogger(__name__)
 
 STATEMENT_KINDS = (STATEMENT_FACT, STATEMENT_RULE, STATEMENT_PATTERN)
 VERDICT_SUPPORTED = "supported"
+NOT_MEANT = "it was not meant seriously"
+IS_OVER = "it is over"
+USER_CORRECTED = "the user corrected this"
 
 
 @dataclass
@@ -128,7 +132,15 @@ _OF_OTHERS = re.compile(
     rf"\s*(?:one\ of\ )?the\ user's\ (?:[\w-]+\ ){{0,2}}(?:{_FAMILY})\b(?!')",
     re.IGNORECASE | re.VERBOSE,
 )
+# "the user's flatmate Jo", "Jo, the user's flatmate" is left to the model.
+_INTRODUCED = re.compile(rf"(?i:the\ user's\ (?:[\w-]+\ ){{0,2}})((?i:{_FAMILY}))\ ([A-Z][\w-]+)", re.VERBOSE)
 _OF_USER = re.compile(r"\s*(?:the|this) user\b(?!')", re.IGNORECASE)
+
+
+def _says_who(text: str, who: str, name: str) -> bool:
+    """Whether a text holds both a name and what that person is to the user."""
+    words = set(re.findall(r"\w+", text))
+    return name in words and who in words
 
 
 def _digits(text: str) -> set[str]:
@@ -142,6 +154,11 @@ def _digits(text: str) -> set[str]:
 def is_user(about: str) -> bool:
     """Whether a model's word for who something is about means the user."""
     return about.strip().lower() in ("user", "the user")
+
+
+def includes_user(about: str) -> bool:
+    """Whether it means the user, perhaps with others: "user and brother"."""
+    return re.search(r"\buser\b(?!')", about, re.IGNORECASE) is not None
 
 
 def form_problem(claim: Claim) -> str | None:
@@ -201,6 +218,7 @@ class EvidenceChecker:
             claim.refused = f"no evidence left: {', '.join(dict.fromkeys(problems)) or 'none cited'}"
             return
         await self._widen(claim)
+        await self._introduce(claim, peer_id)
         claim.refused = await self._problem(claim)
 
     async def _widen(self, claim: Claim) -> None:
@@ -212,6 +230,32 @@ class EvidenceChecker:
             have = {e.note.id for e in claim.evidence}
             older = (await self._db.get_evidence([known.id])).get(known.id, [])
             claim.evidence += [e for e in older if e.note.id not in have]
+
+    async def _introduce(self, claim: Claim, peer_id: str) -> None:
+        """Add the user's words that say who somebody in the statement is.
+
+        "The user's flatmate Jo can't have milk" needs "jo is my flatmate" as well, which a
+        model forgets, and then the second call has to refuse a limit. The words have to
+        hold both the name and what the person is. Whether they mean that, it judges.
+        """
+        people = {(who.casefold(), name) for who, name in _INTRODUCED.findall(claim.content)}
+        said = [e.note.content.casefold() for e in claim.evidence]
+        missing = [
+            (who, name.casefold()) for who, name in people
+            if not any(_says_who(text, who, name.casefold()) for text in said)
+        ]
+        if not missing:
+            return
+        notes = [
+            n for n in await self._db.get_canonical_notes(peer_id) if n.trust == TRUST_USER
+        ]
+        for who, name in missing:
+            found = [n for n in notes if _says_who(n.content.casefold(), who, name)]
+            replaced = await self._db.get_replacements([n.id for n in found])
+            found = [n for n in found if n.id not in replaced]
+            if found:
+                note = min(found, key=lambda n: len(n.content))  # the plainest one
+                claim.evidence.append(Evidence(note=note, quote=note.content))
 
     async def _disputed(self, note: Note, quote: str | None) -> str | None:
         """Return the assistant's own words against a note, if it said them."""
@@ -308,6 +352,18 @@ def read_verdicts(reply: object) -> dict[int, dict] | None:
     return found or None
 
 
+def may_try_again(claim: Claim) -> bool:
+    """Whether a refused claim is worth one more try, with the reason in hand.
+
+    Most that are refused say a word too much, and what is true in them would be lost.
+    With a limit nothing but the user's own correction is final.
+    """
+    if claim.adds_to is not None or claim.refused == USER_CORRECTED:
+        return False
+    is_limit = claim.section in PROFILE_LIMIT_SECTIONS
+    return is_limit or claim.refused not in (NOT_MEANT, IS_OVER)
+
+
 def accept(claim: Claim, verdict: dict) -> str | None:
     """Say why the second call does not let a claim through, or None.
 
@@ -318,12 +374,12 @@ def accept(claim: Claim, verdict: dict) -> str | None:
     if isinstance(adds, str) and adds.strip().lower() not in ("", "null", "none", "nothing"):
         return f"it says more than the quotes: {adds.strip()}"
     if verdict.get("meant") is not True:
-        return "it was not meant seriously"
+        return NOT_MEANT
     if verdict.get("over") is not False:
-        return "it is over"
+        return IS_OVER
     if verdict["verdict"] != VERDICT_SUPPORTED:
         return "it does not follow from the quotes"
-    if not is_user(str(verdict.get("about"))) and _OF_USER.match(claim.content):
+    if not includes_user(str(verdict.get("about"))) and _OF_USER.match(claim.content):
         return "it is about somebody else"
     return None
 
@@ -331,15 +387,17 @@ def accept(claim: Claim, verdict: dict) -> str | None:
 def card_section(claim: Claim, verdict: dict) -> str | None:
     """Return the place of an accepted claim on the Peer Card, or None.
 
-    A limit is the user's own only if both models say so, each without knowing what the
-    other said, and the statement does not begin with somebody else.
+    One model that calls it a limit is enough, because a missed one can hurt. It is the
+    user's own only if both say so, each without knowing what the other said, and the
+    statement does not begin with somebody else.
     """
-    if claim.kind == STATEMENT_PATTERN or claim.section not in PROFILE_SECTIONS:
+    is_limit = claim.section in PROFILE_LIMIT_SECTIONS or verdict.get("limit") is True
+    if claim.kind == STATEMENT_PATTERN or not is_limit and claim.section not in PROFILE_SECTIONS:
         return None
     is_own = (
-        is_user(claim.about) and is_user(str(verdict.get("about")))
+        includes_user(claim.about) and includes_user(str(verdict.get("about")))
         and not _OF_OTHERS.match(claim.content)
     )
-    if claim.section in (SECTION_LIMITS, SECTION_LIMITS_OF_OTHERS):
+    if is_limit:
         return SECTION_LIMITS if is_own else SECTION_LIMITS_OF_OTHERS
     return claim.section if is_own else "relationships"

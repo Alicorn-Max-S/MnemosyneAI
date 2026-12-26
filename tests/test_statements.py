@@ -106,14 +106,14 @@ async def test_what_the_second_call_refuses_is_not_stored(world):
     await world.say("I went to the gym")
     result = await world.dream(
         lambda n, _: [statement("The user goes to the gym daily.", (1, "I went to the gym"))],
-        lambda item: {"adds": "daily", "verdict": "partly"},
+        lambda item: {"meant": False},
     )
     assert (result.statements_found, result.statements_rejected) == (0, 1)
     assert await world.statements() == [] and result.notes_waiting == 0
-    assert len(world.model.written) == 1  # no second try: this is no limit
+    assert len(world.model.written) == 1  # no second try for a joke
 
 
-async def test_a_refused_limit_gets_one_second_try(world):
+async def test_a_refused_statement_gets_one_second_try(world):
     await world.say(SHRIMP)
     too_strong = "The user nearly died of shrimp."
 
@@ -203,6 +203,26 @@ async def test_every_waiting_note_is_new_in_exactly_one_request(world):
     assert [(n["words"], n["new"]) for n in shown] == [
         ("thing7 other7", False), ("thing7 other7 again", True)
     ]
+
+
+async def test_the_notes_of_one_message_stay_together(world):
+    for i in range(30):
+        await world.say(f"thing{i} other{i}", "2026-03-01")
+    texts = [f"Red{i} fox{i}. Blue{i} sea{i}. Old{i} oak{i}." for i in range(8)]
+    session = await world.store.create_session(world.peer_id)
+    for text in texts:
+        message = await world.store.add_message(session.id, world.peer_id, "user", text)
+        parts = [part.strip() + "." for part in text.split(".") if part.strip()]
+        await world.writer.save(world.peer_id, [
+            NewNote(content=p, source_start=text.index(p), source_end=text.index(p) + len(p))
+            for p in parts
+        ], source_message_id=message.id)
+    await world.dream()
+    new = [{n["words"] for n in p["notes"] if n["new"]} for p in world.model.written]
+    assert max(map(len, new)) <= STATEMENT_NEW_NOTES and sum(map(len, new)) == 54
+    for i in range(8):
+        assert sum(f"Red{i} fox{i}." in words for words in new) == 1
+        assert any({f"Red{i} fox{i}.", f"Blue{i} sea{i}.", f"Old{i} oak{i}."} <= w for w in new)
 
 
 async def test_a_group_has_a_limit(world):
@@ -357,6 +377,31 @@ async def test_correcting_the_words_takes_the_statement_and_its_card_line_along(
     )
     assert await world.statements() == []
     assert (await build_peer_card(world.store, world.peer_id)).sections == {}
+
+
+async def test_a_correction_reaches_what_was_read_beside_the_words(world):
+    """A note stands in the passage of its neighbours, and the Dreamer reads that too."""
+    text = "Lilies everywhere. My chest got tight. Same as last year. Cake was good."
+    session = await world.store.create_session(world.peer_id)
+    message = await world.store.add_message(session.id, world.peer_id, "user", text)
+    parts = ["Lilies everywhere.", "My chest got tight.", "Same as last year."]
+    lilies, _, same = await world.writer.save(world.peer_id, [
+        NewNote(content=p, source_start=text.index(p), source_end=text.index(p) + len(p)) for p in parts
+    ], source_message_id=message.id)
+    chest, year = "The user's chest got tight from lilies.", "The user's chest got tight last year too."
+    await world.dream(lambda n, _: [statement(chest, (n[parts[1]], parts[1]), section="limits"),
+                                    statement(year, (n[parts[2]], parts[2]))])
+    assert len(await world.statements()) == 2
+    await world.feedback.record_correction(world.peer_id, None, lilies.id, "it was the incense")
+    assert await world.statements() == [year]  # the lilies are not in its passage
+
+    await world.dream()
+    shown = {n["words"]: n for n in world.model.written[0]["notes"]}
+    assert shown[parts[1]]["passage"] == (
+        "[words that no longer hold] My chest got tight. Same as last year."
+    )
+    assert "Lilies" not in str(world.model.written)
+    assert (await world.store.get_message(message.id)).content == text
 
 
 async def test_a_statement_the_user_corrected_does_not_come_back(world):
