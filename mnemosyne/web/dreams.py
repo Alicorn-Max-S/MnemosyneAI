@@ -18,6 +18,11 @@ from mnemosyne.config import (
 
 logger = logging.getLogger(__name__)
 
+# What a run reports as the last cycle left it. Everything else is added up.
+_AS_IT_IS_NOW = (
+    "notes_waiting", "sessions_waiting", "stopped", "stopped_status", "stopped_provider",
+)
+
 
 class DreamRunner:
     """At most one Dreamer run at a time, for one peer. A run is as many cycles as it takes."""
@@ -102,27 +107,41 @@ class DreamRunner:
     async def _run_cycles(self) -> dict:
         """Repeat cycles while each gets something done. Returns the totals.
 
-        A note is tried once per run. One whose request failed is left out of the
-        cycles that follow: it would be paid for again and again, and as the oldest
-        it would stand in the way of the rest. A run ends at once when the provider
-        refuses the account or a whole batch fails.
+        A note or conversation is tried once per run. One whose request failed is left out
+        of the cycles that follow: it would be paid for again and again, and as the first
+        in line it would stand in the way of the rest. A run ends at once when the provider
+        refuses the account or a whole batch about notes fails.
         """
         total: dict = {}
-        failed: set[str] = set()
+        failed_notes: set[str] = set()
+        failed_sessions: set[str] = set()
         while True:
-            result = await self._api.run_dreamer_cycle(self._peer_id, skip=failed)
+            result = await self._api.run_dreamer_cycle(
+                self._peer_id, skip=failed_notes | failed_sessions
+            )
             for name, value in asdict(result).items():
-                if name == "failed_note_ids":
+                if name in ("failed_note_ids", "failed_session_ids"):
                     continue
-                if name in ("notes_waiting", "stopped", "stopped_status", "stopped_provider"):
-                    total[name] = value  # as it is now
+                if name in _AS_IT_IS_NOW:
+                    total[name] = value
                 elif isinstance(value, bool):
                     total[name] = total.get(name, False) or value
                 else:
                     total[name] = total.get(name, 0) + value
-            newly_failed = set(result.failed_note_ids) - failed
-            failed |= newly_failed
-            is_done = result.notes_waiting <= len(failed)
-            if result.stopped or is_done or not (result.notes_dreamed or newly_failed):
+            newly_failed = (
+                {*result.failed_note_ids, *result.failed_session_ids}
+                - failed_notes - failed_sessions
+            )
+            failed_notes |= set(result.failed_note_ids)
+            failed_sessions |= set(result.failed_session_ids)
+            is_done = (
+                result.notes_waiting <= len(failed_notes)
+                and result.sessions_waiting <= len(failed_sessions)
+            )
+            has_moved = result.notes_dreamed or result.sessions_reviewed or newly_failed
+            if result.stopped or is_done or not has_moved:
                 return total
-            logger.info("Dreamer goes on: %d notes wait", result.notes_waiting)
+            logger.info(
+                "Dreamer goes on: %d notes and %d conversations wait",
+                result.notes_waiting, result.sessions_waiting,
+            )

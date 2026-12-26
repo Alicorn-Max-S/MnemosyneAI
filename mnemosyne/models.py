@@ -436,6 +436,44 @@ class FeedbackEvent(BaseModel):
         return cls(**data)
 
 
+class BehavioralNote(BaseModel):
+    """What the agent did and how the user reacted, or what follows from several of these.
+
+    The vector is left out: only a search needs it.
+    """
+
+    id: str
+    peer_id: str
+    kind: str                       # "direct" or "inference"
+    scope: str = "situational"
+    status: str = "active"
+    valence: str | None = None      # "mistake" or "success"
+    context: str | None = None
+    trigger: str | None = None
+    behavior: str | None = None
+    reaction: str | None = None
+    behavior_quote: str | None = None
+    reaction_quote: str | None = None
+    lesson: str
+    confirmation: str | None = None
+    is_standing_instruction: bool = False
+    signals: list[str] = Field(default_factory=list)
+    session_id: str | None = None
+    behavior_message_id: str | None = None  # the assistant message that holds its quote
+    source_message_id: str | None = None    # the user message that holds the reaction
+    strength: float = 0.0
+    created_at: str                 # when the user reacted
+    last_supported_at: str | None = None
+    updated_at: str
+
+    @classmethod
+    def from_row(cls, row: dict) -> "BehavioralNote":
+        """Construct from an aiosqlite Row dict."""
+        data = {name: value for name, value in dict(row).items() if name != "embedding"}
+        data["signals"] = json.loads(data["signals"])
+        return cls(**data)
+
+
 # ── Forgetting ──────────────────────────────────────────────────────
 
 
@@ -447,6 +485,7 @@ class ForgetItem(BaseModel):
     meaning: str | None = None     # the clear version of the words, if there is one
     note_id: str | None = None
     message_id: str | None = None
+    behavior_id: str | None = None  # of a behavioral note, whose lesson is in `words`
     why: str | None = None         # for what stays: why it is listed
 
 
@@ -473,8 +512,11 @@ class ForgetPreview(BaseModel):
     notes: list[ForgetItem]         # the memories that go
     conclusions: list[ForgetItem]   # what was concluded from them, and goes as well
     changed: list[ForgetItem]       # memories that stay, but lose what came from the words
+    behaviors: list[ForgetItem]     # what was learned there about how the user likes to work
     counts_again: list[ForgetItem]  # what a forgotten memory had replaced
-    stays: list[ForgetItem]         # its correction, and memories that say nearly the same
+    # Its correction, memories that say nearly the same, and what else was learned in the
+    # same conversation about how the user likes to work.
+    stays: list[ForgetItem]
     not_erased: list[NotErased]
     confirm_code: str
     text: str = ""
@@ -486,6 +528,7 @@ class ForgetReport(BaseModel):
     note_ids: list[str]             # the memories that are gone
     conclusion_ids: list[str]       # the conclusions that are gone
     changed_note_ids: list[str]     # those that stay without what came from the words
+    behavior_ids: list[str] = Field(default_factory=list)  # the behavioral notes that are gone
     messages_deleted: int = 0
     messages_overwritten: int = 0
     not_erased: list[NotErased]

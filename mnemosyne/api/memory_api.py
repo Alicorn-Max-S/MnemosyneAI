@@ -598,7 +598,8 @@ class MemoryAPI:
         Changes nothing. Call this first when the user wants something forgotten, and show
         them the result: `text` is ready to be read, and the lists hold the same as data.
         They need to see it because more goes than the one memory: the sentences it came
-        from, other memories from those sentences, and what was concluded from them.
+        from, other memories from those sentences, what was concluded from them, and what
+        was learned there about how the user likes to work.
         `stays` and `not_erased` say what will be left.
 
         Args:

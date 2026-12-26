@@ -3,7 +3,10 @@
 import json
 import logging
 
+from mnemosyne.behavior.prompts import REVIEW_PROMPT
 from mnemosyne.config import (
+    BEHAVIOR_REVIEW_REASONS,
+    BEHAVIOR_REVIEW_TEMPERATURE,
     DREAMER_LINK_TEMPERATURE,
     DREAMER_MAX_OUTPUT_TOKENS,
     DREAMER_RELATION_TEMPERATURE,
@@ -172,3 +175,19 @@ def build_verify_requests(items: list[dict]) -> list[dict]:
         ))
     logger.info("Built %d verify requests for %d statements", len(requests), len(items))
     return requests
+
+
+def build_review_requests(conversations: list[dict]) -> list[dict]:
+    """Build a request per conversation, or part of one, that asks how the user took it.
+
+    What is believed about the user already has no place here: the model would find it
+    again.
+    """
+    logger.info("Built %d review requests", len(conversations))
+    return [
+        _build_request(
+            json.dumps(conversation, ensure_ascii=False),
+            REVIEW_PROMPT, BEHAVIOR_REVIEW_TEMPERATURE, reason=BEHAVIOR_REVIEW_REASONS,
+        )
+        for conversation in conversations
+    ]

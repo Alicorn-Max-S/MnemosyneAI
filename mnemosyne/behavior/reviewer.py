@@ -1,0 +1,212 @@
+"""Peer review of finished conversations: how did the user take what the agent did?
+
+The reviewer never sees what is believed about the user already. It would find it again.
+"""
+
+import asyncio
+import logging
+from collections import Counter
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+
+from mnemosyne.behavior.signals import (
+    NextSession,
+    Signal,
+    Vector,
+    find_signals,
+    in_words,
+    seconds_between,
+)
+from mnemosyne.behavior.store import BehaviorStore, Review, vector_text
+from mnemosyne.behavior.validate import (
+    OVER_THE_LIMIT,
+    Checked,
+    Dropped,
+    Observation,
+    Shown,
+    keep_best,
+    read_observations,
+    validate,
+)
+from mnemosyne.config import (
+    BEHAVIOR_ASSISTANT_CHARS,
+    BEHAVIOR_REVIEW_CHUNK_CHARS,
+    BEHAVIOR_REVIEW_OVERLAP,
+    BEHAVIOR_USER_CHARS,
+    SIGNAL_EMBED_CHARS,
+)
+from mnemosyne.db.sqlite_store import SQLiteStore
+from mnemosyne.dreamer.task_builder import build_review_requests
+from mnemosyne.models import Message
+from mnemosyne.utils.dates import local_time
+from mnemosyne.utils.text import hide_forgotten, shorten
+from mnemosyne.vectors.embedder import Embedder
+
+logger = logging.getLogger(__name__)
+
+# Runs a batch of requests, and returns a reply for each, None where there is none.
+Send = Callable[[list[dict], str], Awaitable[list[dict | None]]]
+
+
+@dataclass
+class ReviewResult:
+    """What a batch of reviews came to."""
+
+    reviewed: int = 0
+    recorded: int = 0
+    failed_session_ids: list[str] = field(default_factory=list)  # they wait for another try
+    dropped: list[tuple[str, Dropped]] = field(default_factory=list)  # with their session ID
+    signals_removed: int = 0
+    standing_cleared: int = 0
+
+    @property
+    def dropped_by_rule(self) -> Counter[str]:
+        """How many observations each rule dropped."""
+        return Counter(item.rule for _, item in self.dropped)
+
+
+@dataclass(frozen=True)
+class _Chunk:
+    """A part of a conversation that goes into one request."""
+
+    review: Review
+    shown: Shown
+
+    @property
+    def payload(self) -> dict:
+        """What the model gets to see."""
+        messages = self.review.messages
+        entries = []
+        for n, message in self.shown.messages.items():
+            entry: dict = {"n": n, "role": message.role}
+            if n > 1:
+                entry["after"] = in_words(max(
+                    seconds_between(messages[n - 2].created_at, message.created_at), 0
+                ))
+            if n not in self.shown.new:
+                entry["seen"] = True
+            if fired := [f"{s.kind}: {s.detail}" for s in self.shown.signals if s.message_number == n]:
+                entry["signals"] = fired
+            entries.append(entry | {"text": _shown_text(message)})
+        first = messages[0]
+        day = local_time(first.created_at, first.metadata.get("timezone")).date().isoformat()
+        return {"date": day, "messages": entries}
+
+
+class SessionReviewer:
+    """Asks a model how the user took the agent's answers, and stores what holds."""
+
+    def __init__(self, db: SQLiteStore, embedder: Embedder) -> None:
+        """Initialize with the store and the embedding model."""
+        self._store = BehaviorStore(db)
+        self._embedder = embedder
+
+    async def waiting(self, peer_id: str) -> list[str]:
+        """Return the conversations that wait for a review, the latest first."""
+        return await self._store.sessions_to_review(peer_id)
+
+    async def review(self, session_ids: Sequence[str], send: Send) -> ReviewResult:
+        """Review conversations, and store what was seen in them.
+
+        A conversation is reviewed once every part of it got a usable answer, also when
+        there was nothing to see. The others are listed as failed.
+
+        Raises:
+            GeminiError: Whatever `send` raises when a batch fails as a whole.
+        """
+        result = ReviewResult()
+        reviews = [r for i in session_ids if (r := await self._store.begin_review(i)) is not None]
+        chunks = [_split(review, await self._signals(review)) for review in reviews]
+        requests = build_review_requests([c.payload for parts in chunks for c in parts])
+        replies = iter(await send(requests, "review") if requests else [])
+        for review, parts in zip(reviews, chunks):
+            answers = [next(replies) for _ in parts]
+            if any(read_observations(answer) is None for answer in answers):
+                result.failed_session_ids.append(review.session.id)
+                continue
+            try:
+                checked = [validate(answer, c.shown) for answer, c in zip(answers, parts)]
+                await self._store_one(review, checked, result)
+            except Exception:
+                logger.warning("Could not store a review", exc_info=True)
+                result.failed_session_ids.append(review.session.id)
+        logger.info(
+            "Reviewed %d sessions: %d behavioral notes, %d failed, dropped %s",
+            result.reviewed, result.recorded, len(result.failed_session_ids),
+            dict(result.dropped_by_rule),
+        )
+        return result
+
+    async def _store_one(
+        self, review: Review, checked: list[Checked], result: ReviewResult
+    ) -> None:
+        """Store what holds of one conversation, and count the rest."""
+        found, left_out = keep_best([o for c in checked for o in c.observations])
+        vectors = await self._embed([vector_text(o.trigger, o.lesson) for o in found])
+        if not await self._store.save_review(review, found, vectors):
+            return  # it is gone, or no longer to be reviewed
+        result.reviewed += 1
+        result.recorded += len(found)
+        result.signals_removed += sum(c.signals_removed for c in checked)
+        result.standing_cleared += sum(c.standing_cleared for c in checked)
+        session_id = review.session.id
+        result.dropped += [(session_id, item) for c in checked for item in c.dropped]
+        result.dropped += [(session_id, Dropped(OVER_THE_LIMIT, None))] * left_out
+
+    async def _signals(self, review: Review) -> list[Signal]:
+        """Find the signals of a conversation. Only the user's messages are embedded."""
+        users = [n for n, m in enumerate(review.messages, start=1) if m.role == "user"]
+        texts = [_embedded_text(review.messages[n - 1]) for n in users]
+        if review.next_message is not None:
+            texts.append(_embedded_text(review.next_message))
+        vectors = await self._embed(texts)
+        following = None
+        if review.next_message is not None:
+            following = NextSession(review.next_started_at, vectors[-1])
+        return find_signals(
+            review.messages, dict(zip(users, vectors)), following,
+            is_imported=review.session.source is not None,
+        )
+
+    async def _embed(self, texts: list[str]) -> list[Vector]:
+        """Return the vectors of some texts."""
+        return await asyncio.to_thread(self._embedder.embed_documents, texts) if texts else []
+
+
+def _embedded_text(message: Message) -> str:
+    """Return the part of a message that is compared with others."""
+    return hide_forgotten(message.content[:SIGNAL_EMBED_CHARS])
+
+
+def _shown_text(message: Message) -> str:
+    """Return a message as the model sees it, head and tail if it is long."""
+    limit = BEHAVIOR_USER_CHARS if message.role == "user" else BEHAVIOR_ASSISTANT_CHARS
+    return shorten(hide_forgotten(message.content), limit)
+
+
+def _split(review: Review, signals: list[Signal]) -> list[_Chunk]:
+    """Divide what is new into parts, each with a few messages before it as context.
+
+    Every message is new in exactly one part, so no reaction is found twice. A part without
+    a new user message has no reaction to find and is left out.
+    """
+    numbered = dict(enumerate(review.messages, start=1))
+    new = [n for n, m in numbered.items() if m.id in review.new_ids]
+    parts: list[list[int]] = []
+    size = 0
+    for n in new:
+        length = len(_shown_text(numbered[n]))
+        if not parts or size + length > BEHAVIOR_REVIEW_CHUNK_CHARS:
+            parts.append([])
+            size = 0
+        parts[-1].append(n)
+        size += length
+    chunks = []
+    for part in parts:
+        if any(numbered[n].role == "user" for n in part):
+            first = max(part[0] - BEHAVIOR_REVIEW_OVERLAP, 1)
+            messages = {n: numbered[n] for n in range(first, part[-1] + 1)}
+            chunks.append(_Chunk(review, Shown(
+                messages, frozenset(part), [s for s in signals if s.message_number in messages],
+            )))
+    return chunks

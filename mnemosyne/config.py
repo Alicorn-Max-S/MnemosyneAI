@@ -12,7 +12,7 @@ EMBEDDING_QUERY_PREFIX = "search_query: "
 EMBEDDING_DOC_PREFIX = "search_document: "
 
 RRF_K = 60
-SCHEMA_VERSION = 6                    # one step per entry in db/migrations.py
+SCHEMA_VERSION = 7                    # one step per entry in db/migrations.py
 
 PROVENANCE_ORGANIC = "organic"
 PROVENANCE_AGENT_PROMPTED = "agent_prompted"
@@ -132,8 +132,38 @@ INDEX_NOTES_BATCH = 20                # notes per index_notes task
 IMPORT_SOURCES = ["claude", "chatgpt", "jsonl"]
 IMPORT_TASK_PRIORITY = -1             # live messages always go first
 
-# Behavioral memory. The rest comes with it; the import's dry run already needs this one.
+# Behavioral memory: what the agent did and how the user reacted
+BEHAVIOR_CONFIRMATION_WEIGHTS = {
+    "explicit_feedback": 1.0,
+    "clear_reaction": 0.8,
+    "inferred_reaction": 0.5,
+    "implicit_signal": 0.25,
+}
+BEHAVIOR_CONTEXTS = ["coding", "research", "writing", "school", "planning", "personal", "other"]
+BEHAVIOR_SESSION_IDLE_HOURS = 6       # a session is reviewable after this much silence
 BEHAVIOR_REVIEW_MAX_AGE_DAYS = 180    # older reactions would have decayed to almost nothing
+BEHAVIOR_REVIEWS_PER_CYCLE = 20
+BEHAVIOR_REVIEW_CHUNK_CHARS = 80_000
+BEHAVIOR_REVIEW_OVERLAP = 6           # messages repeated between chunks, and before new ones
+BEHAVIOR_ASSISTANT_CHARS = 1_500      # assistant turns keep head and tail
+BEHAVIOR_USER_CHARS = 6_000           # so do user turns: one pasted log can be longer than all else
+BEHAVIOR_REVIEW_TEMPERATURE = 0.1
+BEHAVIOR_REVIEW_REASONS = True
+BEHAVIOR_MAX_PER_SESSION = 8
+BEHAVIOR_FIELD_MAX_CHARS = 200
+BEHAVIOR_QUOTE_MAX_CHARS = 500        # as the model gives it, before it is widened
+BEHAVIOR_ECHO_MIN_WORDS = 4           # a reaction this long that the agent said before is its own
+SIGNAL_GAP_MIN_SECONDS = 600
+SIGNAL_GAP_MAX_SECONDS = 43_200       # longer means the user went away
+SIGNAL_GAP_BASELINE_MULTIPLE = 4.0
+SIGNAL_GAP_DEFAULT_BASELINE = 300     # with fewer gaps than the next line says
+SIGNAL_GAP_MIN_GAPS = 4
+SIGNAL_REPEAT_SIMILARITY = 0.85
+SIGNAL_REPEAT_LOOKBACK = 3            # user messages
+SIGNAL_REPEAT_MIN_WORDS = 4           # "yes" after "yes" is no repeated request
+SIGNAL_RESTART_SECONDS = 1_800
+SIGNAL_RESTART_SIMILARITY = 0.75
+SIGNAL_EMBED_CHARS = 1_000
 
 # Forgetting. The mark takes the place of every character, so that the positions of other
 # notes stay right. Not "█": people paste progress bars, but nobody types this one.

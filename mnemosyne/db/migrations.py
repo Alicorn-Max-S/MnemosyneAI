@@ -494,10 +494,21 @@ async def _to_version_6(db: aiosqlite.Connection) -> None:
     )
 
 
+# ── Version 7 ───────────────────────────────────────────────────────
+
+async def _to_version_7(db: aiosqlite.Connection) -> None:
+    """Behavioral memory: four new tables, which SQLiteStore creates in any database.
+
+    No old table changes. The step is here for the version and the backup, so that an
+    older program does not open a database whose behavioral notes it could not forget.
+    """
+
+
 MIGRATIONS: dict[int, Callable[[aiosqlite.Connection], Awaitable[None]]] = {
     2: _to_version_2,
     3: _to_version_3,
     4: _to_version_4,
     5: _to_version_5,
     6: _to_version_6,
+    7: _to_version_7,
 }

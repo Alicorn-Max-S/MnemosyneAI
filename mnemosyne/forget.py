@@ -19,6 +19,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from mnemosyne.behavior.store import KIND_DIRECT, BehaviorStore
 from mnemosyne.config import (
     CONTEXT_TURN_MAX_CHARS,
     DERIVE_MAX_ATTEMPTS,
@@ -35,6 +36,7 @@ from mnemosyne.config import (
 from mnemosyne.db.migrations import find_backups
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import (
+    BehavioralNote,
     ForgetItem,
     ForgetPreview,
     ForgetReport,
@@ -73,6 +75,10 @@ class _Plan:
     spans: dict[str, list[Span]] = field(default_factory=dict)     # what is overwritten
     changes: dict[str, tuple[Note, dict]] = field(default_factory=dict)
     lost_titles: set[str] = field(default_factory=set)             # sessions that stay
+    # By session: words that only the erased text had there.
+    gone: dict[str, set[str]] = field(default_factory=dict)
+    behaviors: dict[str, BehavioralNote] = field(default_factory=dict)
+    kept_behaviors: list[BehavioralNote] = field(default_factory=list)  # of the same sessions
 
     @property
     def code(self) -> str:
@@ -80,6 +86,7 @@ class _Plan:
         what = json.dumps([
             sorted(self.notes), sorted(self.statements), sorted(self.messages),
             sorted((i, sorted(s)) for i, s in self.spans.items()), sorted(self.changes),
+            sorted(self.behaviors),
         ])
         return hashlib.sha256(what.encode()).hexdigest()[:12]
 
@@ -123,6 +130,7 @@ class Forgetter:
         self._zvec_messages = zvec_messages
         self._writer = writer
         self._data_dir = data_dir
+        self._behavior = BehaviorStore(db)
 
     # ── What the caller uses ────────────────────────────────────────
 
@@ -152,6 +160,9 @@ class Forgetter:
             for m in sorted(plan.messages.values(), key=lambda m: m.created_at)
             if m.role == "user" for part in plan.words_of(m)
         ] + [_item(n) for n in plan.notes.values() if n.source_message_id is None]
+        kept = await self._behavior_items(
+            plan.kept_behaviors, "it was learned elsewhere in the same conversation"
+        )
         preview = ForgetPreview(
             note_id=note_id, session_id=session_id,
             title=plan.session and plan.session.metadata.get("title"),
@@ -159,8 +170,11 @@ class Forgetter:
             notes=[_item(n) for n in plan.notes.values()],
             conclusions=[_item(n) for n in plan.statements.values()],
             changed=[_item(n) for n, _ in plan.changes.values()],
+            behaviors=await self._behavior_items(plan.behaviors.values()),
             counts_again=[_item(n, day) for n, day in await self._counts_again(plan)],
-            stays=[_item(n, day, why) for n, day, why in await self._stays(plan, note_id)],
+            stays=[
+                *(_item(n, day, why) for n, day, why in await self._stays(plan, note_id)), *kept,
+            ],
             not_erased=await self._not_erased(plan, providers),
             confirm_code=plan.code,
         )
@@ -192,7 +206,8 @@ class Forgetter:
         )
         report = ForgetReport(
             note_ids=list(plan.notes), conclusion_ids=list(plan.statements),
-            changed_note_ids=list(plan.changes), messages_deleted=deleted,
+            changed_note_ids=list(plan.changes), behavior_ids=list(plan.behaviors),
+            messages_deleted=deleted,
             messages_overwritten=len(plan.messages) - deleted,
             not_erased=await self._not_erased(plan, providers),
             is_finished=problem is None,
@@ -252,6 +267,7 @@ class Forgetter:
         await self._add_sentences(plan)
         await self._add_changes(plan)
         await self._add_statements(plan)
+        await self._add_behaviors(plan)
         return plan
 
     async def _start_from(self, peer_id: str, note_id: str) -> dict[str, Note]:
@@ -386,9 +402,10 @@ class Forgetter:
                     plan.changes[note.id] = (note, fields)
 
         for session_id in {m.session_id for m in plan.messages.values()}:
+            plan.gone[session_id] = erased - still_said[session_id]
             session = await self._db.get_session(session_id)
             said = f"{session.metadata.get('title') or ''} {session.summary or ''}"
-            if content_words(said) & (erased - still_said[session_id]):
+            if content_words(said) & plan.gone[session_id]:
                 plan.lost_titles.add(session_id)
 
     async def _add_statements(self, plan: _Plan) -> None:
@@ -417,7 +434,63 @@ class Forgetter:
             latest = [i for i in found if i not in plan.statements]
             plan.statements |= found
 
+    async def _add_behaviors(self, plan: _Plan) -> None:
+        """Add what was seen of the user's reactions there, and what was concluded from it.
+
+        The reviewer read the whole conversation. Of one that stays, a note goes if the
+        moment it is about holds erased words, from the user's request to their reaction,
+        or if it uses a word that only the erased text had. The others are listed, so that
+        whoever confirms can choose the whole conversation instead.
+        """
+        sessions = {m.session_id for m in plan.messages.values()}
+        if plan.session is not None:
+            sessions.add(plan.session.id)
+        order = {
+            session_id: [
+                (m.id, m.role, m.created_at) for m in await self._db.get_messages(session_id)
+            ] for session_id in sessions
+        }
+        for note in await self._behavior.list_notes(plan.peer_id, KIND_DIRECT, sessions):
+            texts = (note.trigger, note.behavior, note.reaction, note.lesson,
+                     note.behavior_quote, note.reaction_quote)
+            if (
+                plan.session is not None
+                or _moment(note, order[note.session_id]) & plan.messages.keys()
+                or content_words(" ".join(filter(None, texts))) & plan.gone[note.session_id]
+            ):
+                plan.behaviors[note.id] = note
+            else:
+                plan.kept_behaviors.append(note)
+        if plan.behaviors:
+            cursor = await self._db.connection.execute(
+                f"""SELECT * FROM behavioral_notes WHERE id IN (
+                        SELECT inference_id FROM behavioral_evidence
+                        WHERE relation = 'supports' AND direct_id IN ({_marks(plan.behaviors)}))
+                    ORDER BY created_at, id""",
+                list(plan.behaviors),
+            )
+            for row in await cursor.fetchall():
+                plan.behaviors[row["id"]] = BehavioralNote.from_row(dict(row))
+
     # ── What the user should know ───────────────────────────────────
+
+    async def _behavior_items(
+        self, notes: Iterable[BehavioralNote], why: str | None = None
+    ) -> list[ForgetItem]:
+        """Describe behavioral notes, by what was learned."""
+        notes = list(notes)
+        messages = await self._db.get_messages_by_ids([
+            n.behavior_message_id for n in notes if n.behavior_message_id is not None
+        ])
+        return [
+            ForgetItem(
+                said_on=local_time(
+                    n.created_at, n.behavior_message_id in messages
+                    and messages[n.behavior_message_id].metadata.get("timezone") or None,
+                ).date().isoformat(),
+                words=n.lesson, behavior_id=n.id, why=why,
+            ) for n in notes
+        ]
 
     async def _counts_again(self, plan: _Plan) -> list[tuple[Note, str]]:
         """Return what only the forgotten notes had replaced, each with its day."""
@@ -549,7 +622,28 @@ class Forgetter:
             await db.execute("DELETE FROM colbert_tokens WHERE note_id = ?", (note.id,))
             await db.execute("DELETE FROM entity_mentions WHERE note_id = ?", (note.id,))
             await self._db.update_note(note.id, zvec_id=None, **fields)
+        await self._erase_behaviors(plan)
         await self._erase_messages(plan)
+
+    async def _erase_behaviors(self, plan: _Plan) -> None:
+        """Delete behavioral notes with their vectors, and everything that names them.
+
+        What else a conclusion rested on has no evidence row left then, by which the
+        distiller knows that it is unused.
+        """
+        db = self._db.connection
+        ids = list(plan.behaviors)
+        marks = _marks(ids)
+        await db.execute(f"DELETE FROM behavioral_guidelines WHERE inference_id IN ({marks})", ids)
+        await db.execute(
+            f"""DELETE FROM behavioral_evidence
+                WHERE inference_id IN ({marks}) OR direct_id IN ({marks})""", [*ids, *ids],
+        )
+        await db.execute(f"DELETE FROM behavioral_notes WHERE id IN ({marks})", ids)
+        if plan.session is not None:
+            await db.execute(
+                "DELETE FROM session_reviews WHERE session_id = ?", (plan.session.id,)
+            )
 
     async def _erase_messages(self, plan: _Plan) -> None:
         """Overwrite or delete the messages, with their chunks, tasks and conversation."""
@@ -678,6 +772,24 @@ def _sentences_of(message: Message, note: Note) -> list[Span]:
     return [trim(text, a, b) for a, b in spans]
 
 
+def _moment(note: BehavioralNote, messages: list[tuple[str, str, str]]) -> set[str]:
+    """Return the messages a behavioral note is about: request, answer and reaction.
+
+    Args:
+        note: A direct note.
+        messages: ID, role and time of each message of its conversation, in order.
+    """
+    places = {message_id: i for i, (message_id, _, _) in enumerate(messages)}
+    first = places[note.behavior_message_id]
+    if note.source_message_id is not None:
+        last = places[note.source_message_id]
+    else:  # only signals, up to the time of the last one
+        last = max(i for i, (_, _, at) in enumerate(messages) if at <= note.created_at)
+    while first > 0 and messages[first][1] != "user":
+        first -= 1
+    return {message_id for message_id, _, _ in messages[first:last + 1]}
+
+
 def _without(note: Note, texts: dict[str, str], gone: set[str]) -> dict[str, object]:
     """Return the fields of a note that change when it loses what came from other words.
 
@@ -775,6 +887,7 @@ def _preview_text(preview: ForgetPreview) -> str:
         *_list("These words are erased", preview.words),
         *_list("These memories go", preview.notes),
         *_list("These conclusions go, because they rest on those words", preview.conclusions),
+        *_list("These observations of how you like to work go as well", preview.behaviors),
         *_list("These memories stay, but lose what came from those words", preview.changed),
         *_list("These count as current again", preview.counts_again),
         *_list("These stay", preview.stays),
@@ -787,6 +900,11 @@ def _report_text(report: ForgetReport, problem: str | None) -> str:
     gone = [_count(len(report.note_ids), "memory", "memories")]
     if report.conclusion_ids:
         gone.append(_count(len(report.conclusion_ids), "conclusion", "conclusions"))
+    if report.behavior_ids:
+        gone.append(_count(
+            len(report.behavior_ids), "observation of how you like to work",
+            "observations of how you like to work",
+        ))
     if report.messages_deleted:
         gone.append(_count(report.messages_deleted, "message", "messages"))
     text = [f"Forgotten: {', '.join(gone)}."]

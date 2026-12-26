@@ -14,6 +14,7 @@ from mnemosyne.dreamer.processor import DreamerProcessor
 from mnemosyne.dreamer.task_builder import (
     build_link_requests,
     build_relation_requests,
+    build_review_requests,
     build_statement_requests,
     build_verify_requests,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "GeminiTimeoutError",
     "build_link_requests",
     "build_relation_requests",
+    "build_review_requests",
     "build_statement_requests",
     "build_verify_requests",
     "create_dreamer",

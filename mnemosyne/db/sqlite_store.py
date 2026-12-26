@@ -408,6 +408,61 @@ class SQLiteStore:
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
             );
+
+            -- What the agent did and how the user reacted. See behavior/store.py.
+            CREATE TABLE IF NOT EXISTS behavioral_notes (
+                id TEXT PRIMARY KEY,
+                peer_id TEXT NOT NULL REFERENCES peers(id),
+                kind TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'situational',
+                status TEXT NOT NULL DEFAULT 'active',
+                valence TEXT,
+                context TEXT,
+                trigger TEXT,
+                behavior TEXT,
+                reaction TEXT,
+                behavior_quote TEXT,
+                reaction_quote TEXT,
+                lesson TEXT NOT NULL,
+                confirmation TEXT,
+                is_standing_instruction INTEGER NOT NULL DEFAULT 0,
+                signals TEXT NOT NULL DEFAULT '[]',
+                session_id TEXT REFERENCES sessions(id),
+                behavior_message_id TEXT REFERENCES messages(id),
+                source_message_id TEXT REFERENCES messages(id),
+                strength REAL NOT NULL DEFAULT 0.0,
+                embedding BLOB,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                last_supported_at TEXT,
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS behavioral_evidence (
+                inference_id TEXT NOT NULL REFERENCES behavioral_notes(id),
+                direct_id TEXT NOT NULL REFERENCES behavioral_notes(id),
+                relation TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                PRIMARY KEY (inference_id, direct_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS behavioral_guidelines (
+                peer_id TEXT NOT NULL REFERENCES peers(id),
+                rank INTEGER NOT NULL,
+                inference_id TEXT NOT NULL REFERENCES behavioral_notes(id),
+                text TEXT NOT NULL,
+                strength REAL NOT NULL,
+                is_stale INTEGER NOT NULL DEFAULT 0,
+                entered_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                PRIMARY KEY (peer_id, rank)
+            );
+
+            CREATE TABLE IF NOT EXISTS session_reviews (
+                session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+                peer_id TEXT NOT NULL REFERENCES peers(id),
+                message_count INTEGER NOT NULL,
+                reviewed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );
         """)
 
     async def _create_fts(self) -> None:
@@ -503,6 +558,9 @@ class SQLiteStore:
             CREATE INDEX IF NOT EXISTS idx_links_source ON links(source_note_id);
             CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_note_id);
             CREATE INDEX IF NOT EXISTS idx_links_type ON links(link_type);
+            CREATE INDEX IF NOT EXISTS idx_behavioral_notes_peer_id ON behavioral_notes(peer_id);
+            CREATE INDEX IF NOT EXISTS idx_behavioral_notes_session_id ON behavioral_notes(session_id);
+            CREATE INDEX IF NOT EXISTS idx_behavioral_evidence_direct ON behavioral_evidence(direct_id);
             CREATE INDEX IF NOT EXISTS idx_task_queue_status_priority ON task_queue(status, priority DESC);
             CREATE INDEX IF NOT EXISTS idx_entity_mentions_peer_id ON entity_mentions(peer_id);
             CREATE INDEX IF NOT EXISTS idx_entity_mentions_entity_name ON entity_mentions(entity_name);

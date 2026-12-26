@@ -1,10 +1,12 @@
-"""Coordinates a Dreamer cycle: dedup → relations → links and statements → checks → graph."""
+"""Coordinates a Dreamer cycle: dedup → relations → links and statements → checks → graph → behavior."""
 
 import logging
 from collections.abc import Collection
 from dataclasses import dataclass, field
 
+from mnemosyne.behavior.reviewer import SessionReviewer
 from mnemosyne.config import (
+    BEHAVIOR_REVIEWS_PER_CYCLE,
     DREAM_NOTES_PER_CYCLE,
     LINK_NOTES_PER_REQUEST,
     RELATION_PAIRS_PER_REQUEST,
@@ -52,6 +54,12 @@ class CycleResult:
     notes_waiting: int = 0
     # Notes of this cycle that a request failed for. They wait like the others.
     failed_note_ids: list[str] = field(default_factory=list)
+    # Behavioral memory: conversations reviewed, and what was seen in them.
+    sessions_reviewed: int = 0
+    behaviors_recorded: int = 0
+    behaviors_dropped: int = 0
+    sessions_waiting: int = 0
+    failed_session_ids: list[str] = field(default_factory=list)
     # Batch requests that returned nothing usable, out of those sent.
     requests_sent: int = 0
     requests_failed: int = 0
@@ -95,6 +103,7 @@ class DreamerOrchestrator:
         )
         self._relations = RelationFinder(db, embedder, zvec)
         self._graph = MAGMAGraph(db)
+        self._reviewer = SessionReviewer(db, embedder)
 
     async def run_cycle(self, peer_id: str, skip: Collection[str] = ()) -> CycleResult:
         """Run one Dreamer cycle for a peer, on the oldest notes that wait.
@@ -105,9 +114,12 @@ class DreamerOrchestrator:
         concluded from it has been judged. The others wait for another cycle. Never
         raises for a failed batch.
 
+        Conversations are reviewed last, also when no notes wait. A failure there changes
+        nothing about the notes.
+
         Args:
             peer_id: Whose notes to process.
-            skip: Notes to leave out, such as those that just failed.
+            skip: IDs of notes and sessions to leave out, such as those that just failed.
 
         Returns:
             Counts, and in `stopped` why there is no point in trying again now.
@@ -145,7 +157,34 @@ class DreamerOrchestrator:
         else:
             logger.info("Nothing to dream about for peer %s", peer_id)
         result.notes_waiting = await self._db.count_waiting_notes(peer_id)
+        await self._review(peer_id, skipped, result)
         return result
+
+    async def _review(self, peer_id: str, skipped: set[str], result: CycleResult) -> None:
+        """Review the latest conversations that wait. Never raises.
+
+        If the batch fails as a whole, all that wait count as failed. The next ones would
+        fail as well, and there can be hundreds.
+        """
+        waiting: list[str] = []
+        try:
+            waiting = await self._reviewer.waiting(peer_id)
+            result.sessions_waiting = len(waiting)
+            chosen = [i for i in waiting if i not in skipped][:BEHAVIOR_REVIEWS_PER_CYCLE]
+            # An account that was just refused is refused again.
+            if not chosen or result.stopped_status is not None:
+                return
+            reviews = await self._reviewer.review(
+                chosen, lambda requests, name: self._send(requests, f"{name}-{peer_id}", result)
+            )
+            result.sessions_reviewed = reviews.reviewed
+            result.behaviors_recorded = reviews.recorded
+            result.behaviors_dropped = len(reviews.dropped)
+            result.failed_session_ids = reviews.failed_session_ids
+            result.sessions_waiting = len(await self._reviewer.waiting(peer_id))
+        except Exception:
+            logger.warning("Reviewing conversations failed", exc_info=True)
+            result.failed_session_ids = waiting
 
     async def _send(
         self, requests: list[dict], name: str, result: CycleResult

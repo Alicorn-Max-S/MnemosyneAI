@@ -160,7 +160,7 @@ def find_pasted(text: str, blocks: dict[int, dict]) -> tuple[list[Span], list[in
     return spans, missing
 
 
-def _all_pasted(text: str, spans: list[Span]) -> list[Span]:
+def all_pasted(text: str, spans: list[Span]) -> list[Span]:
     """Add the blocks that are marked as quoted, and join those that touch."""
     joined: list[Span] = []
     for start, end in sorted(spans + [m.span() for m in _MARKED_AS_PASTED.finditer(text)]):
@@ -171,7 +171,7 @@ def _all_pasted(text: str, spans: list[Span]) -> list[Span]:
     return joined
 
 
-def _keep_out(text: str, span: Span, core: Span, pasted: list[Span]) -> Span:
+def keep_out(text: str, span: Span, core: Span, pasted: list[Span]) -> Span:
     """Cut a span back where it runs into pasted text on either side of its core."""
     start = max([span[0], *(b for _, b in pasted if b <= core[0])])
     end = min([span[1], *(a for a, _ in pasted if a >= core[1])])
@@ -452,7 +452,7 @@ def build(source: Source, reply: Reply, failed: bool) -> Extraction:
     """
     text, result = source.text, Extraction()
     named, missing = find_pasted(text, reply.pasted)
-    pasted = _all_pasted(text, named)
+    pasted = all_pasted(text, named)
 
     excerpts: list[Excerpt] = []
     for note in reply.notes.values():
@@ -460,10 +460,10 @@ def build(source: Source, reply: Reply, failed: bool) -> Extraction:
         typed = [p for p in places if not any(a < p[1] and p[0] < b for a, b in pasted)]
         result.dropped_as_pasted += bool(places) and not typed
         for place in typed:
-            span = _keep_out(text, widen_quote(text, *place), place, pasted)
+            span = keep_out(text, widen_quote(text, *place), place, pasted)
             excerpts.append(Excerpt(
                 *span,
-                passage=_keep_out(text, passage_around(text, *span), span, pasted),
+                passage=keep_out(text, passage_around(text, *span), span, pasted),
                 event=_read_event(text, span, note.get("event"), result.dropped_events),
                 is_confirmation=note.get("is_confirmation") is True,
                 quoted=((place, _text(note, "clear").strip() or None),),
