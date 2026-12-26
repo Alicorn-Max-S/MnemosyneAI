@@ -10,7 +10,7 @@ import re
 
 import numpy as np
 
-from mnemosyne.behavior.prompts import REVIEW_PROMPT
+from mnemosyne.behavior.prompts import CHECK_PROMPT, DISTILL_PROMPT, REVIEW_PROMPT
 from mnemosyne.config import COLBERT_TOKEN_DIM, EMBEDDING_DIM
 from mnemosyne.dreamer.prompts import RELATION_PROMPT, STATEMENT_PROMPT, VERIFY_PROMPT
 from mnemosyne.intelligence.reranker import ColBERTReranker
@@ -24,6 +24,14 @@ SUPPORTED = {
 }
 
 
+def agrees(rule: dict) -> dict:
+    """What the second call says of a rule that its quotes bear out."""
+    return {
+        "moments": [{"id": m["id"], "shows": "for"} for m in rule["moments"]], "adds": None,
+        "everywhere": True, "hides_problems": False, "same_as": None, "verdict": "supported",
+    }
+
+
 class FakeDreamer:
     """A Dreamer backend whose answers are written in the test.
 
@@ -31,13 +39,18 @@ class FakeDreamer:
     statement as the second call sees it, and returns what differs from SUPPORTED, or
     None for no answer. Relations are "separate" unless `relates` says otherwise.
     `reviews` gets a conversation and returns the whole reply; by default nothing is seen.
+    `distils` gets the reactions and returns the whole reply, by default nothing, and `checks`
+    gets a rule and returns what differs from agrees(), or None for no answer.
     """
 
-    def __init__(self, writes=None, judges=None, relates=None, reviews=None) -> None:
+    def __init__(self, writes=None, judges=None, relates=None, reviews=None,
+                 distils=None, checks=None) -> None:
         self.writes = writes or (lambda numbers, payload: [])
         self.judges = judges or (lambda item: {})
         self.relates = relates or (lambda a, b: "separate")
         self.reviews = reviews or (lambda payload: {"observations": []})
+        self.distils = distils or (lambda payload: {"updates": [], "new": []})
+        self.checks = checks or (lambda rule: {})
         self.batches: list[list[dict]] = []
         self.written: list[dict] = []  # payloads of statement requests
         self.judged: list[dict] = []   # statements seen by the second call
@@ -76,6 +89,13 @@ class FakeDreamer:
             ]}
         if prompt == REVIEW_PROMPT:
             return self.reviews(payload)
+        if prompt == DISTILL_PROMPT:
+            return self.distils(payload)
+        if prompt == CHECK_PROMPT:
+            answers = [(r, self.checks(r)) for r in payload["rules"]]
+            return {"verdicts": [
+                {"n": r["n"], **agrees(r), **a} for r, a in answers if a is not None
+            ]}
         return {"links": []}
 
 

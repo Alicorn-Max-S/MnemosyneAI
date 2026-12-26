@@ -16,6 +16,7 @@ from mnemosyne.db import migrations
 from mnemosyne.db.migrations import SchemaVersionError, backup_path
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.dreamer.dedup import DedupProcessor
+from tests.reactions import react
 
 _VERSION_1 = Path(__file__).parent / "fixtures" / "version_1.sql"
 
@@ -549,3 +550,18 @@ async def test_a_source_id_is_stored_once_per_person_and_source(tmp_path):
         async with store.transaction():
             await store.connection.execute(sql, ("x", one.id, "claude", "a"))
     await store.close()
+
+
+async def test_version_7_keeps_its_reactions_and_gains_the_mark_for_the_distiller(tmp_path):
+    path = tmp_path / "seven.db"
+    store = await _open(path)
+    peer = await store.create_peer("me")
+    note = await react(store, peer.id, "Use python3")
+    await store.close()
+    _execute(path, "ALTER TABLE behavioral_notes DROP COLUMN distilled_at")
+    _execute(path, "UPDATE config SET value = '7' WHERE key = 'schema_version'")
+
+    await (await _open(path)).close()
+    assert _query(path, _VERSION) == [(str(SCHEMA_VERSION),)]
+    assert _query(path, "SELECT id, lesson, distilled_at FROM behavioral_notes") == [
+        (note, "Use python3", None)]

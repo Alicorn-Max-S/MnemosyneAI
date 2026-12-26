@@ -73,11 +73,13 @@ class MessageSearch:
         peer_id: str,
         limit: int = RAW_MESSAGE_RESULTS,
         exclude: list[Note] | tuple[Note, ...] = (),
+        query_embedding: list[float] | None = None,
     ) -> list[MessageResult]:
         """Return the messages that fit a question best, exactly as written.
 
         Chunks whose words are already in a note of `exclude` are left out. A
-        message that corrects a result is attached to it and not counted.
+        message that corrects a result is attached to it and not counted. The query is
+        embedded here unless `query_embedding` holds its vector.
         """
         if not re.search(r"\w", query) or limit <= 0:
             return []
@@ -85,7 +87,7 @@ class MessageSearch:
 
         by_word, by_meaning = await asyncio.gather(
             self._by_word(query, peer_id, shown),
-            self._by_meaning(query, peer_id, shown),
+            self._by_meaning(query, peer_id, shown, query_embedding),
         )
         # Fuse per message, then show its best chunk.
         scores = rrf_fuse([[c[0] for c in by_word.values()], [c[0] for c in by_meaning.values()]])
@@ -137,7 +139,7 @@ class MessageSearch:
         return found
 
     async def _by_meaning(
-        self, query: str, peer_id: str, shown: list[str]
+        self, query: str, peer_id: str, shown: list[str], embedding: list[float] | None = None,
     ) -> dict[str, _Chunk]:
         """Return the nearest chunk of each message, best first.
 
@@ -145,7 +147,8 @@ class MessageSearch:
         asked for more until there are enough messages or it has no more to give.
         """
         try:
-            embedding = await asyncio.to_thread(self._embedder.embed_query, query)
+            if embedding is None:
+                embedding = await asyncio.to_thread(self._embedder.embed_query, query)
             top_k, seen = RETRIEVAL_VECTOR_LIMIT, 0
             found: dict[str, _Chunk] = {}
             while True:

@@ -287,7 +287,8 @@ async def test_the_cycle_reviews_without_any_note(world):
     await world.talk()
     result = await _orchestrator(world, _Dreamer()).run_cycle(world.peer_id)
     assert (result.sessions_reviewed, result.behaviors_recorded, result.sessions_waiting) == (1, 1, 0)
-    assert result.requests_sent == 1 and result.stopped is None
+    # The second one looks for what the new reaction has in common with others.
+    assert result.requests_sent == 2 and result.stopped is None
 
 
 async def test_a_failed_review_changes_nothing_about_the_notes(world):

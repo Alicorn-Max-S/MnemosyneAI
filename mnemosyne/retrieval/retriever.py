@@ -136,18 +136,24 @@ class Retriever:
         limit: int = 10,
     ) -> list[RetrievalResult]:
         """Execute the full retrieval pipeline with link expansion and optional ColBERT reranking."""
+        if not re.search(r"\w", query):
+            return []
+        query_embedding = await asyncio.to_thread(
+            self._embedder.embed_query, query
+        )
+        return await self.retrieve_embedded(query, query_embedding, peer_id, limit)
+
+    async def retrieve_embedded(
+        self, query: str, query_embedding: list[float], peer_id: str, limit: int = 10,
+    ) -> list[RetrievalResult]:
+        """Do what retrieve() does, for a caller that has the query's vector already."""
         # 1. Build the keyword query. It is empty for a question of stopwords
         #    only ("who am I?"), which vectors can still answer.
         if not re.search(r"\w", query):
             return []
         fts_query = build_fts_query(query)
 
-        # 2. Embed query
-        query_embedding = await asyncio.to_thread(
-            self._embedder.embed_query, query
-        )
-
-        # 3. Parallel search with graceful degradation
+        # 2. Parallel search with graceful degradation
         async def _safe_fts_search() -> list[str]:
             if not fts_query:
                 return []
@@ -176,7 +182,7 @@ class Retriever:
         if not fts_ids and not vec_ids:
             return []
 
-        # 4. Combine — build source map
+        # 3. Combine — build source map
         source_map: dict[str, str] = {}
         fts_set = set(fts_ids)
         vec_set = set(vec_ids)
@@ -191,7 +197,7 @@ class Retriever:
             else:
                 source_map[nid] = "vector"
 
-        # 5. Hydrate — batch fetch, filter by peer_id, drop invalidated notes
+        # 4. Hydrate — batch fetch, filter by peer_id, drop invalidated notes
         notes_map = await self._db.get_notes_by_ids(all_ids)
         notes_map = {
             nid: note
@@ -202,14 +208,14 @@ class Retriever:
         if not notes_map:
             return []
 
-        # 6. Preliminary RRF for seed selection
+        # 5. Preliminary RRF for seed selection
         preliminary_rrf = rrf_fuse([fts_ids, vec_ids])
         seed_candidates = sorted(
             notes_map.keys(), key=lambda nid: preliminary_rrf.get(nid, 0.0), reverse=True
         )
         seed_ids = seed_candidates[:LINK_EXPANSION_TOP_SEEDS]
 
-        # 7. Link expansion via get_linked_notes()
+        # 6. Link expansion via get_linked_notes()
         link_ids: list[str] = []
         try:
             linked_notes = await self._db.get_linked_notes(
@@ -228,7 +234,7 @@ class Retriever:
             logger.warning("Link expansion failed, using 2-list RRF")
             link_ids = []
 
-        # 8. Full RRF fusion with 2 or 3 lists
+        # 7. Full RRF fusion with 2 or 3 lists
         rrf_lists = [fts_ids, vec_ids]
         if link_ids:
             rrf_lists.append(link_ids)
@@ -261,7 +267,7 @@ class Retriever:
                 logger.warning("Q-value boost failed, scoring without learned utility")
                 q_boosts = {}
 
-        # 9. Composite score
+        # 8. Composite score
         now = datetime.now(timezone.utc)
         behind = await self._evidence_for(list(notes_map.values()))
         results: list[RetrievalResult] = []
@@ -316,13 +322,13 @@ class Retriever:
                 )
             )
 
-        # 10. ColBERT relevance for every candidate. Nothing is cut before the
+        # 9. ColBERT relevance for every candidate. Nothing is cut before the
         #     question has been compared with the notes themselves.
         colbert_scores: dict[str, float] = {}
         if self._reranker is not None:
             colbert_scores = await self._colbert_scores(query, [r.note for r in results])
 
-        # 11. Final score: ColBERT relevance blended with the composite, plus the
+        # 10. Final score: ColBERT relevance blended with the composite, plus the
         #     Q-value boost. The composite is scaled without the boost, which
         #     lives on the [0, 1] scale of the final score and would drown raw
         #     fused ranks (~0.03). A note ColBERT could not score keeps its
@@ -348,7 +354,7 @@ class Retriever:
             logger.warning("Joining statements with their evidence failed")
         results = results[:RETRIEVAL_POOL_LIMIT]
 
-        # 12. Compare the results with each other: statements of the same thing
+        # 11. Compare the results with each other: statements of the same thing
         #     go newest first, then no topic may crowd out the rest. MMR drops
         #     near-duplicates only where ColBERT did not judge them.
         vectors = await self._vectors(results)
@@ -368,7 +374,7 @@ class Retriever:
             except Exception:
                 logger.warning("Topic diversity cap failed, skipping it")
 
-        # 13. Truncate.  This runs before exploration so the injected note lands
+        # 12. Truncate.  This runs before exploration so the injected note lands
         #     inside the window the caller actually receives — swapping the
         #     lowest of 30 candidates when only 10 are returned would be a no-op.
         results = results[:limit]
@@ -379,19 +385,19 @@ class Retriever:
             except Exception:
                 logger.warning("Epsilon exploration failed, skipping it")
 
-        # 14. What holds now goes before what it replaced.
+        # 13. What holds now goes before what it replaced.
         try:
             results = await self.arrange(results, limit)
         except Exception:
             logger.warning("Finding replacements failed, returning the results without them")
 
-        # 15. Date them, and read the words around each quote.
+        # 14. Date them, and read the words around each quote.
         try:
             results = await add_evidence(self._db, await add_sources(self._db, results))
         except Exception:
             logger.warning("Reading passages failed, returning the notes without them")
 
-        # 16. Record access
+        # 15. Record access
         returned_ids = [r.note.id for r in results] + list({
             e.note.id for r in results for e in r.evidence if e.was_found
         })

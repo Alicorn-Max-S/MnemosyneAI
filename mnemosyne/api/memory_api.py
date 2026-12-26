@@ -7,8 +7,11 @@ from collections.abc import Callable, Collection
 from contextlib import AbstractAsyncContextManager
 from functools import partial
 
+from mnemosyne.behavior.context import ContextBuilder
+from mnemosyne.behavior.store import BehaviorStore
 from mnemosyne.config import (
     BACKFILL_PRIORITY,
+    BEHAVIOR_SEARCH_LIMIT,
     DEFAULT_DATA_DIR,
     DERIVE_MAX_ATTEMPTS,
     DREAMER_REQUEST_TIMEOUT,
@@ -53,9 +56,13 @@ from mnemosyne.intelligence import create_linker, create_reranker
 from mnemosyne.llm import LLMProvider, LLMSettings, provider_from_env
 from mnemosyne.llm.gate import RequestGate
 from mnemosyne.models import (
+    BehavioralNote,
+    BehavioralResult,
     FeedbackEvent,
     ForgetPreview,
     ForgetReport,
+    Guideline,
+    MemoryContext,
     Message,
     MessageResult,
     NewNote,
@@ -127,6 +134,8 @@ class MemoryAPI:
         self._zvec_messages: ZvecStore | None = None
         self._writer: NoteWriter | None = None
         self._forgetter: Forgetter | None = None
+        self._behavior: BehaviorStore | None = None
+        self._context: ContextBuilder | None = None
         self._message_search: MessageSearch | None = None
         self._embedder: Embedder | None = embedder
         self._retriever = None
@@ -202,6 +211,11 @@ class MemoryAPI:
             colbert_reranker=self._colbert_reranker,
             qvalue_tracker=self._qvalue_tracker,
             agent_topic_tracker=self._agent_topics,
+        )
+
+        self._behavior = BehaviorStore(self._sqlite)
+        self._context = ContextBuilder(
+            self._sqlite, self._embedder, self._retriever, self._message_search, self._behavior
         )
 
         # Adaptive routing; the MemR3 loop behind it needs an LLM client
@@ -350,6 +364,8 @@ class MemoryAPI:
         self._zvec_messages = None
         self._writer = None
         self._forgetter = None
+        self._behavior = None
+        self._context = None
         self._message_search = None
         self._embedder = None
         self._retriever = None
@@ -747,6 +763,62 @@ class MemoryAPI:
     async def with_evidence(self, notes: list[Note]) -> list[RetrievalResult]:
         """Wrap notes as results, the Dreamer's statements with what they rest on."""
         return await add_evidence(self._sqlite, [unscored(n) for n in notes])
+
+    # ── Behavioral memory (Phase 7) ────────────────────────────────
+
+    async def get_context(self, query: str, peer_id: str) -> MemoryContext:
+        """Return what an agent should know to answer a message. No model is called.
+
+        Put `system_block` into the system prompt. It holds the user's limits, how they like
+        to work, and how to use memory, and stays the same from message to message, so it can
+        be cached. Put `message_block` next to the message: what memory holds about it. The
+        code in brackets before a line is the ID for settle_word(), preview_forget(),
+        record_feedback() and dismiss_behavior().
+
+        Args:
+            query: What the user just wrote.
+            peer_id: Whose memory it is.
+
+        Returns:
+            Both blocks, and the same as data. `failed` names the searches that did not work.
+
+        Raises:
+            Exception: If the user's limits or guidelines cannot be read. A block without
+                them would look complete.
+        """
+        return await self._context.build(query, peer_id)
+
+    async def search_behavioral(
+        self, query: str, peer_id: str, limit: int = BEHAVIOR_SEARCH_LIMIT
+    ) -> list[BehavioralResult]:
+        """Search how the user reacted in situations like this one, the best match first.
+
+        get_context() shows the few that matter for a message. This is for an agent that
+        wants more. Guidelines are not among them: see get_guidelines().
+        """
+        embedding = await asyncio.to_thread(self._embedder.embed_query, query)
+        return await self._behavior.search(embedding, peer_id, limit)
+
+    async def get_guidelines(self, peer_id: str) -> list[Guideline]:
+        """Return how the user likes to work whatever the topic, with the reactions behind it."""
+        return await self._behavior.guidelines(peer_id)
+
+    async def dismiss_behavior(self, peer_id: str, behavior_id: str) -> BehavioralNote:
+        """Stop following something that was concluded about how the user likes to work.
+
+        **Only when the user says that it is not so.** It is gone from every context at once
+        and is not concluded again from the same or similar reactions. Nothing is erased: for
+        that, forget the conversation. Safe to call twice.
+
+        Args:
+            peer_id: Whose memory it is.
+            behavior_id: From the brackets before a line of get_context(), or
+                `inference_id` of a guideline.
+
+        Raises:
+            ValueError: If there is no such note. The message says what to do instead.
+        """
+        return await self._behavior.dismiss(peer_id, behavior_id)
 
     # ── Feedback (Phase 6) ─────────────────────────────────────────
 

@@ -37,10 +37,12 @@ from mnemosyne.config import (
 from mnemosyne.llm import CHOOSABLE_PROVIDERS, JobChoice, LLMSettings
 from mnemosyne.llm.catalog import check_model, list_models
 from mnemosyne.llm.settings import provider_for_job
-from mnemosyne.models import MessageResult, Note, RetrievalResult
+from mnemosyne.models import BehavioralNote, Guideline, MessageResult, Note, RetrievalResult
 from mnemosyne.pipeline.deriver import DeriverAPIError, DeriverError
 from mnemosyne.pipeline.worker import Pause
 from mnemosyne.retrieval.render import describe
+from mnemosyne.utils.dates import local_time
+from mnemosyne.utils.text import hide_forgotten
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.web.dreams import DreamRunner
 
@@ -93,6 +95,12 @@ class ForgetRequest(ForgetTarget):
     """What to forget, with the code of the preview that the user confirmed."""
 
     confirm_code: str = Field(min_length=1, max_length=100)
+
+
+class DismissRequest(BaseModel):
+    """Something about how the user likes to work that is not so."""
+
+    behavior_id: str = Field(min_length=1, max_length=100)
 
 
 class KeyRequest(BaseModel):
@@ -153,6 +161,24 @@ def _message_json(result: MessageResult) -> dict:
         **result.model_dump(exclude={"score", "replaced_by", "followed_by"}),
         "replaced_by": [_note_json(n) for n in result.replaced_by],
         "followed_by": result.followed_by and _message_json(result.followed_by),
+    }
+
+
+def _guideline_json(guideline: Guideline) -> dict:
+    """Return a guideline with the reactions behind it, the agent's words and the user's."""
+    def _reaction(note: BehavioralNote) -> dict:
+        """Return one reaction."""
+        return {
+            "said_on": local_time(note.created_at).date().isoformat(), "context": note.context,
+            "agent_said": hide_forgotten(note.behavior_quote or ""),
+            "you_said": hide_forgotten(note.reaction_quote or note.reaction or ""),
+            "is_quote": note.reaction_quote is not None,
+        }
+
+    return {
+        **guideline.model_dump(exclude={"supports", "contradicts"}),
+        "supports": [_reaction(n) for n in guideline.supports],
+        "contradicts": [_reaction(n) for n in guideline.contradicts],
     }
 
 
@@ -339,6 +365,22 @@ def create_app(
                 for name, results in found.sections.items()
             },
         }
+
+    @router.get("/guidelines")
+    async def guidelines(request: Request) -> list[dict]:
+        """Return how the user likes to work, with the reactions behind each guideline."""
+        state = request.app.state
+        return [_guideline_json(g) for g in await state.api.get_guidelines(state.peer_id)]
+
+    @router.post("/guidelines/dismiss")
+    async def dismiss(request: Request, body: DismissRequest) -> list[dict]:
+        """Stop following a guideline, and return those that are left."""
+        state = request.app.state
+        try:
+            await state.api.dismiss_behavior(state.peer_id, body.behavior_id)
+        except ValueError:
+            raise HTTPException(404, "No such guideline")
+        return await guidelines(request)
 
     @router.post("/recall")
     async def recall(request: Request, body: RecallRequest) -> dict:

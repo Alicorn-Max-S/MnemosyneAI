@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 # What a run reports as the last cycle left it. Everything else is added up.
 _AS_IT_IS_NOW = (
-    "notes_waiting", "sessions_waiting", "stopped", "stopped_status", "stopped_provider",
+    "notes_waiting", "sessions_waiting", "behaviors_waiting", "guidelines", "stopped", "stopped_status", "stopped_provider",
 )
 
 
@@ -107,7 +107,7 @@ class DreamRunner:
     async def _run_cycles(self) -> dict:
         """Repeat cycles while each gets something done. Returns the totals.
 
-        A note or conversation is tried once per run. One whose request failed is left out
+        A note, conversation or reaction is tried once per run. One whose request failed is left out
         of the cycles that follow: it would be paid for again and again, and as the first
         in line it would stand in the way of the rest. A run ends at once when the provider
         refuses the account or a whole batch about notes fails.
@@ -115,12 +115,13 @@ class DreamRunner:
         total: dict = {}
         failed_notes: set[str] = set()
         failed_sessions: set[str] = set()
+        failed_behaviors: set[str] = set()
         while True:
             result = await self._api.run_dreamer_cycle(
-                self._peer_id, skip=failed_notes | failed_sessions
+                self._peer_id, skip=failed_notes | failed_sessions | failed_behaviors
             )
             for name, value in asdict(result).items():
-                if name in ("failed_note_ids", "failed_session_ids"):
+                if name in ("failed_note_ids", "failed_session_ids", "failed_behavior_ids"):
                     continue
                 if name in _AS_IT_IS_NOW:
                     total[name] = value
@@ -129,19 +130,24 @@ class DreamRunner:
                 else:
                     total[name] = total.get(name, 0) + value
             newly_failed = (
-                {*result.failed_note_ids, *result.failed_session_ids}
-                - failed_notes - failed_sessions
+                {*result.failed_note_ids, *result.failed_session_ids, *result.failed_behavior_ids}
+                - failed_notes - failed_sessions - failed_behaviors
             )
             failed_notes |= set(result.failed_note_ids)
             failed_sessions |= set(result.failed_session_ids)
+            failed_behaviors |= set(result.failed_behavior_ids)
             is_done = (
                 result.notes_waiting <= len(failed_notes)
                 and result.sessions_waiting <= len(failed_sessions)
+                and result.behaviors_waiting <= len(failed_behaviors)
             )
-            has_moved = result.notes_dreamed or result.sessions_reviewed or newly_failed
+            has_moved = (
+                result.notes_dreamed or result.sessions_reviewed or result.behaviors_distilled
+                or newly_failed
+            )
             if result.stopped or is_done or not has_moved:
                 return total
             logger.info(
-                "Dreamer goes on: %d notes and %d conversations wait",
-                result.notes_waiting, result.sessions_waiting,
+                "Dreamer goes on: %d notes, %d conversations and %d reactions wait",
+                result.notes_waiting, result.sessions_waiting, result.behaviors_waiting,
             )

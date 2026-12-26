@@ -629,11 +629,30 @@ class Forgetter:
         """Delete behavioral notes with their vectors, and everything that names them.
 
         What else a conclusion rested on has no evidence row left then, by which the
-        distiller knows that it is unused.
+        distiller knows that it is unused, and is looked at again. Not if the user had
+        dismissed the conclusion: its text goes, since it may hold the words, so nothing
+        would keep the same reactions from leading there once more. They are dismissed
+        with it, unless they support something else.
         """
         db = self._db.connection
         ids = list(plan.behaviors)
         marks = _marks(ids)
+        for status, change in (
+            ("dismissed", "status = 'dismissed'"), ("active", "distilled_at = NULL"),
+        ):
+            await db.execute(
+                f"""UPDATE behavioral_notes SET {change}
+                    WHERE id IN (
+                        SELECT e.direct_id FROM behavioral_evidence AS e
+                        JOIN behavioral_notes AS i ON i.id = e.inference_id
+                        WHERE e.relation = 'supports' AND i.status = ? AND i.id IN ({marks}))
+                      AND id NOT IN ({marks})
+                      AND (? = 'active' OR id NOT IN (
+                        SELECT e.direct_id FROM behavioral_evidence AS e
+                        JOIN behavioral_notes AS i ON i.id = e.inference_id
+                        WHERE e.relation = 'supports' AND i.status = 'active'))""",
+                [status, *ids, *ids, status],
+            )
         await db.execute(f"DELETE FROM behavioral_guidelines WHERE inference_id IN ({marks})", ids)
         await db.execute(
             f"""DELETE FROM behavioral_evidence

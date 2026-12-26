@@ -3,8 +3,11 @@
 import json
 import logging
 
-from mnemosyne.behavior.prompts import REVIEW_PROMPT
+from mnemosyne.behavior.prompts import CHECK_PROMPT, DISTILL_PROMPT, REVIEW_PROMPT
 from mnemosyne.config import (
+    BEHAVIOR_CHECK_TEMPERATURE,
+    BEHAVIOR_CHECKS_PER_REQUEST,
+    BEHAVIOR_DISTILL_TEMPERATURE,
     BEHAVIOR_REVIEW_TEMPERATURE,
     DREAMER_LINK_TEMPERATURE,
     DREAMER_MAX_OUTPUT_TOKENS,
@@ -191,3 +194,34 @@ def build_review_requests(conversations: list[dict]) -> list[dict]:
         )
         for conversation in conversations
     ]
+
+
+def build_distill_requests(payloads: list[dict]) -> list[dict]:
+    """Build a request per set of reactions that asks what they say about the user."""
+    logger.info("Built %d distill requests", len(payloads))
+    return [
+        _build_request(
+            json.dumps(payload, ensure_ascii=False),
+            DISTILL_PROMPT, BEHAVIOR_DISTILL_TEMPERATURE, reason=False,
+        )
+        for payload in payloads
+    ]
+
+
+def build_behavior_check_requests(rules: list[dict]) -> list[dict]:
+    """Build requests that ask whether rules about the user follow from their quotes.
+
+    Each holds BEHAVIOR_CHECKS_PER_REQUEST rules, numbered from 1. This one does reason.
+    """
+    requests = []
+    for i in range(0, len(rules), BEHAVIOR_CHECKS_PER_REQUEST):
+        shown = [
+            {"n": n, **rule}
+            for n, rule in enumerate(rules[i:i + BEHAVIOR_CHECKS_PER_REQUEST], start=1)
+        ]
+        requests.append(_build_request(
+            json.dumps({"rules": shown}, ensure_ascii=False),
+            CHECK_PROMPT, BEHAVIOR_CHECK_TEMPERATURE,
+        ))
+    logger.info("Built %d requests to check %d rules", len(requests), len(rules))
+    return requests

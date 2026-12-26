@@ -872,6 +872,30 @@ async def test_reactions_tied_to_the_words_go_and_the_others_are_named(api, worl
         ids["alone"], ids["opposed"]}
 
 
+async def test_what_else_a_forgotten_conclusion_rested_on(api, world):
+    """It is looked at again, unless the user had dismissed the conclusion."""
+    sessions = [await world.session() for _ in range(4)]
+    seen = []
+    for chat in sessions:
+        answer = await world.say(chat, "A long answer.", role="assistant")
+        seen.append(await world.observe(chat, answer, await world.say(chat, "Too long.")))
+    a, b, c, d = seen
+    await world.generalize("The user likes it short", a, b)
+    dismissed = await world.generalize("The user hates lists", a, c, d)
+    other = await world.generalize("The user likes tables", d)
+    async with world.db.transaction():
+        await world.db.connection.execute("UPDATE behavioral_notes SET distilled_at = created_at")
+        await world.db.connection.execute(
+            "UPDATE behavioral_notes SET status = 'dismissed' WHERE id = ?", (dismissed,))
+    await world.forget(session_id=sessions[0])
+    left = {i: (status, at is None) for i, status, at in _query(
+        api, "SELECT id, status, distilled_at FROM behavioral_notes")}
+    assert left == {
+        b: ("active", True), c: ("dismissed", False),
+        d: ("active", False), other: ("active", False),  # it still supports the other one
+    }
+
+
 async def test_a_conversation_takes_all_its_reactions_with_it(api, world):
     ids = await _reactions(world)
     elsewhere = await _reactions(world)

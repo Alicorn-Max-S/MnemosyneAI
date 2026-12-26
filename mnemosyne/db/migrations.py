@@ -504,6 +504,17 @@ async def _to_version_7(db: aiosqlite.Connection) -> None:
     """
 
 
+# ── Version 8 ───────────────────────────────────────────────────────
+
+async def _to_version_8(db: aiosqlite.Connection) -> None:
+    """Remember which reactions the distiller has seen, so that a night without news costs nothing."""
+    cursor = await db.execute("PRAGMA table_info(behavioral_notes)")
+    columns = {row[1] for row in await cursor.fetchall()}
+    # Before version 7 there is no such table yet. It is created with the column.
+    if columns and "distilled_at" not in columns:
+        await db.execute("ALTER TABLE behavioral_notes ADD COLUMN distilled_at TEXT")
+
+
 MIGRATIONS: dict[int, Callable[[aiosqlite.Connection], Awaitable[None]]] = {
     2: _to_version_2,
     3: _to_version_3,
@@ -511,4 +522,5 @@ MIGRATIONS: dict[int, Callable[[aiosqlite.Connection], Awaitable[None]]] = {
     5: _to_version_5,
     6: _to_version_6,
     7: _to_version_7,
+    8: _to_version_8,
 }

@@ -76,6 +76,34 @@ async def test_goes_on_while_conversations_wait(tmp_path):
     assert "failed_session_ids" not in last
 
 
+class _Reactions(_API):
+    """Nothing but reactions, a hundred at a time. Some always fail."""
+
+    def __init__(self, count: int, bad: int = 0) -> None:
+        super().__init__(0)
+        self.unseen = [f"b{i}" for i in range(count)]
+        self.never = set(self.unseen[:bad])
+
+    async def run_dreamer_cycle(self, peer_id: str, skip=()) -> CycleResult:
+        self.cycles += 1
+        taken = [b for b in self.unseen if b not in skip][:100]
+        self.unseen = [b for b in self.unseen if b not in taken or b in self.never]
+        failed = [b for b in taken if b in self.never]
+        return CycleResult(
+            behaviors_distilled=len(taken) - len(failed), behaviors_waiting=len(self.unseen),
+            failed_behavior_ids=failed, guidelines=2,
+        )
+
+
+@pytest.mark.parametrize(("api", "cycles", "waiting"), [
+    (_Reactions(250), 3, 0), (_Reactions(250, bad=30), 3, 30), (_Reactions(5, bad=5), 1, 5),
+])
+async def test_goes_on_while_reactions_wait(tmp_path, api, cycles, waiting):
+    last = await _run(tmp_path, api)
+    assert (api.cycles, last["behaviors_waiting"], last["guidelines"]) == (cycles, waiting, 2)
+    assert "failed_behavior_ids" not in last
+
+
 async def test_says_why_it_stopped(tmp_path):
     last = await _run(tmp_path, _API(9, stop_at=2))
     assert (last["stopped_status"], last["stopped_provider"]) == (402, "inworld")

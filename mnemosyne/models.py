@@ -465,6 +465,7 @@ class BehavioralNote(BaseModel):
     strength: float = 0.0
     created_at: str                 # when the user reacted
     last_supported_at: str | None = None
+    distilled_at: str | None = None  # when the distiller first saw it
     updated_at: str
 
     @classmethod
@@ -473,6 +474,42 @@ class BehavioralNote(BaseModel):
         data = {name: value for name, value in dict(row).items() if name != "embedding"}
         data["signals"] = json.loads(data["signals"])
         return cls(**data)
+
+
+class Guideline(BaseModel):
+    """A lasting preference about how the user likes to work, with what it rests on."""
+
+    rank: int                       # 1 is the strongest
+    inference_id: str               # what dismiss_behavior() takes
+    text: str
+    strength: float
+    is_stale: bool = False          # no support for a while, which is no reason to drop it
+    contexts: list[str] = Field(default_factory=list)
+    sessions: int = 0               # in how many conversations the user showed it
+    last_supported_at: str | None = None
+    supports: list[BehavioralNote] = Field(default_factory=list)     # the newest first
+    contradicts: list[BehavioralNote] = Field(default_factory=list)
+
+
+class BehavioralResult(BaseModel):
+    """A behavioral note found by search."""
+
+    note: BehavioralNote
+    similarity: float
+    score: float
+
+
+class MemoryContext(BaseModel):
+    """What an agent gets to answer one message."""
+
+    system_block: str               # the same until a cycle, a correction or a dismissal
+    message_block: str              # for this message
+    memories: list[RetrievalResult] = Field(default_factory=list)
+    messages: list[MessageResult] = Field(default_factory=list)
+    behaviors: list[BehavioralResult] = Field(default_factory=list)
+    guidelines: list[Guideline] = Field(default_factory=list)
+    failed: list[str] = Field(default_factory=list)  # "memories", "messages" or "behaviors"
+    latency_ms: float = 0.0
 
 
 # ── Forgetting ──────────────────────────────────────────────────────

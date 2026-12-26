@@ -4,8 +4,12 @@ import logging
 from collections.abc import Collection
 from dataclasses import dataclass, field
 
+from mnemosyne.behavior.distiller import BehaviorDistiller
 from mnemosyne.behavior.reviewer import SessionReviewer
+from mnemosyne.behavior.store import BehaviorStore
 from mnemosyne.config import (
+    BEHAVIOR_CHECKS_PER_REQUEST,
+    BEHAVIOR_DISTILL_DIRECT_LIMIT,
     BEHAVIOR_REVIEWS_PER_CYCLE,
     DREAM_NOTES_PER_CYCLE,
     LINK_NOTES_PER_REQUEST,
@@ -24,6 +28,8 @@ from mnemosyne.dreamer.statements import (
     read_statements,
 )
 from mnemosyne.dreamer.task_builder import (
+    build_behavior_check_requests,
+    build_distill_requests,
     build_link_requests,
     build_relation_requests,
     build_review_requests,
@@ -61,6 +67,13 @@ class CycleResult:
     behaviors_dropped: int = 0
     sessions_waiting: int = 0
     failed_session_ids: list[str] = field(default_factory=list)
+    # What follows from it: reactions looked at and those that wait, inferences, guidelines.
+    behaviors_distilled: int = 0
+    behaviors_waiting: int = 0
+    failed_behavior_ids: list[str] = field(default_factory=list)
+    inferences_created: int = 0
+    inferences_dropped: int = 0
+    guidelines: int = 0
     # Batch requests that returned nothing usable, out of those sent.
     requests_sent: int = 0
     requests_failed: int = 0
@@ -105,6 +118,8 @@ class DreamerOrchestrator:
         self._relations = RelationFinder(db, embedder, zvec)
         self._graph = MAGMAGraph(db)
         self._reviewer = SessionReviewer(db, embedder)
+        self._distiller = BehaviorDistiller(db, embedder)
+        self._behavior = BehaviorStore(db)
 
     async def run_cycle(self, peer_id: str, skip: Collection[str] = ()) -> CycleResult:
         """Run one Dreamer cycle for a peer, on the oldest notes that wait.
@@ -115,12 +130,12 @@ class DreamerOrchestrator:
         concluded from it has been judged. The others wait for another cycle. Never
         raises for a failed batch.
 
-        Conversations are reviewed last, also when no notes wait. A failure there changes
-        nothing about the notes.
+        Conversations are reviewed last, also when no notes wait, and what was seen there
+        is distilled into guidelines. A failure there changes nothing about the notes.
 
         Args:
             peer_id: Whose notes to process.
-            skip: IDs of notes and sessions to leave out, such as those that just failed.
+            skip: IDs of notes, sessions and direct notes to leave out, such as those that just failed.
 
         Returns:
             Counts, and in `stopped` why there is no point in trying again now.
@@ -159,6 +174,7 @@ class DreamerOrchestrator:
             logger.info("Nothing to dream about for peer %s", peer_id)
         result.notes_waiting = await self._db.count_waiting_notes(peer_id)
         await self._review(peer_id, skipped, result)
+        await self._distill(peer_id, skipped, result)
         return result
 
     async def _review(self, peer_id: str, skipped: set[str], result: CycleResult) -> None:
@@ -186,6 +202,58 @@ class DreamerOrchestrator:
         except Exception:
             logger.warning("Reviewing conversations failed", exc_info=True)
             result.failed_session_ids = waiting
+
+    async def _distill(self, peer_id: str, skipped: set[str], result: CycleResult) -> None:
+        """Find out what the user's reactions say, and choose the guidelines. Never raises.
+
+        Waits while many conversations still do: an import is then distilled in a few steps
+        instead of one per cycle, with reactions from different contexts side by side. One
+        whose review failed does not count, or it would hold this up for good. The guidelines
+        are chosen in every cycle, since the evidence for them ages.
+        """
+        waiting: list[str] = []
+        try:
+            waiting = await self._distiller.waiting(peer_id)
+            result.behaviors_waiting = len(waiting)
+            to_try = [i for i in waiting if i not in skipped]
+            still_to_review = [
+                i for i in await self._reviewer.waiting(peer_id)
+                if i not in skipped and i not in result.failed_session_ids
+            ]
+            is_early = (
+                len(still_to_review) > BEHAVIOR_REVIEWS_PER_CYCLE
+                and len(to_try) < BEHAVIOR_DISTILL_DIRECT_LIMIT
+            )
+            if to_try and not is_early and result.stopped_status is None:
+                found = await self._distiller.run(
+                    peer_id, skip=skipped,
+                    draw=lambda payloads: self._send(
+                        build_distill_requests(payloads), f"distill-{peer_id}", result
+                    ),
+                    check=lambda rules: self._check_rules(rules, peer_id, result),
+                )
+                result.behaviors_distilled = found.seen
+                result.failed_behavior_ids = found.failed_ids
+                result.inferences_created = found.created
+                result.inferences_dropped = len(found.dropped_lessons)
+                result.behaviors_waiting = len(await self._distiller.waiting(peer_id))
+        except Exception:
+            logger.warning("Distilling reactions failed", exc_info=True)
+            result.failed_behavior_ids = waiting
+        try:
+            result.guidelines = len(await self._behavior.refresh_guidelines(peer_id))
+        except Exception:
+            logger.warning("Choosing the guidelines failed", exc_info=True)
+
+    async def _check_rules(
+        self, rules: list[dict], peer_id: str, result: CycleResult
+    ) -> list[dict | None]:
+        """Ask whether rules follow from their quotes. Returns a verdict for each."""
+        answers = await self._send(
+            build_behavior_check_requests(rules), f"check-{peer_id}", result
+        )
+        read, size = [read_verdicts(a) or {} for a in answers], BEHAVIOR_CHECKS_PER_REQUEST
+        return [read[i // size].get(i % size + 1) for i in range(len(rules))]
 
     async def _send(
         self, requests: list[dict], name: str, result: CycleResult

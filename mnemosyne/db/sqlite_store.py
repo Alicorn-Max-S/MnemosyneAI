@@ -434,6 +434,7 @@ class SQLiteStore:
                 embedding BLOB,
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 last_supported_at TEXT,
+                distilled_at TEXT,
                 updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
             );
 

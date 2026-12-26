@@ -27,6 +27,7 @@ from mnemosyne.pipeline.extraction import (
 )
 from mnemosyne.web import create_app
 from tests.fakes import extracted
+from tests.reactions import infer, react
 
 TOKEN = "test-token-0123456789"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -152,6 +153,7 @@ def test_every_api_route_needs_the_token(make_client):
             ("GET", "/api/settings"), ("GET", "/api/settings/models"),
             ("POST", "/api/settings/key"), ("POST", "/api/settings/job"),
             ("POST", "/api/settings/nightly"), ("POST", "/api/dream"), ("POST", "/api/settle"),
+            ("GET", "/api/guidelines"), ("POST", "/api/guidelines/dismiss"),
         ]
         for bad in ("", "Bearer wrong", f"Bearer {TOKEN}x", "Bearer é".encode()):
             for method, path in routes:
@@ -497,3 +499,27 @@ def test_a_memory_of_an_imported_conversation_offers_to_forget_all_of_it(make_cl
             db.commit()
         preview = client.post("/api/forget/preview", json={"note_id": note["id"]}).json()
         assert preview["conversation"] == {"session_id": session_id, "title": "Knees"}
+
+
+def test_guidelines_are_shown_with_their_reactions_and_can_be_dismissed(make_client):
+    with make_client() as client:
+        state = client.app.state
+
+        async def _learn() -> str:
+            db = state.api._sqlite
+            behind = [await react(db, state.peer_id, context=c) for c in ("coding", "planning")]
+            rule = await infer(db, state.peer_id, "The user prefers short answers", behind)
+            await state.api._behavior.refresh_guidelines(state.peer_id)
+            return rule
+
+        assert client.get("/api/guidelines").json() == []
+        rule = client.portal.call(_learn)
+        shown, = client.get("/api/guidelines").json()
+        assert (shown["text"], shown["sessions"], shown["contexts"]) == (
+            "The user prefers short answers", 2, ["coding", "planning"])
+        assert shown["supports"][0].items() >= {
+            "agent_said": "A long answer", "you_said": "That is too long", "is_quote": True}.items()
+        assert client.post("/api/guidelines/dismiss", json={"behavior_id": "x"}).status_code == 404
+        res = client.post("/api/guidelines/dismiss", json={"behavior_id": rule})
+        assert (res.status_code, res.json()) == (200, [])
+        assert client.get("/api/guidelines").json() == []
