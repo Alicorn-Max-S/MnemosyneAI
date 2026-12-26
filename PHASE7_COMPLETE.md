@@ -135,4 +135,3 @@ said that they did not know what memory does not hold.
 - Thumbs up and down, and the confidence of a memory.
 - One in twenty searches swaps a result for a random older memory. Whether that stays
   is open.
-- How far back conversations are reviewed (`BEHAVIOR_REVIEW_MAX_AGE_DAYS`, 180).

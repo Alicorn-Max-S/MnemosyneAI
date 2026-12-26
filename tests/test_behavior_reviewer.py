@@ -96,7 +96,7 @@ async def world(store) -> World:
     ({}, True),
     ({"turns": BASE[:2]}, False),                        # one user message
     ({"turns": [BASE[0], BASE[2]]}, False),              # no answer, like the web app's
-    ({"age": timedelta(days=179)}, True), ({"age": timedelta(days=181)}, False),
+    ({"age": timedelta(days=729)}, True), ({"age": timedelta(days=731)}, False),
     ({"ended": False, "age": timedelta(hours=7)}, True),
     ({"ended": False, "age": timedelta(hours=5)}, False),
     ({"ended": True, "age": timedelta(hours=5)}, True),

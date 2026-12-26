@@ -461,7 +461,7 @@ BEHAVIOR_CONFIRMATION_WEIGHTS = {
 }
 BEHAVIOR_CONTEXTS = ["coding", "research", "writing", "school", "planning", "personal", "other"]
 BEHAVIOR_SESSION_IDLE_HOURS = 6       # a session is reviewable after this much silence
-BEHAVIOR_REVIEW_MAX_AGE_DAYS = 180    # for the cost, and older ones are about older models
+BEHAVIOR_REVIEW_MAX_AGE_DAYS = 730    # a review costs less than a cent; a long history has hundreds
 BEHAVIOR_REVIEWS_PER_CYCLE = 20
 BEHAVIOR_RETRY_DAYS = 1               # after a failed review; doubles with each further one
 BEHAVIOR_REVIEW_CHUNK_CHARS = 80_000
@@ -1568,7 +1568,7 @@ Only user messages are embedded, up to `SIGNAL_EMBED_CHARS` characters. Signals 
 
 **`SessionReviewer.review(session_ids, send, check) → ReviewResult`**. `send` shows conversations to the model and returns a reply for each, and `check` does the same with the notes that came of it (see recheck.py). The orchestrator passes both in, so that `behavior/` does not depend on `dreamer/`.
 
-A session is reviewable when it has at least one assistant message and two user messages, was ended or has been idle for `BEHAVIOR_SESSION_IDLE_HOURS`, and has new messages since its last review. Sessions whose last message is older than `BEHAVIOR_REVIEW_MAX_AGE_DAYS` are skipped, for the cost, and because older complaints are about older models. Sessions in which something was forgotten are left out as well. Each cycle takes the newest `BEHAVIOR_REVIEWS_PER_CYCLE`, without those whose review failed not long ago (`review_failures`). They still count in `sessions_waiting`. An account the provider refused says nothing about a conversation, so none is put off for it.
+A session is reviewable when it has at least one assistant message and two user messages, was ended or has been idle for `BEHAVIOR_SESSION_IDLE_HOURS`, and has new messages since its last review. Sessions whose last message is older than `BEHAVIOR_REVIEW_MAX_AGE_DAYS` are skipped, because old complaints are about old models. It was 180 at first, for the cost. How somebody wants to be helped changes more slowly than the models do. Sessions in which something was forgotten are left out as well. Each cycle takes the newest `BEHAVIOR_REVIEWS_PER_CYCLE`, without those whose review failed not long ago (`review_failures`). They still count in `sessions_waiting`. An account the provider refused says nothing about a conversation, so none is put off for it.
 
 The model gets the date and the numbered messages as JSON, each with its role, the time since the previous one and the signals that fired on it. Assistant turns keep their head and tail up to `BEHAVIOR_ASSISTANT_CHARS`, and user turns up to `BEHAVIOR_USER_CHARS`. At 1,500 characters most answers were cut, and when the passage a user meant was in the part left out, the model quoted something nearby. Longer sessions are split at `BEHAVIOR_REVIEW_CHUNK_CHARS`. Every message is new in exactly one part. The `BEHAVIOR_REVIEW_OVERLAP` messages before it are shown as "seen", and so are those of an earlier review: they help to understand the rest, and a reaction in them is not reported again.
 

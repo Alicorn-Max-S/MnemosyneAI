@@ -146,7 +146,7 @@ BEHAVIOR_CONFIRMATION_WEIGHTS = {
 }
 BEHAVIOR_CONTEXTS = ["coding", "research", "writing", "school", "planning", "personal", "other"]
 BEHAVIOR_SESSION_IDLE_HOURS = 6       # a session is reviewable after this much silence
-BEHAVIOR_REVIEW_MAX_AGE_DAYS = 180    # for the cost, and older ones are about older models
+BEHAVIOR_REVIEW_MAX_AGE_DAYS = 730    # a review costs less than a cent; a long history has hundreds
 BEHAVIOR_REVIEWS_PER_CYCLE = 20
 BEHAVIOR_RETRY_DAYS = 1               # after a failed review; doubles with each further one
 BEHAVIOR_REVIEW_CHUNK_CHARS = 80_000
