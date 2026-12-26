@@ -19,6 +19,7 @@ Hostinger VPS: 4 vCPU, 16GB RAM, Ubuntu 24.04, Docker. CPU-only — no GPU.
 - `mnemosyne/config.py` — all constants and configuration
 - `mnemosyne/intelligence/` — ColBERT reranker, A-MEM linker
 - `mnemosyne/forget.py` — erases what the user said from every place that holds it. A new column or file with user text has to be added there; `tests/test_forget.py` fails until it is
+- `mnemosyne/behavior/` — what the agent did and how the user reacted: a model reviews finished conversations in the Dreamer cycle, and code checks every quote before anything is stored
 - `mnemosyne/importer/` — `python3 -m mnemosyne.importer`, writes chat history through SQLiteStore only, never Zvec
 - `mnemosyne/refinement/` — MemRL Q-values, user feedback, memory correction, adaptive routing, MemR3 reflective loop, anti-sycophancy guards
 - `tests/` — pytest test suite
@@ -26,7 +27,7 @@ Hostinger VPS: 4 vCPU, 16GB RAM, Ubuntu 24.04, Docker. CPU-only — no GPU.
 ## Commands
 - Use `python3` (not `python`) to run all commands.
 - Install: `python3 -m pip install -e ".[dev]"`
-- Test: `python3 -m pytest tests/ -v` — about 1,400 tests (those that load the real models need Hugging Face access)
+- Test: `python3 -m pytest tests/ -v` — about 1,520 tests (those that load the real models need Hugging Face access)
 - Test single file: `python3 -m pytest tests/test_sqlite_store.py -v`
 - Phase 4 tests: `python3 -m pytest tests/test_reranker.py tests/test_linker.py tests/test_link_expansion.py tests/test_intelligence_pipeline.py -v`
 - Phase 6 tests: `python3 -m pytest tests/test_qvalue.py tests/test_feedback.py tests/test_correction.py tests/test_router.py tests/test_reflective.py tests/test_antisycophancy.py tests/test_refinement_pipeline.py -v`
