@@ -1530,7 +1530,7 @@ The prompt asks what the agent did well and badly, judged by the user's reaction
   "reaction_message": 12,
   "reaction_quote": "it has to be python3",
   "signals": [],
-  "is_standing_instruction": false
+  "rule_quote": null
 }]}
 ```
 
@@ -1550,7 +1550,7 @@ Applied to every observation before it is stored. Each rule drops the observatio
 
 A session keeps `BEHAVIOR_MAX_PER_SESSION` observations, the surest first. `ReviewResult` counts what each rule dropped. What was dropped is never logged, since it holds the user's words.
 
-`is_standing_instruction` needs `explicit_feedback` and a rule for later in the user's own words: "always", "from now on", "next time". Otherwise the note stays and the flag is cleared. The words for the future and for giving in are matched in English only.
+`is_standing_instruction` is set by code, from `rule_quote`: the words that state a rule for later conversations. They may stand sentences away from the reaction, as in "edit the skill so they don't happen again". They have to be in the reaction message, typed by the user and no echo of the agent, their own sentence has to speak of later ("always", "from now on", "next time"), and the confirmation has to be `explicit_feedback`. An "always" elsewhere in the message proves nothing. Otherwise the note stays and is no standing instruction. The check is strict because a single one is enough for a guideline. The words for later and for giving in are matched in English only.
 
 ### distiller.py — direct notes to inferences
 
