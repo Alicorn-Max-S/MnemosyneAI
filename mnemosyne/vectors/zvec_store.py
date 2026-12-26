@@ -19,8 +19,9 @@ _MAX_WRITE_BATCH = 1024  # Zvec raises above this
 class ZvecStore:
     """Manages one Zvec collection of embeddings.
 
-    Searches run side by side, and every write runs alone. Zvec 0.9.0 locks up for good
-    when a collection is searched from several threads while it is written or optimized.
+    One call at a time: Zvec 0.9.0 locks up for good when a search overlaps a write or
+    optimize() on the same collection. Letting only searches overlap is no way out, because
+    a busy writer then keeps them waiting for as long as it writes.
     """
 
     def __init__(
@@ -31,9 +32,7 @@ class ZvecStore:
     ) -> None:
         """Open or create a collection in data_dir, by default the one for notes."""
         self._path = os.path.join(data_dir, directory)
-        self._gate = threading.Condition()
-        self._readers = 0
-        self._is_writing = False
+        self._lock = threading.Lock()
         self._settle_folders()
         self._schema = zvec.CollectionSchema(
             name=name,
@@ -47,34 +46,10 @@ class ZvecStore:
             logger.info("Created new Zvec collection at %s", self._path)
 
     @contextmanager
-    def _reading(self) -> Iterator[zvec.Collection]:
-        """Lend the collection to a call that only reads. Waits while another writes."""
-        with self._gate:
-            self._gate.wait_for(lambda: not self._is_writing)
-            self._readers += 1
-        try:
+    def _alone(self) -> Iterator[zvec.Collection]:
+        """Lend the collection to one call. Every call that touches it goes through here."""
+        with self._lock:
             yield self._collection
-        finally:
-            with self._gate:
-                self._readers -= 1
-                self._gate.notify_all()
-
-    @contextmanager
-    def _writing(self) -> Iterator[zvec.Collection]:
-        """Lend the collection to a call that changes it, once nobody else uses it.
-
-        Whoever wants to read from then on waits, so that searches cannot hold it up.
-        """
-        with self._gate:
-            self._gate.wait_for(lambda: not self._is_writing)
-            self._is_writing = True
-            self._gate.wait_for(lambda: self._readers == 0)
-        try:
-            yield self._collection
-        finally:
-            with self._gate:
-                self._is_writing = False
-                self._gate.notify_all()
 
     def _settle_folders(self) -> None:
         """Clean up after a rebuild() that was cut off, before the folder is opened.
@@ -95,7 +70,7 @@ class ZvecStore:
         about 1.5 s for 20,000 vectors. Searches and writes wait for that long.
         """
         fresh, old = f"{self._path}.new", f"{self._path}.old"
-        with self._writing() as current:
+        with self._alone() as current:
             ids = list(keep)
             stored = current.fetch(ids) if ids else {}
             shutil.rmtree(fresh, ignore_errors=True)
@@ -115,7 +90,7 @@ class ZvecStore:
 
     def close(self) -> None:
         """Release the folder, so that it can be opened again at once."""
-        with self._writing() as collection:
+        with self._alone() as collection:
             collection.close()
 
     def insert(self, note_id: str, embedding: list[float]) -> None:
@@ -130,7 +105,7 @@ class ZvecStore:
                 document and raises nothing itself.
         """
         try:
-            with self._writing() as collection:
+            with self._alone() as collection:
                 _write(collection, items)
             logger.debug("Stored %d vectors", len(items))
         except Exception:
@@ -140,7 +115,7 @@ class ZvecStore:
     def search(self, query_embedding: list[float], top_k: int = 20) -> list[dict]:
         """Search for nearest neighbors, returning list of {id, score} dicts."""
         try:
-            with self._reading() as collection:
+            with self._alone() as collection:
                 results = collection.query(
                     zvec.VectorQuery("embedding", vector=query_embedding),
                     topk=top_k,
@@ -153,7 +128,7 @@ class ZvecStore:
     def fetch(self, note_ids: list[str]) -> dict[str, list[float]]:
         """Return the stored vectors by note ID. IDs without one are left out."""
         try:
-            with self._reading() as collection:
+            with self._alone() as collection:
                 docs = collection.fetch(note_ids)
             return {nid: list(doc.vector("embedding")) for nid, doc in docs.items()}
         except Exception:
@@ -163,7 +138,7 @@ class ZvecStore:
     def delete(self, note_id: str) -> None:
         """Delete a document from the collection."""
         try:
-            with self._writing() as collection:
+            with self._alone() as collection:
                 collection.delete(ids=note_id)
             logger.debug("Deleted note %s from vector store", note_id)
         except Exception:
@@ -172,13 +147,13 @@ class ZvecStore:
 
     def optimize(self) -> None:
         """Rebuild the HNSW index."""
-        with self._writing() as collection:
+        with self._alone() as collection:
             collection.optimize()
 
     def stats(self) -> dict:
         """Return collection info."""
         try:
-            with self._reading() as collection:
+            with self._alone() as collection:
                 info = collection.info()
             return {"path": self._path, "info": str(info)}
         except Exception:

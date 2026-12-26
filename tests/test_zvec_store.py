@@ -1,5 +1,6 @@
 """Tests for the ZvecStore vector store."""
 
+import os
 import random
 import subprocess
 import sys
@@ -120,9 +121,12 @@ store = ZvecStore(sys.argv[1])
 rows = np.random.default_rng(0).normal(size=(500, 384)).tolist()
 store.insert_batch([(f"n{i}", row) for i, row in enumerate(rows)])
 end, done = time.monotonic() + 3, []
+waits = []
 def search():
     while time.monotonic() < end:
+        began = time.monotonic()
         assert len(store.search(rows[0], 20)) == 20
+        waits.append(time.monotonic() - began)
     done.append("search")
 def write():
     n = 0
@@ -135,10 +139,13 @@ threads = [threading.Thread(target=t) for t in (search, search, search, search, 
 [t.start() for t in threads]
 [t.join() for t in threads]
 store.close()
+# A writer that never pauses must not keep the searches waiting either.
+assert len(waits) > 50 and max(waits) < 1.5, (len(waits), max(waits))
 print(sorted(done))
 """
     done = subprocess.run(
         [sys.executable, "-W", "ignore", "-c", code, str(tmp_path)],
         capture_output=True, text=True, timeout=45,
+        env={**os.environ, "OMP_NUM_THREADS": "1"},  # with one thread it hangs at once
     )
     assert "['search', 'search', 'search', 'search', 'write']" in done.stdout, done.stderr[-2000:]
