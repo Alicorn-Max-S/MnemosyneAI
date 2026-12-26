@@ -9,7 +9,7 @@ agent gets both kinds of memory from one call: `MemoryAPI.get_context()`.
 SPEC section describes a plan, with Langfuse. It waits for a choice between Langfuse
 and Comet.
 
-Schema version: **9**. Suite: about **1,770 tests**.
+Schema version: **9**. Suite: about **1,900 tests**.
 
 ---
 

@@ -108,6 +108,7 @@ mnemosyne/
 │       ├── dreams.py           # Runs the Dreamer once a day or on request
 │       └── index.html          # The phone page
 ├── deploy/                     # Dockerfile, compose files, smoke test
+├── scripts/redo_statements.py    # the Dreamer writes its statements again, after its rules changed
 ├── scripts/test_live_pipeline.py
 └── tests/
 ```
@@ -321,6 +322,9 @@ LINK_EXPANSION_TOP_SEEDS = 5
 # Static profile
 PROFILE_MAX_FACTS = 30                # limits are always included and do not count
 PROFILE_LIMIT_SECTIONS = ["limits", "limits_of_others"]   # others: people and pets around the user
+LIMIT_KINDS = ["body", "fear", "diet", "house", "promise", "money"]   # in the order of the card
+LIMIT_KINDS_THAT_HURT = ["body", "fear", "diet"]   # either model may name these, the others only the checker
+LIMITS_WITH_QUOTES = 30               # with more, an agent's card shows the lines alone
 PROFILE_SECTIONS = [*PROFILE_LIMIT_SECTIONS, "preferences", "identity", "professional", "relationships"]
 
 # ColBERT token dimensions
@@ -349,7 +353,7 @@ STATEMENT_WHEN_MAX_CHARS = 300
 STATEMENT_QUOTE_MIN_WORDS = 3         # unless the note is shorter
 PATTERN_MIN_OCCASIONS = 2             # facts and rules need one quote
 VERIFY_CLAIMS_PER_REQUEST = 10
-VERIFY_SIMILAR_SHOWN = 5              # other statements that may say the same
+VERIFY_SIMILAR_SHOWN = 8              # other statements that may say the same
 VERIFY_QUOTES_SHOWN = 12              # the newest ones behind a statement
 EVIDENCE_SHOWN = 3                    # quotes under a statement in results
 
@@ -1060,8 +1064,12 @@ Generates typed bidirectional links between notes using embedding cosine similar
 What an agent should always know, without having to search for it. An allergy must not depend on whether "help me plan dinner" happens to match it.
 
 - It is not stored and no model writes it as a whole. `get_static_profile(peer_id) → PeerCard` (`retrieval/peer_card.py`) collects the live "fact" and "rule" statements that have a `card_section`, so every line has verified evidence, and a corrected fact is gone at once. `render_peer_card(card)` turns it into text for a model.
-- Sections, in order: **limits** (what the user cannot, must not or will not do: allergies, injuries, fears, budgets, promises, rules of the house), **limits of others** (the same for people and pets around the user, so that a sister's allergy never reads as the user's), **preferences**, **identity**, **professional**, **relationships**. How the user likes to be talked to is behavioral memory and has no section.
-- One of the two models calling something a limit is enough. It counts as the user's own only if both say it is about the user and the statement does not begin with somebody else.
+- Sections, in order: **limits** (see Kinds of limit), **limits of others** (the same for people and pets around the user, so that a sister's allergy never reads as the user's), **preferences**, **identity**, **professional**, **relationships**. How the user likes to be talked to is behavioral memory and has no section.
+- **Kinds of limit.** "body" (allergy, illness, injury, medicine), "fear", "diet" (what somebody never eats, drinks or takes, not what they only dislike), "house" (what nobody may do in a home, shop or office), "promise" (made to another person and not over) and "money" (an amount for a period or a whole undertaking). The test in both prompts is the same: would somebody be hurt, put in danger or frightened, or lose money or somebody's trust, if an assistant that helps with something else did not know this? A firm choice, a purchase put off or a refusal in an argument is none. Before there were kinds, every "will not" became a limit, and a long list hides the allergy in it. The kind is kept in the statement's `tags` and gives the order on the card.
+- **Who decides.** The checker, which has to say first what would go wrong. The first model alone can only add a "body", "fear" or "diet", because a missed one can hurt. A limit counts as the user's own only if both models say it is about the user and the statement does not begin with somebody else.
+- A pattern is on the card only as a "body", "fear" or "diet".
+- **A promise leaves the card** when the last date the user gave for it has passed. One without a date stays, and so does one that only has a beginning ("every Sunday from May on").
+- **Length.** Above `LIMITS_WITH_QUOTES` limits an agent gets the lines without their quotes, except where the user also said the opposite. The web app shows all quotes.
 - **It has to be loaded in every conversation.** In two of the test stores, search did not bring a fear of boats into the first ten for "plan a long weekend on one of the islands".
 - Limits are always all included. The other sections share `PROFILE_MAX_FACTS`, highest importance first.
 - **Open limits.** A limit that hangs on an unclear word names every meaning: "Either prawns or walnuts made the user's throat swell up". Once the user settles the word, that line stays, with the answer next to it, until a verified limit resting on the same quote takes its place, because until then it is all that warns of either. If the answer was none of the meanings, the line goes at once.
@@ -1153,11 +1161,13 @@ System prompts for each factual Dreamer task, as string constants. All require J
 **`STATEMENT_PROMPT`** — given a group of numbered notes with dates, clear versions and passages, the assistant reply that followed each, and the statements that exist already. The second try also gets what was refused and why. Reasoning is off: it found the same facts and took three times as long. This is where broad ideas come from: "doesn't eat a, b or c". Return:
 
 ```json
-{"statements": [{"kind": "fact",
+{"limits": [{"n": 4, "limit": "body"}],
+ "statements": [{"kind": "fact",
                  "content": "The user is allergic to shellfish",
                  "when": "Matters when planning meals, ordering food or choosing a restaurant",
                  "about": "user",
-                 "section": "limits",
+                 "limit": "body",
+                 "section": null,
                  "keywords": ["shellfish", "allergy"],
                  "evidence": [{"n": 4, "quote": "shrimp made my throat close up again"}],
                  "disputed_by": null, "replaces": null}],
@@ -1167,13 +1177,17 @@ System prompts for each factual Dreamer task, as string constants. All require J
 
 - **fact** and **rule**: something that stays true ("is allergic to", "never flies"). One explicit quote is enough. Restating a single note broadly is the point here.
 - **pattern**: "usually", "tends to". Needs evidence from two occasions.
+- **Limits first.** The model lists every new note that holds a limit before it writes anything. Without that list it passed over allergies that stood in the middle of a story about something else.
+- **Most notes give no statement**, because they can be found by themselves. One is written for a limit, for something an assistant would use on another day about another matter, and for what several notes say together. How things stood at one moment gives none, nor does a choice about one small thing. What the user argued in one conversation about one subject gives one statement, two at most.
 - An uncertain or second-hand source gives an uncertain or second-hand statement: "The user might switch to Go", "According to the user's father, ...".
 - If the assistant disputed what the user claimed, `disputed_by` quotes the assistant's words. The statement then says what the user believes, not that it is so.
-- `section` is set only for something an agent should know in every conversation.
+- `section` is set only for something an agent should know in every conversation and that is no limit. `limit` takes the place of the two limit sections.
 - `replaces` names an existing statement that this one makes wider. The old one goes only if the second call says that the new one `keeps` everything it said.
 - `when` names everyday situations in broad words, not the statement's own. In one test that moved a fear from below tenth place to first.
 
-**`VERIFY_PROMPT`** — given statements with their quotes, passages, dates and the assistant's replies, plus the most similar statements. It does not see the first model's reasoning or the other notes. It reasons, because without that, second-hand and disputed claims passed as facts. It answers in this order, so that it has named what is wrong before it judges: `about` (whom), `meant` (no joke or exaggeration, not taken back), `over`, `adds` (what the statement says and the quotes do not), `verdict` ("supported", "partly", "unsupported"), `same_as`, `limit` and `keeps`. Every part has to agree before a statement is stored.
+**`VERIFY_PROMPT`** — given statements with their quotes, passages, dates and the assistant's replies, plus the most similar statements. It does not see the first model's reasoning or the other notes. It reasons, because without that, second-hand and disputed claims passed as facts. It answers in this order, so that it has named what is wrong before it judges: `about` (whom), `meant` (no joke or exaggeration, not taken back), `over`, `adds` (what the statement says and the quotes do not), `verdict` ("supported", "partly", "unsupported"), `clear` (can somebody who sees nothing else tell what it is about), `lasts` (or does it tell how things stood at one moment), `same_as`, `harm` (what would go wrong for whom), `limit` (the kind) and `keeps`. The definition of a limit is one text, `_LIMIT`, in every prompt that needs it. Every part has to agree before a statement is stored.
+
+**`MISSED_LIMIT_PROMPT`** — given the new notes of which the first model made nothing. It asks for one thing, whether a note holds a limit after all. Return `{"notes": [{"n": 9, "why": "a doctor gives them penicillin", "limit": "body"}]}`.
 
 **`RELATION_PROMPT`** — given numbered pairs of dated notes. Return `{"relations": [{"pair": 1, "kind": "several" | "single" | "fixed", "still": true | false, "relation": "same" | "update" | "conflict" | "separate", "quote_a": ..., "quote_b": ...}]}`.
 
@@ -1185,7 +1199,9 @@ Constructs request payloads in one format, which both backends accept.
 
 **`build_relation_requests(pairs) → list[dict]`** — `RELATION_PAIRS_PER_REQUEST` pairs each.
 
-**`build_statement_requests(groups) → list[dict]`** — one request per group. `StatementMaker.groups()` packs the waiting notes, `STATEMENT_NEW_NOTES` per group and each in exactly one, with similar ones and **all notes of one message together**: they stand in each other's passages, and a quote counts only if its note is in the request. Then it adds the nearest notes above `STATEMENT_NEIGHBOR_SIMILARITY`, up to `STATEMENT_GROUP_NOTES`, **from the whole store and not only this cycle**, because a day's new notes rarely hold a pattern on their own. Merged and agent notes, notes that were replaced as a whole and notes that wait for a later cycle are not offered. A note of which a part was replaced is offered with that part marked, because the rest still holds ("has a sister Ana"). Words of a passage that were corrected since are shown as "[words that no longer hold]".
+**`build_statement_requests(groups) → list[dict]`** — one request per group. `StatementMaker.groups()` packs the waiting notes, `STATEMENT_NEW_NOTES` per group and each in exactly one, with similar ones and **all notes of one message together**: they stand in each other's passages, and a quote counts only if its note is in the request. A conversation stays together where it fits, and the rest goes with what is most similar. "talk" numbers the conversations, and only new notes come with their "passage". Then it adds the nearest notes above `STATEMENT_NEIGHBOR_SIMILARITY`, up to `STATEMENT_GROUP_NOTES`, **from the whole store and not only this cycle**, because a day's new notes rarely hold a pattern on their own. Merged and agent notes, notes that were replaced as a whole and notes that wait for a later cycle are not offered. A note of which a part was replaced is offered with that part marked, because the rest still holds ("has a sister Ana"). Words of a passage that were corrected since are shown as "[words that no longer hold]".
+
+**`build_missed_limit_request(entries) → dict`** — the unused new notes of one group, without their passages: a small model finds the limit of the sentence next to a note there, which has a note and a statement of its own.
 
 **`build_verify_requests(items) → list[dict]`** — `VERIFY_CLAIMS_PER_REQUEST` statements each.
 
@@ -1222,10 +1238,11 @@ All processors are best-effort: failures are logged, never block the cycle.
 
 No statement is stored because a model said so.
 
-1. **In code** (`EvidenceChecker`). Every cited note must exist, belong to the peer, have been in the request, carry user trust, and be neither invalidated, replaced as a whole nor a statement itself. Every quote must be found by `find_quote` in the note's `content`, at word boundaries, and be at least `STATEMENT_QUOTE_MIN_WORDS` long unless the note is shorter. A quote that belongs to another note of the same request is moved there, since models often copy the right words and name the note next to them. Words that were replaced since are cut off. `disputed_by` must be in the assistant's reply. Quotes pass through `widen_quote`, so step 2 sees the "not" or "if" around them. Evidence that fails is dropped. A fact or rule needs one quote left, a pattern `PATTERN_MIN_OCCASIONS` occasions. A number that nothing around the quotes holds, and a doubt that became a certainty, are refused. So is a statement that names one meaning of an open word and not the others, or names them all without "or", or names a meaning that the user ruled out. For "the user's flatmate Jo", code adds the user's own words that say who Jo is.
+1. **In code** (`EvidenceChecker`). Every cited note must exist, belong to the peer, have been in the request, carry user trust, and be neither invalidated, replaced as a whole nor a statement itself. Every quote must be found by `find_quote` in the note's `content`, at word boundaries, and be at least `STATEMENT_QUOTE_MIN_WORDS` long unless the note is shorter. A quote that belongs to another note of the same request is moved there, since models often copy the right words and name the note next to them. Words that were replaced since are cut off. `disputed_by` must be in the assistant's reply. Quotes pass through `widen_quote`, so step 2 sees the "not" or "if" around them. Evidence that fails is dropped. A fact or rule needs one quote left, a pattern `PATTERN_MIN_OCCASIONS` occasions. A number that nothing around the quotes holds, and a doubt that became a certainty, are refused. So is a statement that names one meaning of an open word and not the others, or names them all without "or", or names a meaning that the user ruled out. For "the user's flatmate Jo", code adds the user's own words that say who Jo is. In the same way, when a quote only points at something ("I can't get into one of those") and the statement names it, code adds the note of the same message that has the name ("they all went up in the cable car"). A model reads that note and forgets to cite it. Also refused in code are "such an action" and the like, which say nothing to somebody who sees only the statement, and "currently" or "at the moment" without a year, unless it is a "body", "fear" or "diet".
 2. **By a second call** that sees only the statement, its quotes and what stands around them. Both steps are needed. Genuine quotes do not prove the conclusion, and LLM checks alone let most unsupported claims through. New evidence for an existing statement is checked the same way.
-3. **Repeats.** Word-for-word repeats, and those the second call marks `same_as`, add their evidence to the existing statement. `same_as` is refused when the numbers differ. Similarity only picks which existing statements the checker is shown.
-4. **A second try.** What was refused goes back once with the reason, because most of it only says a word too much. Jokes and what is over get none, unless it is a limit. What the user corrected gets none, and comes back only if they say it again.
+3. **Repeats.** Word-for-word repeats, and those the second call marks `same_as`, add their evidence to the existing statement. A statement that says less than an existing one is a repeat too, so those with the widest claim are stored first. `same_as` is refused only when both have numbers of their own. Similarity only picks which existing statements the checker is shown.
+4. **A second try.** What was refused goes back once with the reason, if it is a limit, belongs on the card, rests on two quotes or only lacks a date. Many of these only say a word too much. Jokes, what is over and what was so for a moment get none, unless it is a limit. What the user corrected gets none, and comes back only if they say it again.
+   **Missed limits** go into the same second try. The first model passes over about one limit in thirty, by chance and whatever the prompt says. So the new notes it made nothing of are shown to the scoring model once (`MISSED_LIMIT_PROMPT`), and what that names goes back to the first model with the reason. It may still say no. If this step fails the cycle goes on without it.
 5. **Later.** When a source note is corrected, superseded or forgotten, `retire_dependents()` invalidates the statement and sends the remaining evidence back to the Dreamer.
 
 In a test with 60 messages and prompts fixed before, all six important things (an allergy, a fear, a budget, a promise, a house rule, an injury) reached the card. Of ten statements made slightly too strong, three passed, such as "is deaf in the left ear" for "my left ear has been useless". That is why the quotes are always shown.
@@ -2057,7 +2074,7 @@ All use `tmp_path`. All API calls mocked.
 - **test_migrations.py**: a database made by each earlier version opens at the current one with its notes intact; a backup is written; a failing step leaves the old version; a newer database is refused.
 - **test_sqlite_store.py**: concurrent transactions do not commit each other, deleting a linked note, crash recovery, schema, CRUD, FTS5 triggers, task queue atomic dequeue, dead-letter.
 - **test_embedder.py**: 384-dim, deterministic, doc vs query prefix produces different vectors.
-- **test_zvec_store.py**: insert+query, batch, delete, empty query; searching beside a writer never locks up, in a process of its own.
+- **test_zvec_store.py**: insert+query, batch, delete, empty query; searching beside a writer never locks up, in a process of its own, nor when two collections are searched at once; writing leaves no file per note; a store left with too many files is rebuilt.
 - **test_memory_api.py**: full round trip peer→session→message→note→search (keyword, vector, hybrid).
 
 ### Write Pipeline
@@ -2097,7 +2114,9 @@ All use `tmp_path`. All API calls mocked.
 - **test_dream_runner.py**: when a run goes on, what it tries only once, and when it stops.
 - **test_relations.py**: Berlin, Munich and Berlin again in one, two and three cycles; neighbor selection, a short correction paired with the message before it, each answer's effect, numbers block a merge, time decides direction, corrections protected, no cycles, unknown pair numbers ignored.
 - **test_verify.py**: invented IDs, IDs not in the request, quotes not in the source, one occasion only, verdicts other than supported, an agent note as evidence, a hedge the statement dropped, a disputed claim, repeats add evidence, `same_as` with different numbers, one quote is enough for a rule but not a pattern, correcting a source retires the statement and its Peer Card line.
-- **test_peer_card.py**: built from live statements, limits never cut, sections in order.
+- **test_statements.py**: what the two models are shown and what is stored of their answers; one second try; a passed-over limit gets one, and a failed second look holds nothing up; the note that names a thing becomes evidence; repeats and wider statements; a corrected statement does not come back.
+- **test_peer_card.py**: built from live statements, limits never cut, sections and kinds of limit in order, a promise leaves after its last date, no quotes in a long list.
+- **test_redo_statements.py**: only what the user did not correct is written again.
 - **test_forget.py**: the unique-word test over every text column, found in the database itself, and the raw bytes of the data folder; other notes from the same message still match their spans; versions and corrections; only tied notes lose lines; no code, no forgetting; words read before by an extraction, an index step or the Dreamer are not stored afterwards; a cut-off forget is finished at the next start; an old SQLite refuses first.
 - **test_gemini_client.py**: submit_batch returns job name, poll_until_done handles states (success/fail/expired), get_results parses inline and file responses. All calls mocked.
 - **test_dreamer_regressions.py**: full cycle through the real google-genai SDK against a local HTTP server, partial failures, retries across cycles.
