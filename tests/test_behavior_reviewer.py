@@ -325,8 +325,9 @@ async def test_the_cycle_reviews_without_any_note(world):
     await world.talk()
     result = await _orchestrator(world, _Dreamer()).run_cycle(world.peer_id)
     assert (result.sessions_reviewed, result.behaviors_recorded, result.sessions_waiting) == (1, 1, 0)
-    # The second one looks for what the new reaction has in common with others.
-    assert result.requests_sent == 3 and result.stopped is None  # with the second look, and the distiller
+    # The second look, and no distiller: a lone reaction has nothing in common with others.
+    assert result.requests_sent == 2 and result.stopped is None
+    assert result.behaviors_waiting == 0
 
 
 async def test_notes_without_words_are_counted(world):

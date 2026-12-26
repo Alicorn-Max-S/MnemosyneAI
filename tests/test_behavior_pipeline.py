@@ -24,8 +24,8 @@ def _review(payload: dict) -> dict:
 
 def _distil(payload: dict) -> dict:
     """Conclude the same whatever is known or dismissed, as a careless model would."""
-    return {"updates": [], "new": [{
-        "lesson": LESSON, "trigger": None, "scope": "universal",
+    return {"new": [{
+        "lesson": LESSON, "situation": None, "scope": "universal",
         "evidence": [m["id"] for m in payload["moments"]], "hides_problems": False,
     }]}
 

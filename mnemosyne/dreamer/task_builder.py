@@ -6,6 +6,7 @@ import logging
 from mnemosyne.behavior.prompts import (
     CHECK_PROMPT,
     DISTILL_PROMPT,
+    MATCH_PROMPT,
     REACTION_CHECK_PROMPT,
     REVIEW_PROMPT,
 )
@@ -13,6 +14,7 @@ from mnemosyne.config import (
     BEHAVIOR_CHECK_TEMPERATURE,
     BEHAVIOR_CHECKS_PER_REQUEST,
     BEHAVIOR_DISTILL_TEMPERATURE,
+    BEHAVIOR_MATCH_TEMPERATURE,
     BEHAVIOR_REACTION_CHECK_TEMPERATURE,
     BEHAVIOR_REVIEW_TEMPERATURE,
     DREAMER_LINK_TEMPERATURE,
@@ -142,7 +144,7 @@ def build_relation_requests(pairs: list[Pair]) -> list[dict]:
 
 
 def build_statement_requests(groups: list[Group]) -> list[dict]:
-    """Build a request per group of notes that asks what they say about the user.
+    """Build a request per group of notes that asks what several of them share.
 
     Reasoning is off: it found the same facts and took three times as long.
     """
@@ -217,8 +219,20 @@ def build_reaction_check_requests(payloads: list[dict]) -> list[dict]:
     ]
 
 
+def build_match_requests(payloads: list[dict]) -> list[dict]:
+    """Build a request per set of reactions that asks which known rules they are a case of."""
+    logger.info("Built %d match requests", len(payloads))
+    return [
+        _build_request(
+            json.dumps(payload, ensure_ascii=False),
+            MATCH_PROMPT, BEHAVIOR_MATCH_TEMPERATURE, reason=False,
+        )
+        for payload in payloads
+    ]
+
+
 def build_distill_requests(payloads: list[dict]) -> list[dict]:
-    """Build a request per set of reactions that asks what they say about the user."""
+    """Build a request per set of reactions that asks what several of them share."""
     logger.info("Built %d distill requests", len(payloads))
     return [
         _build_request(

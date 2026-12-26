@@ -31,6 +31,7 @@ from mnemosyne.dreamer.task_builder import (
     build_behavior_check_requests,
     build_distill_requests,
     build_link_requests,
+    build_match_requests,
     build_reaction_check_requests,
     build_relation_requests,
     build_review_requests,
@@ -255,6 +256,9 @@ class DreamerOrchestrator:
             if to_try and not is_early and result.stopped_status is None:
                 found = await self._distiller.run(
                     peer_id, skip=skipped,
+                    match=lambda payloads: self._send(
+                        build_match_requests(payloads), f"match-{peer_id}", result
+                    ),
                     draw=lambda payloads: self._send(
                         build_distill_requests(payloads), f"distill-{peer_id}", result
                     ),

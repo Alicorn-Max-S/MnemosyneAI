@@ -13,6 +13,7 @@ import numpy as np
 from mnemosyne.behavior.prompts import (
     CHECK_PROMPT,
     DISTILL_PROMPT,
+    MATCH_PROMPT,
     REACTION_CHECK_PROMPT,
     REVIEW_PROMPT,
 )
@@ -33,7 +34,7 @@ def agrees(rule: dict) -> dict:
     """What the second call says of a rule that its quotes bear out."""
     return {
         "moments": [{"id": m["id"], "shows": "for"} for m in rule["moments"]], "adds": None,
-        "everywhere": True, "hides_problems": False, "same_as": None, "verdict": "supported",
+        "everywhere": True, "situation_fits": True, "hides_problems": False, "same_as": None, "verdict": "supported",
     }
 
 
@@ -59,17 +60,19 @@ class FakeDreamer:
     statement as the second call sees it, and returns what differs from SUPPORTED, or
     None for no answer. Relations are "separate" unless `relates` says otherwise.
     `reviews` gets a conversation and returns the whole reply; by default nothing is seen.
-    `distils` gets the reactions and returns the whole reply, by default nothing, and `checks`
+    `matches` gets one reaction and the known rules, and returns the ids of those it is a case
+    of. `distils` gets the reactions and returns the whole reply, by default nothing, and `checks`
     gets a rule and returns what differs from agrees(), or None for no answer.
     """
 
     def __init__(self, writes=None, judges=None, relates=None, reviews=None,
-                 distils=None, checks=None) -> None:
+                 distils=None, checks=None, matches=None) -> None:
         self.writes = writes or (lambda numbers, payload: [])
         self.judges = judges or (lambda item: {})
         self.relates = relates or (lambda a, b: "separate")
         self.reviews = reviews or (lambda payload: {"observations": []})
-        self.distils = distils or (lambda payload: {"updates": [], "new": []})
+        self.matches = matches or (lambda moment, rules: [])
+        self.distils = distils or (lambda payload: {"new": []})
         self.checks = checks or (lambda rule: {})
         self.batches: list[list[dict]] = []
         self.written: list[dict] = []  # payloads of statement requests
@@ -111,6 +114,11 @@ class FakeDreamer:
             return self.reviews(payload)
         if prompt == REACTION_CHECK_PROMPT:
             return all_hold(payload)
+        if prompt == MATCH_PROMPT:
+            return {"moments": [
+                {"id": m["id"], "for": self.matches(m, payload["rules"]), "against": []}
+                for m in payload["moments"]
+            ]}
         if prompt == DISTILL_PROMPT:
             return self.distils(payload)
         if prompt == CHECK_PROMPT:

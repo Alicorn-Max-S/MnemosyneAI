@@ -1,10 +1,13 @@
 """What several reactions have in common is concluded once, and only if both calls agree."""
 
 import json
+import re
+from pathlib import Path
 
 import pytest
 
 from mnemosyne.behavior import distiller as module
+from mnemosyne.behavior import prompts
 from mnemosyne.behavior.distiller import BehaviorDistiller
 from mnemosyne.behavior.store import BehaviorStore
 from mnemosyne.dreamer.chat_client import Refusal
@@ -17,7 +20,7 @@ SHORT = "The user prefers short, direct answers"
 
 def new(*evidence: str, **changes: object) -> dict:
     """Return a proposal for a new inference."""
-    return {"lesson": SHORT, "trigger": None, "scope": "universal", "evidence": list(evidence),
+    return {"lesson": SHORT, "situation": None, "scope": "universal", "evidence": list(evidence),
             "hides_problems": False} | changes
 
 
@@ -29,8 +32,18 @@ class World:
         self.distiller = BehaviorDistiller(db, FakeEmbedder())
         self.payloads: list[dict] = []
         self.rules: list[dict] = []
-        self.proposes = lambda payload: {"updates": [], "new": [new(*(m["id"] for m in payload["moments"]))]}
+        self.compared: list[dict] = []
+        self.matches = lambda moment: {}
+        self.proposes = lambda payload: {"new": [new(*(m["id"] for m in payload["moments"]))]}
         self.verdict = lambda rule: {}
+
+    async def _match(self, payloads: list[dict]) -> list[dict | None]:
+        """Answer for each reaction, or leave out one for which the test says None."""
+        self.compared += payloads
+        return [{"moments": [
+            {"id": m["id"], "for": [], "against": []} | found for m in p["moments"]
+            if (found := self.matches(m)) is not None
+        ]} for p in payloads]
 
     async def _draw(self, payloads: list[dict]) -> list[dict | None]:
         self.payloads += payloads
@@ -42,7 +55,8 @@ class World:
         return [None if a is None else agrees(r) | a for r, a in answers]
 
     async def run(self, **options):
-        return await self.distiller.run(self.peer_id, self._draw, self._check, **options)
+        return await self.distiller.run(
+            self.peer_id, self._match, self._draw, self._check, **options)
 
     async def lessons(self) -> list[str]:
         return [n.lesson for n in await self.store.inferences(self.peer_id)]
@@ -78,9 +92,14 @@ async def test_one_conversation_is_not_enough_unless_the_user_stated_a_rule(worl
     for _ in range(3):
         await world.react(session_id=session)
     result = await world.run()
-    assert (result.created, dict(+result.dropped)) == (0, {"too_few_sessions": 1})
-    assert world.rules == []  # nothing is asked about what cannot be stored
-    await world.react(session_id=session, is_standing_instruction=True)
+    assert (result.seen, result.created) == (3, 0)
+    assert world.payloads == []  # they can share nothing with each other
+    # Nor is a check paid for a proposal from one conversation beside others.
+    await world.react(days_ago=2)
+    world.proposes = lambda p: {"new": [new("M1", "M2", "M3")]}
+    assert (await world.run()).dropped["too_few_sessions"] == 1 and world.rules == []
+    await world.react(session_id=session, is_standing_instruction=True, days_ago=0.1)
+    world.proposes = lambda p: {"new": [new(p["moments"][-1]["id"])]}
     assert (await world.run()).created == 1
 
 
@@ -138,22 +157,46 @@ async def test_what_the_second_call_refuses(world, answer, rule):
     assert result.dropped[rule] == 1 and await world.lessons() == []
 
 
-async def test_a_universal_lesson_with_a_trigger_is_a_situational_one(world):
+@pytest.mark.parametrize(("situation", "fits", "stored"), [
+    ("User asks for code", True, True), ("User asks for code", False, False), (None, True, False),
+])
+async def test_what_does_not_hold_everywhere_is_kept_for_its_situation(world, situation, fits, stored):
     await world.react()
     await world.react()
-    world.proposes = lambda p: {"new": [new("M1", "M2", trigger="User asks for code")]}
+    world.proposes = lambda p: {"new": [new("M1", "M2", situation=situation)]}
+    world.verdict = lambda r: {"everywhere": False, "situation_fits": fits}
+    result = await world.run()
+    assert (result.created, result.dropped["not_everywhere"]) == (stored, not stored)
+    assert world.rules[0].get("situation") == situation
+    if stored:
+        found, = await world.store.inferences(world.peer_id)
+        assert (found.scope, found.trigger) == ("situational", situation)
+        vector = (await world.store.vectors_of([found.id]))[found.id]
+        assert vector == pytest.approx(FakeEmbedder().embed_document(f"{situation}. {SHORT}"), abs=1e-6)
+
+
+async def test_a_universal_one_is_not_tied_to_its_situation(world):
+    await world.react()
+    await world.react()
+    world.proposes = lambda p: {"new": [new("M1", "M2", situation="User asks for code")]}
     await world.run()
     found, = await world.store.inferences(world.peer_id)
-    assert (found.scope, found.trigger) == ("situational", "User asks for code")
+    assert (found.scope, found.trigger) == ("universal", None)
+
+
+async def _known(world, lesson: str = SHORT) -> str:
+    """Store an inference that rests on two reactions of its own."""
+    return await infer(world.db, world.peer_id, lesson, [await world.react(), await world.react()])
 
 
 async def test_reactions_are_added_for_and_against_when_both_calls_agree(world):
-    known = await infer(world.db, world.peer_id, SHORT, [await world.react(), await world.react()])
+    known = await _known(world)
     before, _ = await world.evidence(known)
     more, less, unclear, both = [await world.react(days_ago=d) for d in (0.4, 0.3, 0.2, 0.1)]
-    world.proposes = lambda p: {"updates": [
-        {"id": "K1", "supports": ["M1", "M4"], "contradicts": ["M2", "M3", "M4"]}, {"id": "K9"},
-    ], "new": []}
+    says = {"M1": {"for": ["K1"]}, "M2": {"against": ["K1", "K9"]}, "M3": {"against": ["K1"]},
+            "M4": {"for": ["K1"], "against": ["K1"]}}
+    world.matches = lambda m: says[m["id"]]
+    world.proposes = lambda p: {"new": []}
     shows = {"M1": "for", "M2": "against", "M3": "neither"}
     world.verdict = lambda r: {
         "moments": [{"id": m["id"], "shows": shows[m["id"]]} for m in r["moments"]]}
@@ -162,6 +205,34 @@ async def test_reactions_are_added_for_and_against_when_both_calls_agree(world):
     assert dict(+result.dropped) == {"both_ways": 1, "unknown_id": 1, "not_shown": 1}
     assert await world.evidence(known) == (before | {more}, {less})
     assert await world.lessons() == [SHORT]
+    # Something new is looked for only in what fitted nothing, and without what is known.
+    assert [m["id"] for m in world.payloads[0]["moments"]] == ["M2", "M3", "M4"]
+    assert set(world.payloads[0]) == {"moments"}
+
+
+async def test_nothing_is_asked_that_has_no_answer(world):
+    await world.react()
+    await world.run()
+    assert (world.compared, world.payloads) == ([], [])  # nothing is known, and one shares nothing
+    await _known(world)
+    await world.react()
+    world.matches = lambda m: {"for": ["K1"]}
+    assert (await world.run()).supported == 2
+    assert len(world.compared) == 1 and world.payloads == []  # everything fitted
+
+
+async def test_every_reaction_is_answered_for(world, monkeypatch):
+    monkeypatch.setattr(module, "BEHAVIOR_MATCHES_PER_REQUEST", 2)
+    await _known(world)
+    for days in (0.5, 0.4, 0.3, 0.2, 0.1):
+        await world.react(days_ago=days)
+    world.proposes = lambda p: {"new": []}
+    world.matches = lambda m: None if m["id"] in ("M2", "M5") else {}
+    result = await world.run()
+    assert [len(p["moments"]) for p in world.compared] == [2, 2, 1]
+    # One left out of a reply is counted. A part without any answer waits for another try.
+    assert (result.dropped["not_answered"], result.seen, len(result.failed_ids)) == (1, 4, 1)
+    assert "M5" not in [m["id"] for m in world.payloads[0]["moments"]]
 
 
 async def test_the_same_in_other_words_is_support_and_a_dismissed_one_stays_so(world):
@@ -173,8 +244,17 @@ async def test_the_same_in_other_words_is_support_and_a_dismissed_one_stays_so(w
     world.verdict = lambda r: {"same_as": r["similar"][0]["id"]}
     result = await world.run()
     assert (result.created, result.supported, result.dropped["same_as"]) == (0, 2, 1)
-    assert world.payloads[0]["dismissed"] == [{"id": "X1", "rule": SHORT}]
+    assert world.compared[0]["rules"] == [{"id": "X1", "rule": SHORT}]
     assert await world.evidence(known) == ({*first, *ids}, set())
+    assert [n.status for n in await world.store.inferences(world.peer_id)] == ["dismissed"]
+
+
+async def test_a_dismissed_one_takes_up_what_fits_it(world):
+    known = await _known(world)
+    await world.store.dismiss(world.peer_id, known)
+    await world.react()
+    world.matches = lambda m: {"for": ["X1"]}
+    assert (await world.run()).supported == 1 and world.payloads == []
     assert [n.status for n in await world.store.inferences(world.peer_id)] == ["dismissed"]
 
 
@@ -213,11 +293,11 @@ async def test_an_unused_reaction_comes_back_only_beside_a_new_one(world):
     first = await world.react()
     world.proposes = lambda p: {"new": []}
     assert (await world.run()).seen == 1
-    assert (await world.run()).seen == 0 and len(world.payloads) == 1  # no request
+    assert (await world.run()).seen == 0 and world.payloads == []  # no request
     await world.react()
     world.proposes = lambda p: {"new": [new("M1", "M2")]}
     assert (await world.run()).created == 1
-    assert len(world.payloads[1]["moments"]) == 2
+    assert len(world.payloads[0]["moments"]) == 2
     assert first in (await world.evidence((await world.store.inferences(world.peer_id))[0].id))[0]
 
 
@@ -268,6 +348,12 @@ async def test_nothing_is_stored_if_something_went_meanwhile(world, change):
     assert result.failed_ids and result.created == 0 and await world.lessons() == []
 
 
+def test_every_prompt_is_defined_once():
+    source = Path(prompts.__file__).read_text()
+    names = re.findall(r"^(\w+) = ", source, re.MULTILINE)
+    assert len(names) == len(set(names)) and {"MATCH_PROMPT", "DISTILL_PROMPT", "CHECK_PROMPT"} <= set(names)
+
+
 # ── In the cycle ────────────────────────────────────────────────────
 
 
@@ -277,7 +363,7 @@ def _orchestrator(world: World, dreamer: FakeDreamer) -> DreamerOrchestrator:
 
 def _all_together(payload: dict) -> dict:
     """Propose one inference from everything shown."""
-    return {"updates": [], "new": [new(*(m["id"] for m in payload["moments"]))]}
+    return {"new": [new(*(m["id"] for m in payload["moments"]))]}
 
 
 async def test_the_cycle_distils_and_chooses_guidelines_without_any_note(world):
