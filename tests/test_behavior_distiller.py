@@ -90,6 +90,8 @@ async def test_one_conversation_is_not_enough_unless_the_user_stated_a_rule(worl
     ({"lesson": "The user " + "x " * 60}, "too_long"),
     ({"lesson": "Keep answers short"}, "not_about_the_user"),
     ({"lesson": "The user prefers python3"}, "names_a_tool"),
+    ({"lesson": "The user wants version 3.5 used"}, "names_a_tool"),
+    ({"lesson": "The user wants the v2 format"}, "names_a_tool"),
     ({"lesson": "The user wants Pandas code"}, "names_a_tool"),
     ({"lesson": "The user wants docker commands"}, "names_a_tool"),
     ({"scope": "situational"}, "no_trigger"),
@@ -110,7 +112,8 @@ async def test_what_code_drops_before_the_second_call(world, change, rule):
 
 @pytest.mark.parametrize("lesson", [
     "The user wants answers in English.", "The user wants no flattery", "The user wants what I checked named",
-    "The user wants word limits kept",
+    "The user wants word limits kept", "The user wants answers under 200 words.",
+    "The user wants 3 options to choose from",
 ])
 async def test_what_code_lets_through(world, lesson):
     await world.react()

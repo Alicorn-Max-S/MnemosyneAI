@@ -399,9 +399,12 @@ def read_proposals(
 
 
 def _names_a_tool(lesson: str) -> bool:
-    """Whether a lesson names something particular, so that it cannot hold everywhere."""
+    """Whether a lesson names something particular, so that it cannot hold everywhere.
+
+    A whole number on its own is none ("under 200 words"), one in a name or version is.
+    """
     text = lesson.rstrip(" .")
-    if re.search(r"[\d._`]", text):
+    if re.search(r"[._`]|[^\W\d]\d|\d[^\W\d]", text):
         return True
     for word in re.findall(r"[^\W\d_]+", text)[1:]:
         if word.lower() in _TOOLS:

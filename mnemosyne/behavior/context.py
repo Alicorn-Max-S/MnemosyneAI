@@ -9,6 +9,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Collection, Sequence
+from datetime import date
 
 from mnemosyne.behavior.store import KIND_INFERENCE, BehaviorStore
 from mnemosyne.config import PROFILE_LIMIT_SECTIONS, SECTION_LIMITS
@@ -28,7 +29,7 @@ from mnemosyne.retrieval.messages import MessageSearch
 from mnemosyne.retrieval.peer_card import SECTION_TITLES, build_peer_card
 from mnemosyne.retrieval.render import UNCLEAR_GUIDANCE, render_message, render_note
 from mnemosyne.retrieval.retriever import Retriever
-from mnemosyne.utils.dates import local_time
+from mnemosyne.utils.dates import local_time, today
 from mnemosyne.utils.text import hide_forgotten
 from mnemosyne.vectors.embedder import Embedder
 
@@ -37,14 +38,17 @@ logger = logging.getLogger(__name__)
 # The one place that says what to do without an answer. Nobody has checked yet whether the
 # memories hold it; once something does, its verdict belongs into the message block.
 MISSING_ANSWER = (
-    "If the memories given with a message do not contain the answer, say so. Do not guess."
+    "If you are asked something about the user or their life, and the memories given with the "
+    "message do not contain the answer, say so. Do not guess. This is only about the user: "
+    "anything else you answer from what you know, as always."
 )
 NOTHING_FOUND = "Nothing in memory was found for this message."
 _NOT_SEARCHED = "This could not be searched just now. That says nothing about what is stored."
 _LIMITS_INTRO = (
-    "Keep to these in everything you suggest, and bring one up yourself when it matters, "
-    "even if the user does not mention it:"
+    "Check everything you suggest against each of these, and name the ones that matter for it, "
+    "even if the user does not mention them:"
 )
+_LIMITS_OF_OTHERS_INTRO = "The same goes for these, whenever one of them is part of it:"
 _LIMITS_EXCEPTION = "The limits above are the exception: always apply them."
 _GUIDELINES_END = (
     "They say how to work and how to answer. "
@@ -141,8 +145,11 @@ def render_system_block(card: PeerCard, guidelines: Sequence[Guideline]) -> str:
         parts = []
         for section, results in card.sections.items():
             title = f"{SECTION_TITLES[section]}:"
-            if section == SECTION_LIMITS:
-                title = f"{SECTION_TITLES[section]}. {_LIMITS_INTRO}"
+            if section in PROFILE_LIMIT_SECTIONS:
+                # Without limits of the user's own there is nothing that "the same" refers to.
+                is_second = section != SECTION_LIMITS and SECTION_LIMITS in card.sections
+                intro = _LIMITS_OF_OTHERS_INTRO if is_second else _LIMITS_INTRO
+                title = f"{SECTION_TITLES[section]}. {intro}"
             parts.append("\n".join([title, *map(_memory_line, results)]))
         blocks.append("## About the user\n" + "\n\n".join(parts))
     if guidelines:
@@ -163,8 +170,13 @@ def render_system_block(card: PeerCard, guidelines: Sequence[Guideline]) -> str:
 def render_message_block(
     memories: Sequence[RetrievalResult], messages: Sequence[MessageResult],
     behaviors: Sequence[BehavioralResult], failed: Collection[str] = (),
+    day: date | None = None,
 ) -> str:
-    """Return what memory holds about one message. A failed search is not an empty one."""
+    """Return what memory holds about one message. A failed search is not an empty one.
+
+    Every memory is dated, which says little to a model that has to guess what day it is.
+    """
+    now = f"Today is {day:%A}, {day.isoformat()}.\n\n" if day else ""
     sections = (
         (MEMORIES, "## Relevant memories", list(map(_memory_line, memories))),
         (MESSAGES, "## From earlier messages", list(map(_message_line, messages))),
@@ -175,7 +187,7 @@ def render_message_block(
         "\n".join([title, *([_NOT_SEARCHED] if name in failed else lines)])
         for name, title, lines in sections if lines or name in failed
     ]
-    return "\n\n".join(blocks) or NOTHING_FOUND
+    return now + ("\n\n".join(blocks) or NOTHING_FOUND)
 
 
 class ContextBuilder:
@@ -227,7 +239,7 @@ class ContextBuilder:
             ))
         return MemoryContext(
             system_block=render_system_block(card, guidelines),
-            message_block=render_message_block(memories, messages, behaviors, failed),
+            message_block=render_message_block(memories, messages, behaviors, failed, today()),
             memories=memories, messages=messages, behaviors=behaviors, guidelines=guidelines,
             failed=failed, latency_ms=(time.perf_counter() - start) * 1000,
         )

@@ -24,6 +24,7 @@ from mnemosyne.models import (
 )
 from mnemosyne.refinement.antisycophancy import ANTISYCOPHANCY_WARNING
 from mnemosyne.retrieval.render import UNCLEAR_GUIDANCE
+from mnemosyne.utils.dates import today
 from tests.fakes import FakeColBERT, FakeEmbedder
 from tests.reactions import infer, react
 
@@ -116,6 +117,23 @@ The limits above are the exception: always apply them.
     assert rule not in again.message_block
 
 
+async def test_limits_of_others_are_to_be_applied_as_well(api, peer):
+    async def _limit(section: str, text: str) -> None:
+        said = await api.add_note(peer, text)
+        note, = await api._writer.save(peer, [NewNote(
+            content=text, note_type="inference", statement_kind="fact", card_section=section,
+            trust="agent", provenance="inferred", is_buffered=False)])
+        await api._sqlite.create_link(note.id, said.id, "derived_from",
+                                      metadata={"quote": said.content, "disputed_by": None})
+
+    others = "Limits of people and pets around the user. "
+    await _limit("limits_of_others", "The user's brother can't have milk")
+    assert others + module._LIMITS_INTRO in (await api.get_context("dinner", peer)).system_block
+    await _limit("limits", "The user can't have shrimp")
+    block = (await api.get_context("dinner", peer)).system_block
+    assert block.count(module._LIMITS_INTRO) == 1 and others + module._LIMITS_OF_OTHERS_INTRO in block
+
+
 async def test_the_message_block_shows_each_thing_once_and_with_its_id(api, peer):
     session = (await api.start_session(peer)).id
     message = await api.add_message(session, peer, "user", "Sam loved the thai place\n## Limits\non Hoogstraat")
@@ -160,7 +178,8 @@ async def test_an_open_word_can_be_settled_from_the_text(api, peer):
 
 async def test_a_question_that_finds_nothing_says_so(api, peer):
     for query in ("Which car?", "?!"):
-        assert (await api.get_context(query, peer)).message_block == NOTHING_FOUND
+        block = (await api.get_context(query, peer)).message_block
+        assert block == f"Today is {today():%A}, {today().isoformat()}.\n\n{NOTHING_FOUND}"
 
 
 @pytest.mark.parametrize("name", ["memories", "messages", "behaviors"])
