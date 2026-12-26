@@ -4,7 +4,7 @@
 Mnemosyne is a next-generation AI agent memory system using SQLite + Zvec (embedded vector DB) + nomic-embed-text-v1.5. No external servers — everything runs in-process.
 
 ## Stack
-Python 3.11. SQLite (aiosqlite) for structured data + FTS5. Zvec v0.2.0 (Alibaba) for vector search. sentence-transformers + ONNX Runtime for embeddings. Pydantic v2 for models. pytest + pytest-asyncio for tests.
+Python 3.11. SQLite (aiosqlite) for structured data + FTS5. Zvec v0.9.0 (Alibaba) for vector search. sentence-transformers + ONNX Runtime for embeddings. Pydantic v2 for models. pytest + pytest-asyncio for tests.
 
 ## Target Deployment
 Hostinger VPS: 4 vCPU, 16GB RAM, Ubuntu 24.04, Docker. CPU-only — no GPU.
@@ -70,7 +70,7 @@ except Exception:
 - ONNX backend requires `onnxruntime` package. If it's not installed, fall back to PyTorch.
 - Model is ~500MB, downloads on first use. The ONNX variant may download additional files.
 
-### Zvec (v0.2.0)
+### Zvec (v0.9.0)
 ```python
 import zvec
 schema = zvec.CollectionSchema(

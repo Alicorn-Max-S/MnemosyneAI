@@ -478,6 +478,13 @@ SIGNAL_REPEAT_SIMILARITY = 0.85
 SIGNAL_RESTART_SECONDS = 1_800
 SIGNAL_RESTART_SIMILARITY = 0.75
 
+# Forgetting
+FORGOTTEN_CHAR = "␡"                  # takes the place of every character, so that positions stay right
+FORGOTTEN_SHOWN = "[forgotten]"       # what a model and the user see of a run of them
+FORGET_MIN_SQLITE = (3, 42, 0)        # the first whose FTS5 can overwrite what it deletes
+FORGET_PREVIEW_LINES = 10             # items per list in a preview's text; its data has all
+FORGET_SIMILAR_SHOWN = 5              # memories that say nearly the same and stay
+
 # Import
 IMPORT_SOURCES = ["claude", "chatgpt", "jsonl"]
 IMPORT_TASK_PRIORITY = -1             # live messages always go first
@@ -507,7 +514,7 @@ PRAGMAs applied on every connection:
 ```sql
 PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000;
 PRAGMA busy_timeout=5000; PRAGMA mmap_size=268435456; PRAGMA temp_store=MEMORY;
-PRAGMA foreign_keys=ON;
+PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;
 ```
 
 All PKs are TEXT (ULIDs). Timestamps: `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
@@ -574,7 +581,7 @@ A `supersedes` link counts only while its source note is not invalidated.
 
 **An occasion** is a distinct pair of session and UTC day. Repetition is counted in occasions, because the web app keeps one session open for as long as its container runs.
 
-**messages** and **sessions** also carry `source TEXT` and `source_id TEXT`, null for live data, each with a unique index on `(peer_id, source, source_id) WHERE source IS NOT NULL`. `messages.metadata` holds `timezone` when the client sent one.
+**messages** and **sessions** also carry `source TEXT` and `source_id TEXT`, null for live data, each with a unique index on `(peer_id, source, source_id) WHERE source IS NOT NULL`. `sessions.metadata` holds the `title` of an imported conversation. Mostly a model wrote it, so it names the conversation in a forget preview and is never searched or shown as the user's words. `messages.metadata` holds `timezone` when the client sent one.
 
 **Migrations** (`db/migrations.py`) are an ordered list of async functions. `initialize()` reads `schema_version`, creates a new database at the current version, and otherwise backs the file up with SQLite's backup API to `mnemosyne.db.v{old}.bak`, then runs each missing step in its own transaction and writes the new version with it. A failed step leaves the database at the version before it and raises. A database newer than the code also raises.
 
@@ -584,10 +591,10 @@ A `supersedes` link counts only while its source note is not invalidated.
 | 3 | The new `notes` columns for exact words, context, trust and time; `messages.trust`; `messages_fts` and `message_chunks`, with an index task for every stored user message, and for notes that have a "when it matters" line or no source message. Set the source span and passage of notes whose text is in their message, and date them by it. Rebuild `notes_fts` with `clear_text`. A note whose text is not there was rewritten by the old Extractor: queue its message again, unless one of the message's notes is invalidated. The rewritten note stays until the task saves the exact words and is invalidated in that same transaction, because a server without a key may not run the task for a long time |
 | 4 | `notes.statement_kind` and `notes.card_section`. A user's correction of an old inference was stored as an inference itself: it becomes an observation with user trust. Then invalidate the old inferences, which were saved without evidence, delete `contradicts` links without quotes, return every note to the Dreamer, and clear `peers.static_profile`. New databases have neither that column nor `peer_profiles` |
 | 5 | `notes.unclear`. Old notes have none and are not sent through a model again |
-| 6 | `source` and `source_id` on sessions and messages with their indexes, and `forgotten_sources` |
+| 6 | `source` and `source_id` on sessions and messages with their indexes, and `forgotten_sources`. Text deleted before this version is still in the file, so `initialize()` then runs one `VACUUM`, which cannot be part of the step's transaction, and rebuilds both FTS5 indexes, because it may number rows anew. A flag in `config` repeats this at the next start if it was cut off |
 | 7 | The four behavioral tables |
 
-Backups hold everything the database held, so one older than `MIGRATION_BACKUP_DAYS` is deleted at startup.
+Backups hold everything the database held, so one older than `MIGRATION_BACKUP_DAYS` is deleted at startup, with the `-wal` and `-shm` files that opening it leaves.
 
 **messages_fts** — FTS5 over `messages.content`, same tokenizer, with sync triggers. Only messages with `role = "user"` are indexed. It reads from the view `user_messages`, so that a rebuild never indexes assistant messages. A message is searchable by keyword the moment it is stored, before any model has seen it.
 
@@ -695,6 +702,7 @@ Behavioral rows never enter `notes`, `notes_fts`, `links`, `colbert_tokens` or Z
 - `replace_rewritten(note_ids)` → invalidate notes in a model's wording once the exact words are saved. Unlike `invalidate_note()` it does not take merged copies along: they may hold another message's exact words, and return to dedup and the Dreamer.
 - `get_unindexed_note_ids()`, `get_unindexed_message_ids()` → live notes without a vector, and user messages without chunks, that no waiting task covers. `MemoryAPI.initialize()` queues them.
 - `delete_note(note_id)` → first `retire_dependents()`, because the links it follows go next. Copies merged into the note return to dedup and the Dreamer. Also deletes its links, ColBERT tokens and entity mentions, and clears references to it in `canonical_note_id`, `invalidated_by` and `correction_of`. `MemoryAPI.delete_note()` removes its vectors as well. This removes a note. Erasing what the user said is `forget()`.
+- `vector_lock` → held by whoever stores vectors of notes or messages, from reading a row until its vector is there. `forget()` takes it, so no vector of erased text arrives afterwards. `erasures` counts every `forget()`: whoever calls a model and stores the answer later compares it, or reads its source again, in the transaction that stores.
 - `recover_tasks()` → tasks left in "processing" by a crash go back to "pending", or to "dead_letter" if their attempts are used up. Called by `MemoryAPI.initialize()` once Zvec is open, because the lock proves that no other worker is running.
 
 **Retrieval support:**
@@ -759,6 +767,8 @@ Already implemented. See source files for details.
 - `ZvecStore.fetch(note_ids)` returns `{note_id: vector}`. Read stored vectors this way instead of embedding a note's text again: 30 vectors take about 2 ms to fetch and about 600 ms to embed on two CPU cores. Embed only the notes it does not return.
 - A note has up to two vectors: its text under its ID, and its "when it matters" line under `{id}#when`. `search_live_notes()` takes the better of the two for each note. Everything that compares notes with each other uses the text vector only: two unrelated notes with the same line would look alike (0.41 without the line, 0.61 with it).
 - `ZvecStore` holds an exclusive lock on its folder for as long as it is open.
+- **A search and a write on the same collection never overlap.** Zvec 0.9.0 locks up for good when they do: on four threads once four searches ran beside a writer, on one thread at the first. `ZvecStore` keeps them apart. A write with `optimize()` takes about 20 ms at 20,000 vectors.
+- `ZvecStore.rebuild(keep)` writes the collection anew with only these IDs, about 1.5 s for 20,000 vectors. Deleting and `optimize()` are not enough to erase a vector: it stays in the files until about 30% of them are deleted.
 
 **MemoryAPI**, the public entry point:
 
@@ -840,7 +850,7 @@ In a message over `EXTRACT_MAX_CHARS` the models see only its head and tail, and
 
 ### note_writer.py
 
-`NoteWriter.save(peer_id, items, *, session_id=None, source_message_id=None, created_at=None) → list[Note]` is the only way a note is stored. `handle_derive`, `add_note`, `record_correction` and the Dreamer's statements all use it, so every note gets its vectors, ColBERT tokens, semantic links, entities and an importance above zero. SQLite comes first and must succeed. Each later step is best-effort and logged. `store()` is the SQLite half and may run inside a caller's transaction. `index(notes)` is the rest: it may be repeated, creates no duplicates, and holds a lock so that one runs at a time. `save()` does both. For an observation with a source message it checks that `content` equals the source span and refuses the note otherwise, so no caller can store a paraphrase as the user's words.
+`NoteWriter.save(peer_id, items, *, session_id=None, source_message_id=None, created_at=None) → list[Note]` is the only way a note is stored. `handle_derive`, `add_note`, `record_correction` and the Dreamer's statements all use it, so every note gets its vectors, ColBERT tokens, semantic links, entities and an importance above zero. SQLite comes first and must succeed. Each later step is best-effort and logged. `store()` is the SQLite half and may run inside a caller's transaction. `index(notes)` is the rest: it may be repeated, creates no duplicates, works from the notes as they are stored by then, and holds `SQLiteStore.vector_lock` so that one runs at a time. It must not run inside a transaction. `save()` does both. For an observation with a source message it checks that `content` equals the source span and refuses the note otherwise, so no caller can store a paraphrase as the user's words.
 
 ColBERT tokens cover the text (`search_text`) and the "when it matters" line, encoded separately and stored one after the other. In a small hand-written test of ten requests that need something mentioned once ("help me plan dinner" and a note about shrimp), the right note reached the top 10 for 6 with the text alone, 7 or 8 with a second vector, and 8 to 10 with the line in the ColBERT tokens as well. Direct questions were unaffected.
 
@@ -1187,17 +1197,39 @@ The web app's `DreamRunner` repeats cycles until nothing is waiting or a cycle m
 
 Correcting a memory keeps the old one. Forgetting erases what was said.
 
-**`preview_forget(note_id | session_id) → ForgetPreview`** lists what would go: the words, the notes, the statements that rest on them, and any behavioral notes. The user confirms from that list.
+**`preview_forget(peer_id, *, note_id | session_id) → ForgetPreview`** changes nothing and lists everything that would go. `text` is ready to be shown, and the lists hold the same as data:
 
-**`forget(note_id | session_id) → ForgetReport`**
+| Field | What it lists |
+|---|---|
+| `words` | the sentences that are erased from messages |
+| `notes` | the memories that go |
+| `conclusions` | the statements that rest on them |
+| `changed` | memories that stay, but lose what came from the words |
+| `counts_again` | what a forgotten memory had replaced |
+| `stays` | its later correction, and memories that say nearly the same |
+| `not_erased` | places out of reach, each with what the user can do about it |
+| `confirm_code` | what `forget()` asks for |
 
-- **A note**: the sentences it came from are overwritten in the stored message with the same number of `█`, so the positions of other notes still fit. The note, notes merged with it and notes whose span overlaps go. A context quote elsewhere that contains the words is cleared. So is a meaning quoted from them in another note's `unclear`, with that note's keywords and clear version where they came from it. A statement is forgotten through the notes behind it.
-- **A session**: all its messages, notes, tasks, reviews and behavioral notes, and the session itself. Its import ID goes into `forgotten_sources`.
-- In both cases: both vectors, ColBERT tokens, entity mentions, links, statements drawn from it (the evidence that remains goes back to the Dreamer), behavioral notes and evidence quoting it, message chunks and their vectors, the text of tasks in the queue, and the question and correction text of feedback about it.
+**`forget(peer_id, *, note_id | session_id, confirm_code) → ForgetReport`** erases exactly that. The code is a hash of the list, so nobody can skip the preview, and if something changed since, such as a new statement, nothing goes and a new preview is needed. Asking for something to be forgotten is not yet the confirmation.
 
-Erased has to mean gone from the disk. `PRAGMA secure_delete = ON` and FTS5's `secure-delete` option overwrite deleted text, and `forget()` ends with `PRAGMA wal_checkpoint(TRUNCATE)` and Zvec `optimize()`. The report names what the app cannot reach: migration backups with their deletion date, assistant replies in the same conversation that repeat the fact, the LLM provider, Langfuse traces, and the user's own export. The web app has a "Forget" button on each memory.
+**What goes with a note:**
 
-Everything that stores user text must be known to `forget.py`. An answer the user typed for an unclear word stands only in `unclear` and `clear_text`. A test writes a unique word into every text column it can, forgets it, and searches the raw bytes of the data folder for it.
+- The sentences it came from. Every character is overwritten with `␡`, so the positions of other notes still fit. Not with `█`: people paste progress bars. A model and the app see a run of them as "[forgotten]". A piece of a message with nothing else in it is not indexed or found.
+- Notes whose span touches these sentences, notes merged with it, and the older versions the user had corrected. Without the correction "rent is $900" would be found again as if it held. A later correction stays: whoever removes the wrong $900 must not lose the right $1400.
+- Every statement with one of them behind it, or with a note whose passage or clear version held the words, also those retired long ago. They are deleted, not only invalidated. The evidence that remains goes back to the Dreamer. A statement itself is forgotten through the words behind it, and the error names them.
+- Vectors, ColBERT tokens, entity mentions, links, message chunks, the text of tasks in the queue, also of finished ones, the question and correction text of feedback about it, topic clusters, and the error text of the last Dreamer run.
+
+**What changes in notes that stay.** Only notes tied to the message can hold a model's use of its words: notes of the same message and of the two after it, which the Extractor read together with it, and notes that quote it as context or as a meaning in `unclear`. There a clear version, a "when it matters" sentence, a keyword or a date that needs a forgotten word goes. A word the user also said elsewhere in the conversation stays. An unrelated note that shares a word is left alone.
+
+**A session** loses all its messages, notes, tasks and feedback, and the session itself. Its import ID goes into `forgotten_sources`.
+
+**Gone from the disk.** `secure_delete` and FTS5's `secure-delete` option overwrite deleted text, `ZvecStore.rebuild()` drops the vectors, and `wal_checkpoint(TRUNCATE)` empties the log. A flag set with the rows makes the next start finish what a crash cut off. FTS5 can do this from SQLite 3.42 on. An older one runs everything else, and forgetting raises before it changes anything.
+
+**Work in progress** may have read the words before they went. An extraction reads its source again before it stores, and the Dreamer compares `erasures`.
+
+The report names what the app cannot reach: migration backups with their deletion date, assistant replies in the same conversation that may repeat it, the LLM provider, the user's own export, and copies of the server. The web app has a "Forget" button on each memory. It shows the preview first, and a changed list again.
+
+Everything that stores user text must be known to `forget.py`. The unique-word test reads the tables from the database, so a new text column fails it until it is filled in the test and erased here, or listed there with the reason why it never holds what the user said. Statements, behavioral notes and evidence that quote the words go too, and so does the vector in `behavioral_notes.embedding`.
 
 ---
 
@@ -1618,22 +1650,22 @@ The web app shows the guidelines under "How I like to work", each with its stren
 
 Replays real chat history through the real write pipeline. An empty database cannot exercise decay, dedup, links or behavioral memory, and history already contains months of the user reacting to an agent.
 
-The importer only writes sessions, messages and derive tasks, through `SQLiteStore`. It never opens `MemoryAPI` or Zvec, so it can run while the web app does, and the app's worker does the rest. Resume, retry and rate limits are the queue's job and are not built twice.
+The importer only writes sessions, messages and derive tasks, through `SQLiteStore`. It never opens `MemoryAPI` or loads Zvec, so it can run while the web app does, and the app's worker does the rest. For that `mnemosyne.pipeline` loads its parts only when they are asked for. Resume, retry and rate limits are the queue's job and are not built twice.
 
-**`SourceAdapter`**: `detect(path) → bool` and `parse(path) → Iterator[SourceConversation]`. `SourceConversation(source_id, title, started_at, messages)`; `SourceMessage(source_id, role, content, created_at)`. Adapters never touch the database. A record that fails to parse is skipped, counted and logged.
+**`SourceAdapter`**: `detect(path) → bool` and `parse(path) → Iterator[SourceConversation]`. `SourceConversation(source_id, title, started_at, messages)`; `SourceMessage(source_id, role, content, created_at)`. Adapters never touch the database. A record that fails to parse is skipped, counted and logged. So is one without a time: dated now, it would look like news.
 
-- **claude_export.py** — a `.zip`, a folder, or `conversations.json`: an array of conversations with `uuid`, `name`, `created_at` and `chat_messages[]`, each with `uuid`, `sender` ("human" or "assistant"), `text`, `content[]` and `created_at`. When `content[]` is non-empty, join its `text` blocks and ignore every other type, among them `thinking`, `tool_use`, `tool_result`, `token_budget`, `voice_note` and `injected_prompt_block`, which sits in human messages but was not typed by the user; otherwise use `text`. Messages form a tree through `parent_message_uuid`, because an edit or a retry starts a new branch. Import only the final version: follow the parents back from the latest message.
-- **chatgpt_export.py** — one `conversations.json` or numbered `conversations-NNN.json` files. Messages form a tree in `mapping`; follow parents back from `current_node` to get the thread the user ended on. Timestamps are Unix seconds.
-- **jsonl.py** — one object per line with `conversation_id`, `role`, `content`, `created_at`.
+- **claude_export.py** — a `.zip`, a folder, or `conversations.json`: an array of conversations with `uuid`, `name`, `created_at` and `chat_messages[]`, each with `uuid`, `sender` ("human" or "assistant"), `text`, `content[]` and `created_at`. When `content[]` is non-empty, join its `text` blocks and ignore every other type, among them `thinking`, `tool_use`, `tool_result`, `token_budget`, `voice_note` and `injected_prompt_block`, which sits in human messages but was not typed by the user; otherwise use `text`. The conversation's `summary` is a model's and is never read. Messages form a tree through `parent_message_uuid`, because an edit or a retry starts a new branch. Import only the final version: follow the parents back from the latest message.
+- **chatgpt_export.py** — one `conversations.json` or numbered `conversations-NNN.json` files. Messages form a tree in `mapping`; follow parents back from `current_node` to get the thread the user ended on. Timestamps are Unix seconds. Written from descriptions of the format and not yet checked against a real export.
+- **jsonl.py** — one object per line with `conversation_id`, `role`, `content`, `created_at`, and optionally `id` and `title`. Without `id` a message is known by its place.
 
 These formats are undocumented and change. Check the real file before writing an adapter.
 
-**`ImportRunner.run(path, source, peer_id, limit=None, dry_run=False) → ImportReport`**
+**`ImportRunner(db, timezone).run(path, source, peer_id, limit=None, dry_run=False) → ImportReport`** holds counts only, never what was said.
 
 - Conversations are written oldest first, messages in their original order, each conversation in one transaction with its tasks.
 - Everything goes to the peer the web app uses, `me`, unless `--peer` says otherwise. A peer of any other name is invisible in the app.
 - **The original time becomes `started_at` on the session and `created_at` on the message and every note from it.** `--timezone` sets the timezone recorded on the messages. If import time leaks in anywhere, every memory looks equally recent and decay has nothing to work with. It fails silently and looks like success.
-- Conversations and messages whose `source_id` is already stored are skipped, so importing the same or a newer export again adds only what is new.
+- Conversations and messages whose `source_id` is already stored are skipped, so importing the same or a newer export again adds only what is new. A message edited since the last import: the earlier version stays, and the report counts it.
 - Imported messages go through the same exact-word extraction, quote checks and raw index as live ones. User messages get user trust. Attached files and their extracted text are not part of what the user typed and are not imported.
 - Anything in `forgotten_sources` is skipped.
 - Imported tasks have `IMPORT_TASK_PRIORITY`.
@@ -1641,10 +1673,12 @@ These formats are undocumented and change. Check the real file before writing an
 - `--dry-run` reports conversations, messages, date range, and estimated LLM calls and input tokens for extraction, plus the number of sessions recent enough to be reviewed. It writes nothing.
 
 ```
-python3 -m mnemosyne.importer EXPORT --source claude --timezone America/Los_Angeles [--dry-run] [--limit N] [--peer me] [--data-dir DIR]
+python3 -m mnemosyne.importer EXPORT [--source claude] --timezone America/Los_Angeles [--dry-run] [--limit N] [--peer me] [--data-dir DIR]
 ```
 
 `--limit` takes the newest N conversations. Imported text is the user's own archive but can contain pasted text by others, so prompts treat it as data and the Extractor skips it.
+
+**What a trial showed.** 20 conversations spread evenly over 17 months, with 66 user messages, gave 79 notes from 39 of them. Every quote passed the check. It cost $0.15 at list prices: about $0.0015 per message and $0.0029 per 1,000 characters. The Dreamer's share grows with the store, because each note is compared with up to five similar older ones.
 
 ---
 
@@ -1845,7 +1879,7 @@ All use `tmp_path`. All API calls mocked.
 - **test_migrations.py**: a database made by each earlier version opens at the current one with its notes intact; a backup is written; a failing step leaves the old version; a newer database is refused.
 - **test_sqlite_store.py**: concurrent transactions do not commit each other, deleting a linked note, crash recovery, schema, CRUD, FTS5 triggers, task queue atomic dequeue, dead-letter.
 - **test_embedder.py**: 384-dim, deterministic, doc vs query prefix produces different vectors.
-- **test_zvec_store.py**: insert+query, batch, delete, empty query.
+- **test_zvec_store.py**: insert+query, batch, delete, empty query; searching beside a writer never locks up, in a process of its own.
 - **test_memory_api.py**: full round trip peer→session→message→note→search (keyword, vector, hybrid).
 
 ### Write Pipeline
@@ -1886,7 +1920,7 @@ All use `tmp_path`. All API calls mocked.
 - **test_relations.py**: Berlin, Munich and Berlin again in one, two and three cycles; neighbor selection, a short correction paired with the message before it, each answer's effect, numbers block a merge, time decides direction, corrections protected, no cycles, unknown pair numbers ignored.
 - **test_verify.py**: invented IDs, IDs not in the request, quotes not in the source, one occasion only, verdicts other than supported, an agent note as evidence, a hedge the statement dropped, a disputed claim, repeats add evidence, `same_as` with different numbers, one quote is enough for a rule but not a pattern, correcting a source retires the statement and its Peer Card line.
 - **test_peer_card.py**: built from live statements, limits never cut, sections in order.
-- **test_forget.py**: the unique-word test over every text column and the raw bytes of the data folder; other notes from the same message still match their spans; a forgotten conversation is not imported again.
+- **test_forget.py**: the unique-word test over every text column, found in the database itself, and the raw bytes of the data folder; other notes from the same message still match their spans; versions and corrections; only tied notes lose lines; no code, no forgetting; words read before by an extraction, an index step or the Dreamer are not stored afterwards; a cut-off forget is finished at the next start; an old SQLite refuses first.
 - **test_gemini_client.py**: submit_batch returns job name, poll_until_done handles states (success/fail/expired), get_results parses inline and file responses. All calls mocked.
 - **test_dreamer_regressions.py**: full cycle through the real google-genai SDK against a local HTTP server, partial failures, retries across cycles.
 - **test_dreamer_orchestrator.py**: step order, the per-cycle cap, only notes whose requests succeeded are marked, a failed step leaves earlier ones in place, a backlog drains over several cycles.
@@ -1913,8 +1947,8 @@ All use `tmp_path`. All API calls mocked.
 - **test_behavior_pipeline.py**: three fixture conversations → cycle → the expected guideline appears in `get_context()`; dismissing it removes it for good.
 
 ### Import and Observability
-- **test_importer_adapters.py**: fixtures for each source; content blocks, hidden thinking and tool output excluded; malformed records skipped and counted.
-- **test_importer_runner.py**: original timestamps reach sessions, messages and notes; an 18-month-old note decays more than last week's; oldest first; second import adds nothing; interrupted import resumes; runs while another process holds Zvec; assistant turns stored but not derived; dry run writes nothing.
+- **test_importer_adapters.py**: fixtures for each source; the final version of an edited conversation; content blocks, hidden thinking and tool output excluded; malformed records and those without a time skipped and counted.
+- **test_importer_runner.py**: original timestamps reach sessions, messages and notes; an 18-month-old note decays more than last week's; oldest first; second import adds nothing; interrupted import resumes; runs while another process holds Zvec and never loads it; what was forgotten does not come back; assistant turns stored but not derived; dry run writes nothing.
 - **test_tracing.py**: disabled mode constructs no client; a failing backend or masking hook never changes a result; redacted mode leaks no note, message or query text.
 
 ---
