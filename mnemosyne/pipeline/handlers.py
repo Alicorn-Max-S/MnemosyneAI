@@ -203,7 +203,8 @@ async def handle_derive(
     source = await _read_source(db, task, message)
 
     t0 = time.monotonic()
-    excerpts = (await deriver.extract(source)).excerpts
+    extraction = await deriver.extract(source)
+    excerpts = extraction.excerpts
     t_extract = time.monotonic()
     labels = await deriver.score(source, excerpts) if excerpts else []
     t_score = time.monotonic()
@@ -237,8 +238,8 @@ async def handle_derive(
     await note_writer.index(notes)
 
     logger.info(
-        "Task %s: created %d notes (extract=%.3fs, score=%.3fs, persist=%.3fs)",
-        task.id, len(notes),
+        "Task %s: created %d notes, left out %d nobody could understand (extract=%.3fs, score=%.3fs, persist=%.3fs)",
+        task.id, len(notes), extraction.dropped_vague,
         t_extract - t0, t_score - t_extract, time.monotonic() - t_score,
     )
 

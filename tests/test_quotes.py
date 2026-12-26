@@ -7,6 +7,7 @@ from mnemosyne.utils.quotes import (
     find_quotes,
     opens_like_a_correction,
     passage_around,
+    to_joints,
     widen_quote,
 )
 from mnemosyne.utils.text import head_and_tail, shorten, split_sentences
@@ -216,3 +217,22 @@ def test_a_link_at_the_edge_is_left_out(text, quote, kept):
     assert _widened(text, quote) == kept
     # Widening what was kept changes nothing: a note is not taken for outdated later.
     assert _widened(text, kept) == kept
+
+
+@pytest.mark.parametrize(("text", "quote", "whole"), [
+    ("Hi. Please make sure I did the backup. Bye.", "I did the backup", "Please make sure I did the backup."),
+    ("I have a dog and I work nights.", "I work nights", "I work nights"),
+    ("I have a dog and I work nights.", "I have a dog", "I have a dog"),
+    ("I'm in Rome for work and I have a cat.", "I'm in Rome", "I'm in Rome for work"),
+    ("I need a van under $1,500 by 9:30.", "I need a van", "I need a van under $1,500 by 9:30."),
+    ("I'm vegan, I love figs.", "I love figs", "I love figs"),
+    ("I love figs when they are ripe.", "I love figs", "I love figs when they are ripe."),
+    ("Remind Tom that I moved to Rome last May.", "I moved to Rome",
+     "Remind Tom that I moved to Rome last May."),
+    ("Also I row.", "I row", "I row"),
+    ("Oh, btw I row!", "I row", "I row"),
+    ("Food: I hate figs", "I hate figs", "I hate figs"),
+    ("I row on lakes https://a.example/x", "I row on lakes", "I row on lakes"),
+])
+def test_a_quote_ends_where_its_sentence_can_be_cut(text, quote, whole):
+    assert text[slice(*to_joints(text, *find_quote(text, quote)))] == whole

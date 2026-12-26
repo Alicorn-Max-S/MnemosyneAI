@@ -279,6 +279,39 @@ def widen_quote(text: str, start: int, end: int) -> Span:
     return _window(text, start, end, left, right, MESSAGE_CHUNK_CHARS)
 
 
+# Where a sentence can be cut in two without either part meaning something else.
+_JOINT = r"(?:[,;:](?=\s|$)|[(–—]|\s-|\b(?:and|but|or|so|because|then)\b)"
+_JOINT_BEFORE = re.compile(rf"{_JOINT}\s*$", re.IGNORECASE)
+_JOINT_AFTER = re.compile(rf"\s*{_JOINT}", re.IGNORECASE)
+_LETTER = re.compile(r"[^\W\d_]")
+# Words that only open a sentence. One that is missing here makes a note a word longer.
+_OPENER = re.compile(r"\W*(?:(?:also|and|but|so|oh|ok|okay|well|yes|yeah|fyi|btw|by the way|anyways?)\b\W*)+$", re.IGNORECASE)
+
+
+def to_joints(text: str, start: int, end: int) -> Span:
+    """Return a quote's span, or a wider one where it is cut off inside a clause.
+
+    "I did the backup" is not what "please make sure I did the backup" says. A side is
+    left as it is where the sentence has a joint, as before "I work nights" in "I have
+    a dog and I work nights". Otherwise the quote gets everything from the start of its
+    sentence, and everything up to the next joint. No word is looked for that changes the meaning: there is
+    always one more.
+    """
+    sentences = split_sentences(text)
+    first, last = _own_sentences(sentences, start, end)
+    left, right = sentences[first][0], sentences[last][1]
+    lead = text[left:start]
+    if not _LETTER.search(lead) or _JOINT_BEFORE.search(lead) or _OPENER.match(lead):
+        left = start
+    if _LETTER.search(text, end, right):
+        joint = _JOINT_AFTER.search(text, end, right)
+        right = joint.start() if joint else right
+    elif left == start:
+        right = end
+    left, right = _without_links(text, start, end, left, right)
+    return _window(text, start, end, left, right, MESSAGE_CHUNK_CHARS)
+
+
 _LINK = r"(?:https?://|www\.)\S+"
 _LINK_FIRST = re.compile(rf"\s*(?:\({_LINK}\)|<{_LINK}>|{_LINK})\s+")
 _LINK_LAST = re.compile(rf"\s+(?:\({_LINK}\)|<{_LINK}>|{_LINK})[.,;:!?]*\s*$")

@@ -35,6 +35,7 @@ from mnemosyne.utils.quotes import (
     passage_around,
     takes_back,
     trim,
+    to_joints,
     widen_quote,
 )
 from mnemosyne.utils.text import head_and_tail, split_sentences, wording
@@ -501,7 +502,7 @@ def build(source: Source, reply: Reply, failed: bool) -> Extraction:
         typed = [p for p in places if not any(a < p[1] and p[0] < b for a, b in pasted)]
         result.dropped_as_pasted += bool(places) and not typed
         for place in typed:
-            span = keep_out(text, widen_quote(text, *place), place, pasted)
+            span = keep_out(text, to_joints(text, *widen_quote(text, *place)), place, pasted)
             excerpts.append(Excerpt(
                 *span,
                 passage=keep_out(text, passage_around(text, *span), span, pasted),

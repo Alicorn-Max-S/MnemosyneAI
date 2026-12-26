@@ -621,8 +621,10 @@ class Deriver:
         result.failed_quotes = failed_at_first
         logger.info(
             "Extracted %d parts: %d quotes failed at first, %d at last, %d dropped as pasted, "
+            "%d as understandable to nobody, %d outcomes dropped, "
             "events dropped: %s, clear versions dropped: %s, open words: %s",
             len(result.excerpts), failed_at_first, len(quotes), result.dropped_as_pasted,
+            result.dropped_vague, result.dropped_outcomes,
             ", ".join(result.dropped_events) or "none",
             ", ".join(result.dropped_clear) or "none",
             sum(len(e.unclear) for e in result.excerpts),

@@ -43,6 +43,8 @@ def _result(note: Note | None = None, **fields) -> RetrievalResult:
     ({"outcome_quote": "**Try the pool.**"}, {"title": "Getting fit"},
      '2026-06-10, user: "I hate the gym" (the assistant answered: "Try the pool.")'
      ' (title of the conversation: "Getting fit")'),
+    ({"content": "I hate:\n- gyms\r\n- pools", "outcome_quote": "Two fit:\n\n1. Yoga"}, {},
+     '2026-06-10, user: "I hate: - gyms - pools" (the assistant answered: "Two fit: 1. Yoga")'),
     ({"note_type": "inference"}, {}, "I hate the gym (concluded on 2026-06-10)"),
     ({}, {"replaced_on": "2026-07-01"}, '2026-06-10, user: "I hate the gym" (replaced on 2026-07-01)'),
     ({}, {"replaced_parts": [{"quote": "the gym", "on": "2026-07-01"}]},

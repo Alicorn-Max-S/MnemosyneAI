@@ -1,5 +1,7 @@
 """How a note is shown: to a model as one dated line, to the user as a card."""
 
+import re
+
 from mnemosyne.config import EVIDENCE_SHOWN, NOTE_TYPE_INFERENCE, TRUST_EXTERNAL
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import (
@@ -42,6 +44,9 @@ async def days_of(db: SQLiteStore, notes: list[Note]) -> dict[str, str]:
         list({n.source_message_id for n in notes if n.source_message_id})
     )
     return {n.id: _day(n, messages.get(n.source_message_id)) for n in notes}
+
+
+_LINE_BREAK = re.compile(r"\s*[\n\r\v\f\x85\u2028\u2029]\s*")
 
 
 async def _outdated_in(
@@ -206,7 +211,12 @@ def note_fields(result: RetrievalResult) -> dict[str, str]:
 
 
 def render_note(result: RetrievalResult) -> str:
-    """Return a note for a model, dated, with the user's words in quotation marks."""
+    """Return a note for a model on one line, dated, with the user's words in quotation marks."""
+    return _LINE_BREAK.sub(" ", _render(result))
+
+
+def _render(result: RetrievalResult) -> str:
+    """Return the line of a note, with the line breaks of the texts in it."""
     note, parts = result.note, describe(result)
     if parts["evidence"]:
         return _render_statement(result, parts)

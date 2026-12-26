@@ -175,9 +175,9 @@ async def test_a_quote_inside_another_is_dropped_but_its_date_is_kept(chat):
         {"n": 1, "quote": "We moved to Oslo in May 2025"},
         {"n": 2, "quote": "moved to Oslo", "event": {"quote": "in May 2025", "start": "2025-05"}},
         {"n": 3, "quote": "Oslo in May 2025 and like it here"},
-    ]}, _labels(2))
+    ]}, _labels(1))
     assert [(n.content, n.event_start) for n in notes] == [
-        ("We moved to Oslo in May 2025", "2025-05"), ("Oslo in May 2025 and like it here", None),
+        ("We moved to Oslo in May 2025 and like it here", "2025-05"),
     ]
 
 
