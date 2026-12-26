@@ -53,7 +53,7 @@ _FOR_THE_FUTURE = re.compile(r"""\b(?:
     | next\ time | (?:every|each|any)\ ?time | whenever | by\ default | as\ a\ rule
     | in\ general | generally | at\ all\ times | (?:do\ not|don't)\ ever | ever\ again
     | (?:do\ not|don't|stop)\b.*\bany\ ?more | i\ (?:\w+\ )?prefer
-    | remember\ (?:that|to|this) | for\ (?:all|every) | happens?\ again
+    | remember\ (?:that|to|this) | for\ (?:all|every) | happens?\ again | rules?
 )\b""", re.IGNORECASE | re.VERBOSE | re.DOTALL)
 
 # Lessons that would make the agent less honest.

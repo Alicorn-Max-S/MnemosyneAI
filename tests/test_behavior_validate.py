@@ -251,6 +251,16 @@ def test_a_standing_instruction_is_said_as_one(text, rule, stands):
     assert checked.standing_cleared == (rule is not None and not stands)
 
 
+@pytest.mark.parametrize(("text", "rule", "stands"), [
+    ("Use python3. You should add a rule about being willing to admit mistakes.",
+     "add a rule about being willing to admit mistakes", True),
+    ("Use python3. The CSS rule is broken.", None, False),  # nobody called it an instruction
+])
+def test_a_rule_is_for_later_if_the_model_names_it_as_one(text, rule, stands):
+    checked = check(seen(reaction_quote="Use python3", rule_quote=rule), on=shown(*TALK[:2], text))
+    assert checked.observations[0].is_standing_instruction == stands
+
+
 def test_a_rule_that_is_not_the_users_own_or_not_explicit_is_none():
     pasted = [{"message": 3, "first": "Always reply", "last": "Best, Kim"}]
     raw = seen(reaction_quote="has to be python3", rule_quote="Always reply to me")
