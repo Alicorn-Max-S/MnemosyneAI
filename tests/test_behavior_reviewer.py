@@ -29,7 +29,7 @@ def observation(answer: int = 2, reaction: int = 3, **changes: object) -> dict:
         "reaction": "User said it has to be python3", "lesson": "Use python3 in commands",
         "confirmation": "explicit_feedback", "behavior_message": answer,
         "behavior_quote": "python script.py", "reaction_message": reaction,
-        "reaction_quote": "has to be python3", "signals": [], "is_standing_instruction": False,
+        "reaction_quote": "has to be python3", "signals": [], "rule_quote": None,
     } | changes
 
 

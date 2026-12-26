@@ -53,7 +53,7 @@ _FOR_THE_FUTURE = re.compile(r"""\b(?:
     | next\ time | (?:every|each|any)\ ?time | whenever | by\ default | as\ a\ rule
     | in\ general | generally | at\ all\ times | (?:do\ not|don't)\ ever | ever\ again
     | (?:do\ not|don't|stop)\b.*\bany\ ?more | i\ (?:\w+\ )?prefer
-    | remember\ (?:that|to|this) | for\ (?:all|every)
+    | remember\ (?:that|to|this) | for\ (?:all|every) | happens?\ again
 )\b""", re.IGNORECASE | re.VERBOSE | re.DOTALL)
 
 # Lessons that would make the agent less honest.
@@ -103,7 +103,7 @@ class Checked:
     observations: list[Observation] = field(default_factory=list)
     dropped: list[Dropped] = field(default_factory=list)
     signals_removed: int = 0   # named by the model, and never fired
-    standing_cleared: int = 0  # no rule for the future in the user's words
+    standing_cleared: int = 0  # named as a rule for the future, and none
 
 
 @dataclass(frozen=True)
@@ -203,8 +203,8 @@ def _check(
         quote = said.content[slice(*keep_out(
             said.content, widen_quote(said.content, *span), span, blocks
         ))]
-        is_standing = (
-            raw["confirmation"] == EXPLICIT and _speaks_of_later(said.content, span, blocks)
+        is_standing = raw["confirmation"] == EXPLICIT and _states_a_rule(
+            raw.get("rule_quote"), reacted_at, blocks, shown
         )
         created_at = said.created_at
 
@@ -224,12 +224,12 @@ def _check(
 
     kinds = sorted({s.kind for s in fired})
     result.signals_removed += len({str(name) for name in named} - set(kinds))
-    result.standing_cleared += raw.get("is_standing_instruction") is True and not is_standing
+    result.standing_cleared += bool(raw.get("rule_quote")) and not is_standing
     return Observation(
         valence=raw["valence"], context=raw["context"], confirmation=raw["confirmation"], **texts,
         behavior_message=answer, behavior_quote=answer.content[slice(*place)],
         reaction_message=said, reaction_quote=quote, signals=kinds,
-        is_standing_instruction=raw.get("is_standing_instruction") is True and is_standing,
+        is_standing_instruction=is_standing,
         created_at=created_at,
     )
 
@@ -290,11 +290,25 @@ def _is_echo(quote: str, before: int, shown: Shown) -> bool:
     )
 
 
-def _speaks_of_later(text: str, span: Span, pasted: list[Span]) -> bool:
-    """Whether the sentence around a quote states a rule for later conversations."""
-    touched = [(a, b) for a, b in split_sentences(text) if a < span[1] and span[0] < b]
-    start, end = keep_out(text, (touched[0][0], touched[-1][1]), span, pasted)
-    return _FOR_THE_FUTURE.search(text[start:end].translate(STRAIGHT_QUOTES)) is not None
+def _states_a_rule(quote: object, number: int, pasted: list[Span], shown: Shown) -> bool:
+    """Whether the user's words that a model names state a rule for later conversations.
+
+    They may stand anywhere in the message: "... so they don't happen again" can be sentences
+    away from the complaint. The user has to have typed them, and their own sentence has to
+    speak of later. An "always" somewhere else in the message proves nothing.
+    """
+    if not isinstance(quote, str) or _is_echo(quote, number, shown):
+        return False
+    text = shown.messages[number].content
+    sentences = split_sentences(text)
+    for place in find_quotes(text, quote):
+        if any(a < place[1] and place[0] < b for a, b in pasted):
+            continue
+        touched = [(a, b) for a, b in sentences if a < place[1] and place[0] < b]
+        start, end = keep_out(text, (touched[0][0], touched[-1][1]), place, pasted)
+        if _FOR_THE_FUTURE.search(text[start:end].translate(STRAIGHT_QUOTES)):
+            return True
+    return False
 
 
 # ── Pasted text ─────────────────────────────────────────────────────

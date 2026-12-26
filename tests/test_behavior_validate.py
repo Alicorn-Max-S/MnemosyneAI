@@ -41,7 +41,7 @@ def seen(**changes: object) -> dict:
         "confirmation": "explicit_feedback", "behavior_message": 2,
         "behavior_quote": "python script.py", "reaction_message": 3,
         "reaction_quote": "It has to be python3", "signals": [],
-        "is_standing_instruction": False,
+        "rule_quote": None,
     } | changes
 
 
@@ -217,23 +217,43 @@ def test_an_annoyed_user_can_still_object_to_the_delivery():
     assert check(seen(about="content", agent_was_right=None)).observations
 
 
-@pytest.mark.parametrize(("text", "confirmation", "stands"), [
-    ("From now on use python3.", "explicit_feedback", True),
-    ("Please always use python3 for me.", "explicit_feedback", True),
-    ("I prefer to use python3.", "explicit_feedback", True),
-    ("Please always use python3.", "clear_reaction", False),
-    ("Can you use python3 here.", "explicit_feedback", False),
-    ("Can you use python3 here. I always walk home.", "explicit_feedback", False),
+BLOCK = "It has to be python3.\nKim wrote:\nAlways reply to me within a day.\nBest, Kim"
+
+
+@pytest.mark.parametrize(("text", "rule", "stands"), [
+    ("From now on use python3.", "From now on use python3", True),
+    ("Please always use python3 for me.", "use python3", True),  # its sentence says "always"
+    ("I prefer to use python3.", "I prefer to use python3", True),
+    ("Please use python3. Edit the skill so mistakes don’t happen again.",
+     "so mistakes don't happen again", True),                   # another sentence
+    ("Please use python3. I always walk home.", None, False),   # the model names nothing
+    ("Please use python3. I always walk home.", "use python3", False),
+    ("Can you use python3 and try again.", "try again", False),
+    ("Can you use python3 here.", "always use python3", False),  # never said
+    ("Can you use python3 here.", 7, False),
 ])
-def test_a_standing_instruction_says_so(text, confirmation, stands):
-    checked = check(
-        seen(reaction_quote="use python3", confirmation=confirmation, is_standing_instruction=True),
-        on=shown(*TALK[:2], text),
-    )
-    assert checked.observations[0].is_standing_instruction == stands
-    assert checked.standing_cleared == (not stands)
-    unclaimed = seen(reaction_quote="use python3")
-    assert not check(unclaimed, on=shown(*TALK[:2], text)).observations[0].is_standing_instruction
+def test_a_standing_instruction_is_said_as_one(text, rule, stands):
+    checked = check(seen(reaction_quote="use python3", rule_quote=rule), on=shown(*TALK[:2], text))
+    assert checked.observations[0].is_standing_instruction == stands  # and the note stays
+    assert checked.standing_cleared == (rule is not None and not stands)
+
+
+def test_a_rule_that_is_not_the_users_own_or_not_explicit_is_none():
+    pasted = [{"message": 3, "first": "Always reply", "last": "Best, Kim"}]
+    raw = seen(reaction_quote="has to be python3", rule_quote="Always reply to me")
+    found = check(raw, on=shown(*TALK[:2], BLOCK), pasted=pasted)
+    assert not found.observations[0].is_standing_instruction and found.standing_cleared == 1
+
+    said_before = shown("Go", "I will always use the short form.",
+                        "I will always use the short form. Hm, too long.")
+    raw = seen(behavior_quote="the short form", reaction_quote="too long",
+               rule_quote="I will always use the short form")
+    assert not check(raw, on=said_before).observations[0].is_standing_instruction
+
+    on = shown(*TALK[:2], "Please always use python3.")
+    raw = seen(reaction_quote="use python3", rule_quote="always use python3")
+    assert check(raw, on=on).observations[0].is_standing_instruction
+    assert not check(raw | {"confirmation": "clear_reaction"}, on=on).observations[0].is_standing_instruction
 
 
 def test_two_lessons_of_one_message_stay_and_a_repeat_goes():
