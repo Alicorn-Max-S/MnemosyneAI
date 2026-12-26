@@ -85,13 +85,14 @@ schema = zvec.CollectionSchema(
 )
 collection = zvec.create_and_open(path="./data/zvec_notes", schema=schema)
 collection.insert([zvec.Doc(id="note_abc", vectors={"embedding": [0.1, ...]})])
-collection.optimize()  # MUST call after inserts to build HNSW index
+collection.optimize()  # builds the HNSW index. Never after every insert, see below
 results = collection.query(zvec.VectorQuery("embedding", vector=[0.1, ...]), topk=20)
 collection.delete(ids="note_abc")
 ```
 - Synchronous API — use `asyncio.to_thread()` from async code.
 - Do NOT use scalar FieldSchema fields — the API is too new and may be flaky. Filter by peer_id on the SQLite side.
-- `collection.optimize()` MUST be called after inserts.
+- A search finds new vectors without `optimize()`. `ZvecStore` calls it once per 1,000 vectors: every call leaves a small file that stays open for good, so calling it after each insert ran the server out of file handles.
+- Go through `ZvecStore` only. It lets one call run at a time over all collections; without that Zvec 0.9.0 locks up for good.
 
 ### python-ulid
 ```python
@@ -114,7 +115,7 @@ async with aiosqlite.connect(path) as db:
 
 ## Known Gotchas
 - FTS5 virtual tables with `content=` (external content) REQUIRE manual sync triggers (AFTER INSERT, AFTER DELETE, AFTER UPDATE on the source table). Without these triggers, FTS5 search will not find any data.
-- Zvec `collection.optimize()` must be called after inserts or the HNSW index won't be built and queries return nothing.
+- Zvec keeps a file open for every `optimize()` that followed an insert. See "Zvec" above before you call it.
 - nomic-embed produces different embeddings for the same text with different prefixes. Document and query prefixes are NOT interchangeable.
 - The ONNX backend failing to load is handled by fallback — it is not an error. Log it at WARNING and continue with PyTorch. Both backends produce identical embeddings.
 

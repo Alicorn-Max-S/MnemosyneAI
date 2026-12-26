@@ -4,6 +4,8 @@ ZVEC_COLLECTION_DIR = "zvec_notes"
 ZVEC_COLLECTION_NAME = "mnemosyne_notes"
 ZVEC_MESSAGES_DIR = "zvec_messages"
 ZVEC_MESSAGES_NAME = "mnemosyne_messages"
+ZVEC_OPTIMIZE_EVERY = 1000            # new vectors. Each optimize() leaves a file that stays open
+ZVEC_MAX_FILES = 200                  # of those. With more, a collection is written anew at start
 MIGRATION_BACKUP_DAYS = 14            # a backup older than this is deleted at startup
 
 EMBEDDING_MODEL = "nomic-ai/nomic-embed-text-v1.5"

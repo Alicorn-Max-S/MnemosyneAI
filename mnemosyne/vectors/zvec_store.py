@@ -1,5 +1,6 @@
 """Zvec vector store for HNSW-based similarity search."""
 
+import glob
 import logging
 import os
 import shutil
@@ -9,7 +10,13 @@ from contextlib import contextmanager
 
 import zvec
 
-from mnemosyne.config import EMBEDDING_DIM, ZVEC_COLLECTION_DIR, ZVEC_COLLECTION_NAME
+from mnemosyne.config import (
+    EMBEDDING_DIM,
+    ZVEC_COLLECTION_DIR,
+    ZVEC_COLLECTION_NAME,
+    ZVEC_MAX_FILES,
+    ZVEC_OPTIMIZE_EVERY,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -19,10 +26,18 @@ _MAX_WRITE_BATCH = 1024  # Zvec raises above this
 class ZvecStore:
     """Manages one Zvec collection of embeddings.
 
-    One call at a time: Zvec 0.9.0 locks up for good when a search overlaps a write or
-    optimize() on the same collection. Letting only searches overlap is no way out, because
-    a busy writer then keeps them waiting for as long as it writes.
+    One call at a time, over all collections: Zvec 0.9.0 locks up for good when a search
+    overlaps a write or optimize() on the same collection, and on a machine with two cores
+    also when two collections are searched at once. Letting only searches overlap is no way
+    out, because a busy writer then keeps them waiting for as long as it writes.
+
+    optimize() runs once per ZVEC_OPTIMIZE_EVERY vectors. Each call leaves a small file that
+    Zvec never merges, as IDs only grow, and keeps open: after some 500 single writes the
+    process ran out of file handles. Search finds a new vector without it, and so does the
+    next process if this one is killed.
     """
+
+    _lock = threading.Lock()  # one for every collection
 
     def __init__(
         self,
@@ -32,7 +47,8 @@ class ZvecStore:
     ) -> None:
         """Open or create a collection in data_dir, by default the one for notes."""
         self._path = os.path.join(data_dir, directory)
-        self._lock = threading.Lock()
+        self._not_indexed = 0  # vectors since the last optimize()
+        _allow_two_threads()
         self._settle_folders()
         self._schema = zvec.CollectionSchema(
             name=name,
@@ -44,6 +60,10 @@ class ZvecStore:
         except Exception:
             self._collection = zvec.create_and_open(path=self._path, schema=self._schema)
             logger.info("Created new Zvec collection at %s", self._path)
+        files = glob.glob(os.path.join(self._path, "**", "*.sst"), recursive=True)
+        if len(files) > ZVEC_MAX_FILES:
+            logger.info("%s has %d files, writing it anew", self._path, len(files))
+            self.rebuild([doc.id for doc in self._collection.iter_docs(include_vector=False)])
 
     @contextmanager
     def _alone(self) -> Iterator[zvec.Collection]:
@@ -77,6 +97,7 @@ class ZvecStore:
             collection = zvec.create_and_open(path=fresh, schema=self._schema)
             try:
                 _write(collection, [(i, doc.vector("embedding")) for i, doc in stored.items()])
+                collection.optimize()
             finally:
                 collection.close()
             current.close()
@@ -86,19 +107,24 @@ class ZvecStore:
             finally:
                 self._settle_folders()
                 self._collection = zvec.open(path=self._path)
+                self._not_indexed = 0
             logger.info("Rebuilt %s with %d vectors", self._path, len(stored))
 
     def close(self) -> None:
         """Release the folder, so that it can be opened again at once."""
         with self._alone() as collection:
-            collection.close()
+            try:
+                if self._not_indexed:
+                    collection.optimize()
+            finally:
+                collection.close()
 
     def insert(self, note_id: str, embedding: list[float]) -> None:
         """Store one embedding, replacing an older one with this ID."""
         self.insert_batch([(note_id, embedding)])
 
     def insert_batch(self, items: list[tuple[str, list[float]]]) -> None:
-        """Store embeddings, replacing older ones, and rebuild the HNSW index.
+        """Store embeddings, replacing older ones. Search finds them at once.
 
         Raises:
             RuntimeError: If Zvec refuses one. It reports that in a status per
@@ -107,6 +133,10 @@ class ZvecStore:
         try:
             with self._alone() as collection:
                 _write(collection, items)
+                self._not_indexed += len(items)
+                if self._not_indexed >= ZVEC_OPTIMIZE_EVERY:
+                    collection.optimize()
+                    self._not_indexed = 0
             logger.debug("Stored %d vectors", len(items))
         except Exception:
             logger.exception("Failed to store %d vectors", len(items))
@@ -146,9 +176,10 @@ class ZvecStore:
             raise
 
     def optimize(self) -> None:
-        """Rebuild the HNSW index."""
+        """Put every vector into the HNSW index. insert_batch() and close() see to it."""
         with self._alone() as collection:
             collection.optimize()
+            self._not_indexed = 0
 
     def stats(self) -> dict:
         """Return collection info."""
@@ -161,8 +192,21 @@ class ZvecStore:
             return {"path": self._path, "info": "unavailable"}
 
 
+def _allow_two_threads() -> None:
+    """Make sure that Zvec's searches get two threads.
+
+    A search over several segments keeps one of Arrow's threads waiting for another. With only
+    one it waits forever. Arrow reads this variable at the first search, and nothing else sets
+    the number inside Zvec.
+    """
+    cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    if (os.environ.get("OMP_NUM_THREADS") or str(cores)) == "1":
+        logger.warning("Zvec cannot search with one thread, setting OMP_NUM_THREADS=2")
+        os.environ["OMP_NUM_THREADS"] = "2"
+
+
 def _write(collection: zvec.Collection, items: list[tuple[str, list[float]]]) -> None:
-    """Store embeddings in a collection and build its index.
+    """Store embeddings in a collection.
 
     Raises:
         RuntimeError: If Zvec refuses one.
@@ -175,4 +219,3 @@ def _write(collection: zvec.Collection, items: list[tuple[str, list[float]]]) ->
         refused = [s for s in statuses if not s.ok()]
         if refused:
             raise RuntimeError(f"Zvec refused {len(refused)} vectors: {refused[0]}")
-    collection.optimize()
