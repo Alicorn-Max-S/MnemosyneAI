@@ -51,13 +51,16 @@ class ChatBatchClient:
     and finish in minutes rather than hours.
     """
 
-    def __init__(self, client: Deriver, max_concurrency: int) -> None:
+    def __init__(self, client: Deriver, max_concurrency: int, job: str = "dream") -> None:
         """Initialize with a chat client and the most requests to run at once.
+
+        Tokens are counted under `job`.
 
         The ChatBatchClient takes ownership of `client` and closes it in close().
         """
         self._client = client
         self._max_concurrency = max_concurrency
+        self._job = job
         self._jobs: dict[str, ChatBatchJob] = {}
 
     async def submit_batch(self, requests: list[dict], display_name: str) -> str:
@@ -95,7 +98,7 @@ class ChatBatchClient:
                     result = await self._client.call_json(
                         _to_messages(request), request["config"]["temperature"],
                         reason=thinking != THINKING_MINIMAL,
-                        max_tokens=request["config"].get("max_output_tokens"), job="dream",
+                        max_tokens=request["config"].get("max_output_tokens"), job=self._job,
                     )
                     succeeded += 1
                     return result

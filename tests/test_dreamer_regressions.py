@@ -149,7 +149,7 @@ class TestRealSDK:
 
         assert (result.links_created, result.statements_found) == (1, 1)
         assert (result.requests_sent, result.requests_failed) == (3, 0)
-        batch, check = server.submitted
+        batch, check, _ = server.submitted  # the last one looks for missed limits
         shown = json.loads(check["batch"]["inputConfig"]["requests"]["requests"][0]
                            ["request"]["contents"][0]["parts"][0]["text"])
         assert shown["statements"][0]["statement"] == _STATEMENT["content"]

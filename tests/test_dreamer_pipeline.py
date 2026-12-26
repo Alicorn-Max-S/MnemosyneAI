@@ -193,7 +193,7 @@ class TestDreamerPipeline:
         verdict = {"verdicts": [{"n": 1, "about": "user", "meant": True, "over": False,
                                  "adds": None, "verdict": "supported"}]}
         mock_gemini.get_results = AsyncMock(side_effect=lambda job: (
-            [[separate] * len(batches[0]), gemini_results, [verdict]][len(batches) - 1]
+            [[separate] * len(batches[0]), gemini_results, [verdict], [{"notes": []}]][len(batches) - 1]
         ))
 
         # Run dreamer cycle
@@ -203,7 +203,7 @@ class TestDreamerPipeline:
         result = await orch.run_cycle(peer.id)
 
         # Verify dreamer completed
-        assert len(batches) == 3
+        assert len(batches) == 4  # the last one looks for missed limits
         assert (result.links_created, result.statements_found) == (1, 1)
 
         # The statement is on the Peer Card, with the user's words behind it

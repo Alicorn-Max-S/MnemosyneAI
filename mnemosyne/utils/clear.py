@@ -34,6 +34,9 @@ _POINTERS = frozenset("""
     yes yeah yep yup yea correct right exactly sure definitely absolutely indeed ok okay
     please oh well anyway lol haha sorry and but also too you your you're
 """.split())
+_STANDS_FOR_A_THING = frozenset(
+    "it it's its this that that's these those one ones them there such thing things".split()
+)
 ORDINAL = re.compile(
     r"\b(?:the )?(?:first|second|third|last|other|former|latter)(?: (?:one|option))?\b"
 )
@@ -83,6 +86,11 @@ def content_words(text: str) -> set[str]:
 def is_pointer(word: str) -> bool:
     """Whether a word only points at something: "it", "there", "that"."""
     return word.casefold() in _POINTERS
+
+
+def points(text: str) -> bool:
+    """Whether a text has a word that may stand for a thing: "it", "that", "one of those"."""
+    return not _words(text).isdisjoint(_STANDS_FOR_A_THING)
 
 
 def numbers(text: str) -> set[str]:

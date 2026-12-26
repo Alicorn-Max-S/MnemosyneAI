@@ -217,8 +217,10 @@ class TestDreamerOrchestrator:
         orch = DreamerOrchestrator(store, embedder, zvec, mock_gemini, mock_deriver)
         result = await orch.run_cycle(peer.id)
 
-        # Gemini batch was submitted
-        mock_gemini.submit_batch.assert_called_once()
+        # One batch, and one that looks for limits in the notes nothing was made of
+        assert [c.args[1].split("-")[0] for c in mock_gemini.submit_batch.call_args_list] == [
+            "dreamer", "missed",
+        ]
 
         assert (result.links_created, result.notes_dreamed) == (1, 3)
 

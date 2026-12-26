@@ -233,6 +233,17 @@ class StatementMaker:
                 text = f"{text[:start]}{_OUTDATED_MARK}{text[end:]}"
         return hide_forgotten(text)
 
+    def passed_over(self, group: Group, reply: dict | None) -> list[dict]:
+        """Return the new notes, as shown, that a reply draws nothing from."""
+        claims = read_statements(reply, group)
+        if claims is None:
+            return []
+        used = {note_id for claim in claims for note_id, _ in claim.cited}
+        return [
+            entry for entry in group.shown
+            if entry["new"] and group.notes[entry["n"]].id not in used
+        ]
+
     # ── What the model wrote ────────────────────────────────────────
 
     async def check(self, peer_id: str, groups: list[Group], replies: list[dict | None]) -> list[Claim]:
@@ -598,6 +609,30 @@ def _cited(value: object, group: Group) -> list[tuple[str, str]]:
                 note = None
             found.append((note.id if note else f"#{item.get('n')}", item["quote"]))
     return found
+
+
+def read_missed(reply: object, group: Group, asked: list[dict]) -> list[Claim] | None:
+    """Return the limits found in notes that were passed over, or None for nonsense.
+
+    Each comes as a refused claim that holds the user's own words, so that the second try
+    shows the first model what it left out. That one may still say that there is nothing.
+    """
+    if not isinstance(reply, dict) or not isinstance(reply.get("notes"), list):
+        return None
+    numbers_asked, found = {entry["n"] for entry in asked}, {}
+    for entry in reply["notes"]:
+        if not isinstance(entry, dict) or entry.get("limit") not in LIMIT_KINDS:
+            continue
+        if entry.get("n") not in numbers_asked:
+            continue
+        note, why = group.notes[entry["n"]], _text(entry.get("why"))
+        found[note.id] = Claim(
+            kind=STATEMENT_FACT, content=note.content, limit=entry["limit"],
+            cited=[(note.id, note.content)],
+            refused=f'no statement was written, but this may be a limit ("{entry["limit"]}")'
+                    + (f": {why}" if why else ""),
+        )
+    return list(found.values())
 
 
 def read_statements(reply: object, group: Group) -> list[Claim] | None:

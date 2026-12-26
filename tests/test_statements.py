@@ -5,7 +5,7 @@ import pytest
 from mnemosyne.config import STATEMENT_GROUP_NOTES, STATEMENT_NEW_NOTES
 from mnemosyne.dreamer.orchestrator import CycleResult, DreamerOrchestrator
 from mnemosyne.dreamer.statements import StatementMaker
-from mnemosyne.models import NewNote, Note
+from mnemosyne.models import Meaning, NewNote, Note, UnclearWord
 from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.refinement import create_feedback_processor, create_qvalue_tracker
 from mnemosyne.retrieval.peer_card import build_peer_card
@@ -524,3 +524,119 @@ async def test_only_new_notes_are_shown_with_what_stood_around_them(world):
     old, new = world.model.written[0]["notes"]
     assert (old["new"], "passage" in old) == (False, False)
     assert new["new"] and "Sunny day" in new["passage"]
+
+
+# ── Limits that were passed over ────────────────────────────────────
+
+LIFT = "so i told her id drive her every monday, the radio was awful"
+PROMISE = "The user promised to drive her every Monday."
+
+
+def _writes_when_told(n: dict, payload: dict) -> list[dict]:
+    """Pass over the lift, and write it once it is pointed out."""
+    if not payload.get("refused"):
+        return [statement("The user has a bike.", (n["i have a bike"], "i have a bike"))]
+    return [statement(PROMISE, (n[LIFT], LIFT), limit="promise")]
+
+
+async def test_a_limit_the_first_model_passed_over_gets_a_second_try(world):
+    await world.say("i have a bike")
+    await world.say(LIFT)
+    world.model.finds = lambda note: "promise" if note["words"] == LIFT else None
+    result = await world.dream(_writes_when_told, lambda i: {"limit": "promise"} if "drive" in i["statement"] else {})
+    (seen,), = world.model.looked_at  # only the note that nothing was made of
+    assert seen["words"] == LIFT and not {"new", "passage"} & seen.keys()
+    first, second = world.model.written
+    assert "refused" not in first
+    assert second["refused"] == [{"content": LIFT, "why": (
+        'no statement was written, but this may be a limit ("promise"): somebody is hurt'
+    )}]
+    assert set(await world.statements()) == {"The user has a bike.", PROMISE}
+    assert (result.statements_rejected, result.notes_waiting) == (0, 0)
+
+
+async def test_the_first_model_may_say_no_and_is_not_asked_twice(world):
+    await world.say(LIFT)
+    world.model.finds = lambda note: "promise"
+    result = await world.dream(lambda n, p: {"statements": [], "nothing": [1]})
+    assert len(world.model.written) == 2 and len(world.model.looked_at) == 1
+    assert await world.statements() == [] and result.notes_waiting == 0
+
+
+async def test_nothing_is_asked_when_every_note_was_used(world):
+    await world.say(SHRIMP)
+    await world.dream(_allergy)
+    assert world.model.looked_at == []
+
+
+@pytest.mark.parametrize("answer", [
+    None, {}, {"notes": 3}, {"notes": [3, {"n": 99, "limit": "body"}, {"n": 1, "limit": "nonsense"}]},
+    RuntimeError("gone"),
+])
+async def test_a_failed_second_look_holds_nothing_up(world, answer, caplog):
+    await world.say(LIFT)
+
+    class _Small:
+        async def submit_batch(self, requests, name):
+            return name
+
+        async def poll_until_done(self, name):
+            if isinstance(answer, Exception):
+                raise answer
+
+        async def get_results(self, job):
+            return [answer]
+
+    world.dreamer._small = _Small()
+    result = await world.dream()
+    assert (result.notes_waiting, result.failed_note_ids, result.stopped) == (0, [], None)
+    assert len(world.model.written) == 1
+    is_nonsense = not (isinstance(answer, dict) and isinstance(answer.get("notes"), list))
+    assert ("missed limits failed" in caplog.text) is is_nonsense
+
+
+# ── What a quote points at ──────────────────────────────────────────
+
+
+async def _tell(world, text: str, *parts: str, **fields) -> list[Note]:
+    session = await world.store.create_session(world.peer_id)
+    message = await world.store.add_message(session.id, world.peer_id, "user", text)
+    return await world.writer.save(world.peer_id, [
+        NewNote(content=p, source_start=text.index(p), source_end=text.index(p) + len(p),
+                **(fields if i == len(parts) - 1 else {}))
+        for i, p in enumerate(parts)
+    ], source_message_id=message.id)
+
+
+GONDOLA, WALKED = "they all took the gondola", "I walked up alone."
+AFRAID, STATED = "I can't get into one of those", "The user can't get into a gondola."
+TOLD = f"Nice day. {GONDOLA}. {WALKED} Three hours. {AFRAID}."
+
+
+async def test_the_note_that_names_the_thing_becomes_evidence(world):
+    """It stands outside the passage, and the model forgets to cite it."""
+    await _tell(world, TOLD, WALKED, GONDOLA, AFRAID)
+    await world.dream(lambda n, _: [statement(STATED, (n[AFRAID], AFRAID), limit="fear")])
+    assert await world.quotes(STATED) == {AFRAID, GONDOLA}
+    words = [q["words"] for q in world.model.judged[0]["quotes"]]
+    assert set(words) == {AFRAID, GONDOLA}
+
+
+@pytest.mark.parametrize("case", ["another message", "nobody knows", "replaced", "names it itself"])
+async def test_no_note_is_added_without_need_or_when_it_does_not_count(world, case):
+    afraid = "I can't get into a gondola like that" if case == "names it itself" else AFRAID
+    if case == "another message":
+        await _tell(world, GONDOLA, GONDOLA)
+        await _tell(world, AFRAID, AFRAID)
+    else:
+        text = TOLD.replace(AFRAID, afraid)
+        fields = {"unclear": [UnclearWord(word="one of those", places=[17], meanings=[
+            Meaning(text=t, message_id="m") for t in ("the gondola", "the bus")])]} \
+            if case == "nobody knows" else {}
+        named, _, _ = await _tell(world, text, GONDOLA, WALKED, afraid, **fields)
+        if case == "replaced":
+            other = await world.say("they took the bus", "2199-01-01")
+            await world.store.supersede_note(named.id, other.id, GONDOLA)
+    await world.dream(lambda n, _: [statement(STATED, (n[afraid], afraid), limit="fear")])
+    cited = {q["words"] for item in world.model.judged for q in item["quotes"]}
+    assert GONDOLA not in cited

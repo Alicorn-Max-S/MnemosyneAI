@@ -29,7 +29,7 @@ from mnemosyne.config import (
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import Evidence, Note
 from mnemosyne.retrieval.render import add_sources, unscored
-from mnemosyne.utils.clear import numbers
+from mnemosyne.utils.clear import content_words, numbers, points
 from mnemosyne.utils.dates import event_in_words
 from mnemosyne.utils.quotes import (
     find_quote,
@@ -258,6 +258,7 @@ class EvidenceChecker:
             return
         await self._widen(claim)
         await self._introduce(claim, peer_id)
+        await self._name(claim)
         claim.refused = await self._problem(claim)
 
     async def _widen(self, claim: Claim) -> None:
@@ -298,6 +299,45 @@ class EvidenceChecker:
             if found:
                 note = min(found, key=lambda n: len(n.content))  # the plainest one
                 claim.evidence.append(Evidence(note=note, quote=note.content))
+
+    async def _name(self, claim: Claim) -> None:
+        """Add the note that says what a quote only points at.
+
+        "I can't get into one of those" gives "The user can't get into a cable car" only
+        with "they all went up in the cable car", said earlier in the same message. A model
+        reads that and forgets to cite it. Whether the words belong together, the second
+        call judges. Nothing is added where nobody knows what is meant.
+        """
+        pointing = [
+            e.note for e in claim.evidence
+            if e.note.source_message_id and points(e.quote) and not e.note.unclear
+        ]
+        if not pointing:
+            return
+        shown = [text for e in claim.evidence for text in (e.quote, e.note.search_text)]
+        for result in await add_sources(self._db, [unscored(e.note) for e in claim.evidence]):
+            shown += [text for text in (result.passage, result.note.context_quote) if text]
+        missing = content_words(claim.content) - content_words(" ".join(shown)) - {"user"}
+        if not missing:
+            return
+        have = {e.note.id for e in claim.evidence}
+        others = [
+            n for message_id in dict.fromkeys(n.source_message_id for n in pointing)
+            for n in await self._db.get_notes_from_message(message_id)
+            if n.id not in have and not n.is_invalidated and n.canonical_note_id is None
+            and n.trust == TRUST_USER and n.note_type != NOTE_TYPE_INFERENCE and not n.unclear
+        ]
+        replaced = await self._db.get_replacements([n.id for n in others])
+        others = [n for n in others if n.id not in replaced]
+        while others:
+            # The one that names most of it, and of those the plainest.
+            best = max(others, key=lambda n: (len(missing & content_words(n.content)), -len(n.content)))
+            named = missing & content_words(best.content)
+            if not named:
+                return
+            claim.evidence.append(Evidence(note=best, quote=best.content))
+            missing -= named
+            others.remove(best)
 
     async def _disputed(self, note: Note, quote: str | None) -> str | None:
         """Return the assistant's own words against a note, if it said them."""

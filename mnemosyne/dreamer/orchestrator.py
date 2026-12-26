@@ -25,6 +25,7 @@ from mnemosyne.dreamer.relations import RelationFinder, read_relations
 from mnemosyne.dreamer.statements import (
     Group,
     StatementMaker,
+    read_missed,
     read_statements,
 )
 from mnemosyne.dreamer.task_builder import (
@@ -32,6 +33,7 @@ from mnemosyne.dreamer.task_builder import (
     build_distill_requests,
     build_link_requests,
     build_match_requests,
+    build_missed_limit_request,
     build_reaction_check_requests,
     build_relation_requests,
     build_review_requests,
@@ -98,6 +100,7 @@ class DreamerOrchestrator:
         gemini_client: GeminiClient | ChatBatchClient,
         deriver: object,
         note_writer: NoteWriter | None = None,
+        small_client: ChatBatchClient | None = None,
     ) -> None:
         """Initialize with all required dependencies.
 
@@ -108,11 +111,14 @@ class DreamerOrchestrator:
             gemini_client: Batch backend, the Gemini Batch API or a chat provider.
             deriver: Deriver API reference (reserved for future use).
             note_writer: Stores statements. Built from the stores if not given.
+            small_client: A cheaper model that looks for limits the first one passed over.
+                Without it `gemini_client` does that too.
         """
         self._db = db
         self._embedder = embedder
         self._zvec = zvec
         self._gemini = gemini_client
+        self._small = small_client or gemini_client
         self._deriver = deriver
         self._dedup = DedupProcessor(db)
         self._processor = DreamerProcessor(db)
@@ -381,6 +387,8 @@ class DreamerOrchestrator:
         refused = await self._judge(peer_id, groups, drawn, result, failed)
         # One second try: the model is told what was wrong with each.
         again = [c for c in refused if may_try_again(c)]
+        if result.stopped is None:
+            again += await self._missed(peer_id, groups, drawn)
         wanted = {note_id for c in again for note_id, _ in c.cited} & cycle
         if not wanted or result.stopped is not None:
             return failed
@@ -394,6 +402,41 @@ class DreamerOrchestrator:
             if result.stopped is None:
                 await self._judge(peer_id, groups, drawn, result, failed)
         return failed
+
+    async def _missed(
+        self, peer_id: str, groups: list[Group], replies: list[dict | None]
+    ) -> list[Claim]:
+        """Return the limits in notes that the first model made nothing of.
+
+        About one in thirty is passed over, by chance and whatever the prompt says. This
+        is a safety net: when it fails the cycle goes on as if it had found nothing.
+        """
+        asked = [
+            (group, entries) for group, reply in zip(groups, replies)
+            if (entries := self._statements.passed_over(group, reply))
+        ]
+        if not asked:
+            return []
+        try:
+            job = await self._small.poll_until_done(await self._small.submit_batch(
+                [build_missed_limit_request(entries) for _, entries in asked], f"missed-{peer_id}"
+            ))
+            answers = list(await self._small.get_results(job))
+        except Exception:
+            logger.warning("Looking for missed limits failed", exc_info=True)
+            return []
+        found, failed = [], max(len(asked) - len(answers), 0)
+        for (group, entries), answer in zip(asked, answers):
+            claims = read_missed(answer, group, entries)
+            failed += claims is None
+            found += claims or []
+        if failed:
+            logger.warning("%d of %d requests for missed limits failed", failed, len(asked))
+        logger.info(
+            "Looked at %d unused notes again: %d may hold a limit",
+            sum(len(entries) for _, entries in asked), len(found),
+        )
+        return found
 
     async def _judge(
         self, peer_id: str, groups: list[Group], replies: list[dict | None],

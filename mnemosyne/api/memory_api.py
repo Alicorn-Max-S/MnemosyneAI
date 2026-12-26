@@ -313,11 +313,17 @@ class MemoryAPI:
                 for job in (LLM_JOB_EXTRACT, LLM_JOB_SCORE)
             )
         dream = _client(LLM_JOB_DREAM, RequestGate.background, DREAMER_REQUEST_TIMEOUT)
+        # The scoring model on a background slot: a second look at what the Dreamer left out.
+        small = _client(LLM_JOB_SCORE, RequestGate.background, DREAMER_REQUEST_TIMEOUT)
         self._connect(
             # Someone waits for this answer, so it does not queue behind messages.
             _client(LLM_JOB_REFLECT, None),
             dream and ChatBatchClient(
                 dream, max_concurrency=settings.resolve(LLM_JOB_DREAM)[0].max_concurrency
+            ),
+            small and ChatBatchClient(
+                small, max_concurrency=settings.resolve(LLM_JOB_SCORE)[0].max_concurrency,
+                job="limits",
             ),
         )
         for worker in self._workers:
@@ -327,6 +333,7 @@ class MemoryAPI:
         self,
         reflect_client: Deriver | None,
         dreamer_backend: GeminiClient | ChatBatchClient | None,
+        small_client: ChatBatchClient | None = None,
     ) -> None:
         """Build the parts that hold an LLM client: the MemR3 loop and the Dreamer."""
         self._reflective = create_reflective_retriever(
@@ -338,13 +345,15 @@ class MemoryAPI:
         )
         self._dreamer_backend = dreamer_backend
         self._dreamer = None
+        if small_client is not None:
+            self._llm_clients.append(small_client)
         if dreamer_backend is not None:
             if isinstance(dreamer_backend, ChatBatchClient):
                 self._llm_clients.append(dreamer_backend)
             self._dreamer = create_dreamer(
                 self._sqlite, self._embedder, self._zvec,
                 dreamer_backend, deriver=None,
-                note_writer=self._writer,
+                note_writer=self._writer, small_client=small_client,
             )
 
     async def close(self) -> None:

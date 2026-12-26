@@ -29,6 +29,7 @@ from mnemosyne.config import (
 )
 from mnemosyne.dreamer.prompts import (
     LINK_GENERATION_PROMPT,
+    MISSED_LIMIT_PROMPT,
     RELATION_PROMPT,
     STATEMENT_PROMPT,
     VERIFY_PROMPT,
@@ -165,6 +166,21 @@ def build_statement_requests(groups: list[Group]) -> list[dict]:
         ))
     logger.info("Built %d statement requests", len(requests))
     return requests
+
+
+def build_missed_limit_request(entries: list[dict]) -> dict:
+    """Build the request that looks for limits in the notes of which nothing was made.
+
+    Without the passages: a small model finds the limit of the sentence next to it there,
+    which has a note and a statement of its own.
+    """
+    return _build_request(
+        json.dumps({
+            "today": today().isoformat(),
+            "notes": [{k: v for k, v in e.items() if k not in ("new", "passage")} for e in entries],
+        }, ensure_ascii=False),
+        MISSED_LIMIT_PROMPT, DREAMER_VERIFY_TEMPERATURE, reason=False,
+    )
 
 
 def build_verify_requests(items: list[dict]) -> list[dict]:

@@ -18,7 +18,12 @@ from mnemosyne.behavior.prompts import (
     REVIEW_PROMPT,
 )
 from mnemosyne.config import COLBERT_TOKEN_DIM, EMBEDDING_DIM
-from mnemosyne.dreamer.prompts import RELATION_PROMPT, STATEMENT_PROMPT, VERIFY_PROMPT
+from mnemosyne.dreamer.prompts import (
+    MISSED_LIMIT_PROMPT,
+    RELATION_PROMPT,
+    STATEMENT_PROMPT,
+    VERIFY_PROMPT,
+)
 from mnemosyne.intelligence.reranker import ColBERTReranker
 from mnemosyne.pipeline.extraction import Extraction, Reply, Source, build
 
@@ -62,11 +67,13 @@ class FakeDreamer:
     `reviews` gets a conversation and returns the whole reply; by default nothing is seen.
     `matches` gets one reaction and the known rules, and returns the ids of those it is a case
     of. `distils` gets the reactions and returns the whole reply, by default nothing, and `checks`
-    gets a rule and returns what differs from agrees(), or None for no answer.
+    gets a rule and returns what differs from agrees(), or None for no answer. `finds` gets a
+    note that nothing was made of and returns the kind of limit it holds, by default None.
     """
 
     def __init__(self, writes=None, judges=None, relates=None, reviews=None,
-                 distils=None, checks=None, matches=None) -> None:
+                 distils=None, checks=None, matches=None,
+                 finds=None) -> None:
         self.writes = writes or (lambda numbers, payload: [])
         self.judges = judges or (lambda item: {})
         self.relates = relates or (lambda a, b: "separate")
@@ -74,7 +81,9 @@ class FakeDreamer:
         self.matches = matches or (lambda moment, rules: [])
         self.distils = distils or (lambda payload: {"new": []})
         self.checks = checks or (lambda rule: {})
+        self.finds = finds or (lambda note: None)
         self.batches: list[list[dict]] = []
+        self.looked_at: list[list[dict]] = []  # notes per request for missed limits
         self.written: list[dict] = []  # payloads of statement requests
         self.judged: list[dict] = []   # statements seen by the second call
 
@@ -98,6 +107,11 @@ class FakeDreamer:
             self.written.append(payload)
             reply = self.writes({n["words"]: n["n"] for n in payload["notes"]}, payload)
             return {"statements": reply} if isinstance(reply, list) else reply
+        if prompt == MISSED_LIMIT_PROMPT:
+            self.looked_at.append(payload["notes"])
+            return {"notes": [
+                {"n": n["n"], "why": "somebody is hurt", "limit": self.finds(n)} for n in payload["notes"]
+            ]}
         if prompt == VERIFY_PROMPT:
             self.judged += payload["statements"]
             verdicts = [(s["n"], self.judges(s)) for s in payload["statements"]]

@@ -11,6 +11,7 @@ from mnemosyne.api.memory_api import MemoryAPI
 from mnemosyne.dreamer import ChatBatchClient, GeminiClient, create_dreamer_backend
 from mnemosyne.dreamer.task_builder import build_verify_requests
 from mnemosyne.llm import LLMConfigError, get_provider, provider_from_env
+from mnemosyne.llm.settings import LLMSettings
 from mnemosyne.pipeline.deriver import Deriver, SplitDeriver
 from mnemosyne.pipeline.extraction import Source
 from mnemosyne.utils.jsonparse import parse_json_object
@@ -209,5 +210,17 @@ class TestMemoryAPI:
             peer = await api.create_peer("Max")
             with pytest.raises(RuntimeError, match="Dreamer not available"):
                 await api.run_dreamer_cycle(peer.id)
+        finally:
+            await api.close()
+
+    async def test_the_scoring_model_looks_for_missed_limits(self, tmp_path):
+        settings = LLMSettings(keys={"inworld": "dummy"})
+        api = MemoryAPI(str(tmp_path), embedder=FakeEmbedder(), llm_settings=settings)
+        await api.initialize()
+        try:
+            small, large = api._dreamer._small, api._dreamer._gemini
+            assert small._client._model == settings.resolve("score")[0].model
+            assert large._client._model == settings.resolve("dream")[0].model
+            assert (small._job, large._job) == ("limits", "dream")  # how the tokens are counted
         finally:
             await api.close()
