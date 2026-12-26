@@ -103,7 +103,8 @@ class MessageSearch:
         found = [
             _result(message, score, chunks[best[message.id]]) for message, score in ordered
         ]
-        return await self._with_corrections(found, messages, peer_id, limit)
+        results = await self._with_corrections(found, messages, peer_id, limit)
+        return await self._with_open_words(results)
 
     # ── The two searches ────────────────────────────────────────────
 
@@ -223,6 +224,30 @@ class MessageSearch:
             else:
                 break
         return results
+
+    async def _with_open_words(self, results: list[MessageResult]) -> list[MessageResult]:
+        """Mark the words in each excerpt that could mean several things."""
+        shown: list[MessageResult] = []
+        for result in results:
+            below: MessageResult | None = result
+            while below is not None:
+                shown.append(below)
+                below = below.followed_by
+        unclear: dict[str, list[Note]] = {}
+        for note in await self._db.get_unclear_notes({r.message_id for r in shown}):
+            unclear.setdefault(note.source_message_id, []).append(note)
+
+        def _mark(result: MessageResult) -> MessageResult:
+            """Add the open words of the notes whose quote is in the excerpt."""
+            return result.model_copy(update={
+                "unclear": [
+                    question for note in unclear.get(result.message_id, ())
+                    if note.content in result.excerpt for question in note.questions
+                ],
+                "followed_by": result.followed_by and _mark(result.followed_by),
+            })
+
+        return [_mark(r) for r in results] if unclear else results
 
     async def _corrected(self, peer_id: str) -> list[_Outdated]:
         """Return what the user corrected, with the newest live version of each."""

@@ -47,8 +47,9 @@ from mnemosyne.models import Evidence, Message, NewNote, Note
 from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.retrieval.render import add_sources, note_fields, unscored
 from mnemosyne.retrieval.scorer import compute_importance
-from mnemosyne.utils.clear import numbers
+from mnemosyne.utils.clear import content_words, numbers
 from mnemosyne.utils.text import shorten, wording
+from mnemosyne.utils.unclear import leaves_open
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.notes import note_vectors
 from mnemosyne.vectors.zvec_store import ZvecStore
@@ -128,6 +129,7 @@ class StatementMaker:
         row = {note_id: n for n, note_id in enumerate(ids)}
         statements = await self._db.get_statements(peer_id)
         resting = await self._db.get_evidence([s.id for s in statements])
+        statements = [s for s in statements if not _is_outgrown(s, resting.get(s.id, []))]
         statement_vectors = await asyncio.to_thread(
             note_vectors, statements, self._embedder, self._zvec
         )
@@ -263,6 +265,8 @@ class StatementMaker:
         for claim in claims:
             claim.similar = {}
         statements = await self._db.get_statements(peer_id)
+        resting = await self._db.get_evidence([s.id for s in statements])
+        statements = [s for s in statements if not _is_outgrown(s, resting.get(s.id, []))]
         statements += [s for s, _ in await self._db.get_corrected_statements(peer_id)]
         fresh = [c for c in claims if c.adds_to is None]
         rivals: list[Note | Claim] = [*statements, *fresh]
@@ -392,7 +396,7 @@ class StatementMaker:
         replaced = await self._db.get_replacements(ids)
         for evidence in claim.evidence:
             note = fresh.get(evidence.note.id)
-            if note is None or note.is_invalidated:
+            if note is None or note.is_invalidated or note.reading != evidence.note.reading:
                 raise _Outdated
             if note.id in replaced:
                 gone = words_gone(note, [p.quote for p in replaced[note.id].parts])
@@ -429,6 +433,7 @@ class StatementMaker:
             await self._link(note, claim.evidence)
             if old is not None and retires:
                 await self._db.update_note(old.id, is_invalidated=True)
+            await self._retire_outgrown(note, section, claim.evidence)
         await self._writer.index([note])
         return note
 
@@ -442,7 +447,27 @@ class StatementMaker:
             await self._link(live, claim.evidence)
             if section in PROFILE_LIMIT_SECTIONS and live.card_section not in PROFILE_LIMIT_SECTIONS:
                 await self._db.update_note(live.id, card_section=section)
+            await self._retire_outgrown(live, section or live.card_section, claim.evidence)
         return target
+
+    async def _retire_outgrown(
+        self, new: Note, section: str | None, evidence: list[Evidence]
+    ) -> None:
+        """Take back "Either prawns or walnuts ..." once a limit says which it was.
+
+        Not before: until then the open one is all that warns of either.
+        """
+        if section not in PROFILE_LIMIT_SECTIONS:
+            return
+        settled = [
+            e for e in evidence for w in e.note.unclear
+            if w.answer is not None and content_words(w.answer) & content_words(new.content)
+        ]
+        for item in settled:
+            for old in await self._db.get_statements_on(item.note.id):
+                if old.id != new.id and not old.is_invalidated and _is_outgrown(old, [item]):
+                    await self._db.update_note(old.id, is_invalidated=True)
+                    logger.info("Statement %s is settled by %s", old.id, new.id)
 
     async def _link(self, statement: Note, evidence: list[Evidence]) -> None:
         """Tie a statement to its quotes, and date and weigh it by all it rests on."""
@@ -504,6 +529,14 @@ def _pack(waiting: list[Note], matrix: np.ndarray, row: dict[str, int]) -> list[
                     group += unit
         packed.append(group)
     return packed
+
+
+def _is_outgrown(statement: Note, evidence: list[Evidence]) -> bool:
+    """Whether a statement still leaves open what the user has settled since."""
+    return any(
+        w.answer is not None and leaves_open(statement.content, w)
+        for e in evidence for w in e.note.unclear
+    )
 
 
 def _is_newer(claim: Claim, corrected_at: str) -> bool:

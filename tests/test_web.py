@@ -7,6 +7,7 @@ import zlib
 from contextlib import closing
 from pathlib import Path
 
+import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -16,7 +17,14 @@ from mnemosyne.config import COLBERT_TOKEN_DIM, EMBEDDING_DIM
 from mnemosyne.intelligence.reranker import ColBERTReranker
 from mnemosyne.llm import LLMProvider
 from mnemosyne.pipeline.deriver import DeriverAPIError
-from mnemosyne.pipeline.extraction import Excerpt, Extraction, Source
+from mnemosyne.pipeline.extraction import (
+    Excerpt,
+    Extraction,
+    Reply,
+    Source,
+    build,
+    read_points,
+)
 from mnemosyne.web import create_app
 from tests.fakes import extracted
 
@@ -142,7 +150,7 @@ def test_every_api_route_needs_the_token(make_client):
             ("POST", "/api/remember"), ("POST", "/api/recall"), ("POST", "/api/feedback"),
             ("GET", "/api/settings"), ("GET", "/api/settings/models"),
             ("POST", "/api/settings/key"), ("POST", "/api/settings/job"),
-            ("POST", "/api/settings/nightly"), ("POST", "/api/dream"),
+            ("POST", "/api/settings/nightly"), ("POST", "/api/dream"), ("POST", "/api/settle"),
         ]
         for bad in ("", "Bearer wrong", f"Bearer {TOKEN}x", "Bearer é".encode()):
             for method, path in routes:
@@ -378,3 +386,47 @@ def test_recall_says_what_was_replaced_and_that_nothing_answers(make_client, mon
 
         monkeypatch.setattr(api._reflective, "retrieve", _nothing)
         assert client.post("/api/recall", json={"query": "rent"}).json()["not_found"] is True
+
+
+def test_a_tap_settles_an_unclear_word(make_client, monkeypatch):
+    class _Unsure(_FakeDeriver):
+        async def extract(self, source: Source) -> Extraction:
+            could_be = {"the car": True, "the bike": True}
+            points = read_points({"points": [{"in": "It's rusty", "word": "it", "could_be": could_be}]})
+            notes = {1: {"quote": "I kept the bike"}, 2: {"quote": "It's rusty"}}
+            return build(source, Reply(notes, points=points), failed=False)
+
+    monkeypatch.setenv("INWORLD_API_KEY", "k")
+    monkeypatch.setattr(memory_api, "Deriver", _Unsure)
+    with make_client() as client:
+        _, note = _remember(client, "I sold the car. I kept the bike. It's rusty.")["notes"]
+        assert [m["text"] for m in note["unclear"][0]["meanings"]] == ["the car", "the bike"]
+        hit = next(r for r in _recall(client, "is my bike rusty?") if r["note"]["id"] == note["id"])
+        assert hit["unclear"][0]["answer"] is None and "unclear" not in hit["scores"]
+
+        def _settle(**change) -> httpx.Response:
+            return client.post("/api/settle", json={
+                "note_id": note["id"], "word": "it", "answer": "the bike", **change,
+            })
+
+        assert _settle(note_id="nope").status_code == 404
+        refused = _settle(answer="that one")
+        assert refused.status_code == 422 and "does not say" in refused.json()["detail"]
+        settled = _settle().json()
+        assert settled["clear_text"] == "The bike's rusty" and settled["content"] == "It's rusty"
+        assert settled["unclear"][0]["settled_by"] == "user"
+        assert _settle(answer="the car").json()["clear_text"] == "The car's rusty"
+
+
+async def test_an_agent_settles_through_the_api(tmp_path):
+    api = memory_api.MemoryAPI(data_dir=str(tmp_path), embedder=_WordEmbedder())
+    await api.initialize()
+    peer = await api.create_peer("me")
+    note = await api.add_note(peer.id, "she called again")
+    settled = await api.settle_word(peer.id, note.id, "she", "my aunt Vi")
+    assert settled.unclear[0].settled_by == "agent" and settled.clear_text == "my aunt Vi called again"
+    found = await api.retrieve("did Vi call?", peer.id)
+    assert found[0].note.id == note.id
+    with pytest.raises(ValueError, match="no memory"):
+        await api.settle_word("somebody else", note.id, "she", "my aunt Vi")
+    await api.close()

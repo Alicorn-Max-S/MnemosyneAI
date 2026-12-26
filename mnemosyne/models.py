@@ -3,9 +3,10 @@
 import json
 from dataclasses import dataclass, field
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from mnemosyne.utils.clear import is_covered
+from mnemosyne.utils.text import any_of
 
 
 class Peer(BaseModel):
@@ -66,6 +67,38 @@ class Message(BaseModel):
         return cls(**data)
 
 
+class Meaning(BaseModel):
+    """Something a word could stand for, in the words it was said in."""
+
+    text: str
+    message_id: str
+
+
+class UnclearWord(BaseModel):
+    """A word of a note that could mean more than one thing, or that the user settled."""
+
+    word: str                # as it stands in the note's content
+    places: list[int]        # where it starts there; one answer holds for all of them
+    meanings: list[Meaning] = Field(default_factory=list)
+    answer: str | None = None      # one of the meanings, or the user's own words
+    settled_by: str | None = None  # "user" in the app, "agent" when one passed the answer on
+    settled_at: str | None = None
+
+    @property
+    def shown(self) -> str:
+        """The word as it is asked about: "it", also when it begins a sentence."""
+        return self.word if self.word == "I" else self.word[0].lower() + self.word[1:]
+
+
+class OpenQuestion(BaseModel):
+    """What an agent needs to ask about an open word, and to settle it."""
+
+    note_id: str
+    word: str
+    meanings: list[str]
+    settle_with: dict[str, object]  # the method of MemoryAPI, and its arguments but the answer
+
+
 class Note(BaseModel):
     """A memory note — the core unit of the memory system."""
 
@@ -109,18 +142,50 @@ class Note(BaseModel):
     clear_text: str | None = None
     statement_kind: str | None = None  # "fact", "rule" or "pattern" for the Dreamer's own
     card_section: str | None = None    # its place on the Peer Card, if it has one
+    unclear: list[UnclearWord] = Field(default_factory=list)
     created_at: str
     updated_at: str
     zvec_id: str | None = None
 
     @property
+    def open_words(self) -> list[UnclearWord]:
+        """The words that could mean several things and that the user has not settled."""
+        return [word for word in self.unclear if word.answer is None]
+
+    @property
+    def questions(self) -> list[OpenQuestion]:
+        """Its open words, each with how to settle it."""
+        words = [w.shown.casefold() for w in self.unclear]
+        return [
+            OpenQuestion(
+                note_id=self.id, word=w.shown, meanings=[m.text for m in w.meanings],
+                settle_with={
+                    "method": "settle_word", "note_id": self.id, "word": w.shown,
+                    # Only where the same word means different things in one note.
+                    **({"place": w.places[0]} if words.count(w.shown.casefold()) > 1 else {}),
+                },
+            )
+            for w in self.open_words
+        ]
+
+    @property
+    def reading(self) -> tuple:
+        """How the note is understood now. It changes when the user settles a word."""
+        return self.content, self.clear_text, tuple(w.answer for w in self.unclear)
+
+    @property
     def search_text(self) -> str:
         """What a note is found and compared by: its clear version, if it has one.
+
+        A note with an open word is found by everything the word could mean.
 
         `content` stays the evidence. "I'm saving for a new one" means something
         else each time it is said.
         """
-        return self.clear_text or self.content
+        text = self.clear_text or self.content
+        for word in self.open_words:
+            text += f" ({any_of([m.text for m in word.meanings])})"
+        return text
 
     @classmethod
     def from_row(cls, row: dict) -> "Note":
@@ -130,6 +195,8 @@ class Note(BaseModel):
             data["keywords"] = json.loads(data["keywords"])
         if isinstance(data.get("tags"), str):
             data["tags"] = json.loads(data["tags"])
+        if isinstance(data.get("unclear"), str):
+            data["unclear"] = json.loads(data["unclear"])
         # SQLite stores bools as 0/1
         if "is_buffered" in data:
             data["is_buffered"] = bool(data["is_buffered"])
@@ -168,6 +235,7 @@ class NewNote(BaseModel):
     clear_text: str | None = None
     statement_kind: str | None = None
     card_section: str | None = None
+    unclear: list[UnclearWord] = Field(default_factory=list)
     zvec_id: str | None = None
 
 
@@ -289,10 +357,19 @@ class RetrievalResult(BaseModel):
     passage_corrected_on: str | None = None
     passage_replaced_on: str | None = None
     context_role: str | None = None  # who wrote the words in the note's context quote
+    # Open words that stand in the passage only, from the notes next to this one.
+    passage_unclear: list[OpenQuestion] = Field(default_factory=list)
     # What a Dreamer statement rests on, first what the search found, then the newest.
     evidence: list[Evidence] = Field(default_factory=list)
     # What the user also said against that evidence: {"quote", "on"}.
     said_otherwise: list[dict[str, str]] = Field(default_factory=list)
+
+    @computed_field
+    @property
+    def unclear(self) -> list[OpenQuestion]:
+        """Every open word in what this result shows, with how to settle it."""
+        found = [*self.note.questions, *(q for e in self.evidence for q in e.note.questions)]
+        return found + [q for q in self.passage_unclear if q not in found]
 
 
 class MessageResult(BaseModel):
@@ -311,6 +388,7 @@ class MessageResult(BaseModel):
     changed_on: str | None = None
     is_partly_changed: bool = False  # the excerpt says more than what was changed
     said_on: str | None = None
+    unclear: list[OpenQuestion] = Field(default_factory=list)  # open words in the excerpt
     followed_by: "MessageResult | None" = None
 
 

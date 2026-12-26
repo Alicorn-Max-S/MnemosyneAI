@@ -14,8 +14,9 @@ from mnemosyne.config import (
     EXTRACT_MAX_CHARS,
     SHORT_REPLY_MAX_WORDS,
 )
+from mnemosyne.models import UnclearWord
 from mnemosyne.pipeline.message_index import chunk_spans
-from mnemosyne.utils.clear import clear_problem
+from mnemosyne.utils.clear import A_GUESS, NUMBER_MISSING, clear_problem, content_words, rivals_of
 from mnemosyne.utils.dates import event_problem
 from mnemosyne.utils.quotes import (
     Span,
@@ -27,6 +28,7 @@ from mnemosyne.utils.quotes import (
     widen_quote,
 )
 from mnemosyne.utils.text import head_and_tail, split_sentences, wording
+from mnemosyne.utils.unclear import is_told, places_of, read_unclear
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +84,7 @@ class Excerpt:
     is_confirmation: bool = False
     clear: str | None = None  # the quote with what it points at filled in
     quoted: tuple[tuple[Span, str | None], ...] = ()  # what the model named, and made clear
+    unclear: tuple[UnclearWord, ...] = ()
 
 
 @dataclass
@@ -94,6 +97,16 @@ class Extraction:
     dropped_events: list[str] = field(default_factory=list)  # the reasons
     dropped_as_pasted: int = 0
     dropped_clear: list[str] = field(default_factory=list)  # the reasons
+    contradicted: int = 0  # the model named several meanings and chose one all the same
+
+
+@dataclass(frozen=True)
+class Point:
+    """A word that a model says points at something, and all that it could be."""
+
+    near: str  # the words it stands in
+    word: str
+    names: tuple[str, ...]
 
 
 @dataclass
@@ -102,6 +115,7 @@ class Reply:
 
     notes: dict[int, dict] = field(default_factory=dict)
     pasted: dict[int, dict] = field(default_factory=dict)
+    points: list["Point"] = field(default_factory=list)
 
 
 # ── Pasted text ─────────────────────────────────────────────────────
@@ -301,25 +315,106 @@ def _propose_clear(text: str, excerpt: Excerpt) -> str | None:
             parts[text[start:end]] = clear
     if not any(parts.values()):
         return None
-    return ". ".join((c or quote).strip().rstrip(".") for quote, c in parts.items())
+    # A bare "correct" next to a full sentence says nothing more.
+    return ". ".join(
+        (c or quote).strip().rstrip(".") for quote, c in parts.items() if c or content_words(quote)
+    )
 
 
-def _check_clear(
-    source: Source, excerpt: Excerpt, clear: str | None, dropped: list[str]
-) -> str | None:
-    """Return a proposed clear version, or None if it adds nothing or says more."""
+def _fill_quotes(text: str, excerpt: Excerpt) -> str:
+    """Return a note with only its quotes made clear, and the words around them kept.
+
+    Of "correct, for eleven years now" a model may quote and fill in just "correct".
+    """
+    filled, end = "", excerpt.start
+    for (start, stop), clear in sorted(excerpt.quoted, key=lambda q: (q[0][0], -q[0][1])):
+        if start >= end:
+            filled += text[end:start] + (clear or text[start:stop]).strip().rstrip(".")
+            end = stop
+    return (filled + text[end:excerpt.end]).strip()
+
+
+def read_points(reply: dict) -> list[Point]:
+    """Return the words a reply says point at something, each with what it could be."""
+    raw, found = reply.get("points"), []
+    for entry in raw if isinstance(raw, list) else []:
+        names = entry.get("could_be") if isinstance(entry, dict) else None
+        if isinstance(names, dict) and _text(entry, "word"):
+            fitting = tuple(name for name, fits in names.items() if fits is not False)
+            found.append(Point(_text(entry, "in"), _text(entry, "word"), fitting))
+    return found
+
+
+def _place_points(text: str, points: list[Point]) -> dict[int, tuple[str, ...]]:
+    """Return what each word could be by where it stands in the message.
+
+    A point whose surrounding words are not in the message counts if its word stands
+    there only once.
+    """
+    placed: dict[int, tuple[str, ...]] = {}
+    for point in points:
+        near = find_quotes(text, point.near) or [(0, len(text))]
+        places = [
+            start for a, b in near for start, _ in places_of(text, point.word) if a <= start < b
+        ]
+        if point.near and near == [(0, len(text))] and len(places) != 1:
+            continue
+        for place in places[:1] if len(near) == 1 else places:
+            if place in placed and len(places_of(text[slice(*near[0])], point.word)) > 1:
+                place = next((p for p in places if p not in placed), place)
+            placed.setdefault(place, point.names)
+    return placed
+
+
+def _make_clear(
+    source: Source, excerpt: Excerpt, pasted: list[Span],
+    points: dict[int, tuple[str, ...]], result: Extraction,
+) -> Excerpt:
+    """Give an excerpt its clear version, or the words that could mean several things.
+
+    Never both. Where the model names several meanings and fills one in all the same,
+    it contradicts itself, and the word stays open. So does one that a clear version
+    decided without weighing it, although code sees a rival.
+    """
     text = source.text
     said = text[excerpt.start:excerpt.end]
-    if clear is None or wording(clear) == wording(said):
-        return None
     earlier = [turn.content for turn in source.turns]
-    problem = clear_problem(
-        clear, said, [*earlier, text], before=[*earlier, text[:excerpt.end]]
-    )
-    if problem is not None:
-        dropped.append(problem)
-        return None
-    return clear
+    before = text[:excerpt.end]
+    sources = [
+        (source.message_id, text),
+        *((turn.message_id, turn.content) for turn in reversed(source.turns)),
+        *((source.message_id, text[start:end]) for start, end in pasted),
+    ]
+    clear = _propose_clear(text, excerpt)
+    if clear is not None and wording(clear) == wording(said):
+        clear = None
+    own = {at - excerpt.start: names for at, names in points.items() if excerpt.start <= at < excerpt.end}
+    unclear = [
+        word for word in read_unclear(said, own, sources, excerpt.start)
+        if not is_told(text, excerpt.start + word.places[0], excerpt.end, word.meanings)
+    ]
+    if unclear:
+        result.contradicted += clear is not None
+        return replace(excerpt, unclear=tuple(unclear))
+    if clear is None:
+        return excerpt
+    problem = clear_problem(clear, said, [*earlier, text], before=[*earlier, before])
+    if problem == NUMBER_MISSING:
+        whole = _fill_quotes(text, excerpt)
+        if clear_problem(whole, said, [*earlier, text], before=[*earlier, before]) is None:
+            clear, problem = whole, None
+    if problem is None:
+        return replace(excerpt, clear=clear)
+    result.dropped_clear.append(problem)
+    if problem == A_GUESS:
+        word, names = rivals_of(clear, said, [*earlier, before])
+        places = [start for start, _ in places_of(said, word)]
+        # "Rust then. I'll use it for my game", when only the assistant spoke of Go.
+        named = [name for name in names if content_words(name) <= content_words(before)]
+        # A model that weighed them and left one had a reason that code cannot see.
+        if places and not own.keys() & set(places) and len(named) != 1:
+            unclear = read_unclear(said, {places[0]: tuple(names)}, sources, excerpt.start)
+    return replace(excerpt, unclear=tuple(unclear))
 
 
 def _without(spans: list[Span], pasted: list[Span]) -> list[Span]:
@@ -372,11 +467,9 @@ def build(source: Source, reply: Reply, failed: bool) -> Extraction:
                 quoted=((place, _text(note, "clear").strip() or None),),
                 **_read_context(source, note.get("context"), pasted),
             ))
+    points = _place_points(text, reply.points)
     result.excerpts = [
-        replace(e, clear=_check_clear(
-            source, e, _propose_clear(text, e), result.dropped_clear
-        ))
-        for e in _merge(text, excerpts)
+        _make_clear(source, e, pasted, points, result) for e in _merge(text, excerpts)
     ]
 
     if failed and not missing:

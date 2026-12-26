@@ -10,6 +10,10 @@ import re
 from mnemosyne.utils.quotes import MARKERS, after_retraction, find_quote
 from mnemosyne.utils.text import STRAIGHT_QUOTES
 
+# What clear_problem() says when a pronoun has rivals, which rivals_of() names.
+A_GUESS = "someone or something else could be meant"
+NUMBER_MISSING = "a number is missing"
+
 _WORD = re.compile(r"[\w$€£%]+(?:['.,:/-][\w%]+)*")
 
 # Small words that may be added, and that may go: they carry nothing by themselves.
@@ -29,13 +33,13 @@ _POINTERS = frozenset("""
     yes yeah yep yup yea correct right exactly sure definitely absolutely indeed ok okay
     please oh well anyway lol haha sorry and but also too you your you're
 """.split())
-_ORDINAL = re.compile(
+ORDINAL = re.compile(
     r"\b(?:the )?(?:first|second|third|last|other|former|latter)(?: (?:one|option))?\b"
 )
 # What a pasted text can be called, and how one picks from what was offered.
 _PASTED = frozenset({"article", "text", "message", "post", "email"})
 _CHOOSING = frozenset({"want", "like", "prefer", "would"})
-_CHOICE = re.compile(_ORDINAL.pattern + r"|\b(?:one|ones|both|either|please)\b")
+_CHOICE = re.compile(ORDINAL.pattern + r"|\b(?:one|ones|both|either|please)\b")
 _NUMBERS = frozenset("""
     two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen
     sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty
@@ -62,6 +66,17 @@ def _base(word: str) -> str:
         if word.endswith(ending) and len(word) - len(ending) >= 3:
             return word.removesuffix(ending)
     return word
+
+
+def content_words(text: str) -> set[str]:
+    """Return the words of a text that name something, in their base form."""
+    small = _GRAMMAR | _POINTERS
+    return {_base(word.removesuffix("'s")) for word in _words(text) - small} - set(map(_base, small))
+
+
+def is_pointer(word: str) -> bool:
+    """Whether a word only points at something: "it", "there", "that"."""
+    return word.casefold() in _POINTERS
 
 
 def numbers(text: str) -> set[str]:
@@ -135,7 +150,7 @@ _ITEM = rf"(?:{_THE} (?:[\w'-]+ ){{0,2}})?[\w'-]+"
 _JOINED = re.compile(rf"(?P<some>(?:{_ITEM}, )*{_ITEM}),? (?:and|or) (?P<last>{_ITEM})")
 # Things named for the first time, each in its own sentence or not.
 _NEW_THING = re.compile(r"\ban? ((?:[\w'-]+ )?[\w'-]+)")
-_IT = re.compile(r"\b(?:it|it's|its|that|this)\b")
+_IT = re.compile(r"\b(?:it|it's|its|that|this|there(?!'s| is| are| was| were| will| has| have))\b")
 
 
 def _people(text: str) -> dict[str, str | None]:
@@ -153,8 +168,40 @@ def _people(text: str) -> dict[str, str | None]:
     return found
 
 
-def _is_guess(clear: str, quote: str, sources: list[str]) -> bool:
-    """Whether a pronoun was replaced although someone or something else could be meant."""
+def gender_of(name: str) -> str | None:
+    """Return "woman" or "man" if the last word for a person in a name says so."""
+    roles = [w for w in re.findall(r"\w+", name.casefold()) if w in _WOMEN + _MEN + _ANYONE]
+    if not roles or roles[-1] in _ANYONE:
+        return None
+    return "woman" if roles[-1] in _WOMEN else "man"
+
+
+def _called(text: str) -> dict[str, str]:
+    """Return the people a text names by what they are, each as in "my sister Kay"."""
+    found = {}
+    for match in _PERSON.finditer(text):
+        name = (match["name"] or "").casefold()
+        before = re.search(
+            r"\b(?:my|our|his|her|their|the|a) (?:\w+ )?$", text[:match.start()], re.IGNORECASE
+        )
+        start = before.start() if before else match.start()
+        is_named = name and name not in _NO_NAMES
+        end = match.end() if is_named else match.end("role")
+        found[name if is_named else match["role"].casefold()] = text[start:end]
+    return found
+
+
+def _ends_there(name: str, before: str) -> bool:
+    """Whether a thing's name surely ends where the pattern stopped, and not a word earlier."""
+    return re.search(rf"{re.escape(name)}(?=$|[.,;:!?)]| (?:and|or|in|on|at|for|from|with)\b)", before) is not None
+
+
+def rivals_of(clear: str, quote: str, sources: list[str]) -> tuple[str, list[str]] | None:
+    """Return the pronoun that was replaced although something else could be meant.
+
+    With it come all it could be, or none of them where code cannot tell exactly how
+    they are called: "a tent yesterday" is no name.
+    """
     said_before = " . ".join(sources).translate(STRAIGHT_QUOTES)
     people = _people(said_before)
     plain = [text.translate(STRAIGHT_QUOTES).casefold() for text in (quote, clear)]
@@ -168,24 +215,30 @@ def _is_guess(clear: str, quote: str, sources: list[str]) -> bool:
         possible = [person for person, known in people.items() if known in (gender, None)]
         is_settled = len(certain) == 1 and certain[0] in named
         if len(certain) > 1 or len(possible) > 1 and not is_settled:
-            return True
+            called = _called(said_before)
+            word = pronouns.search(plain[0])[0]
+            return word, [called[p] for p in possible] if set(possible) <= called.keys() else []
         open_pronoun = open_pronoun or not is_settled
     if not open_pronoun:
-        return False
+        return None
     before = said_before.casefold()
     rivals = [
         [*joined["some"].split(", "), joined["last"]] for joined in _JOINED.finditer(before)
     ]
     if len(_IT.findall(plain[1])) < len(_IT.findall(plain[0])):
-        rivals.append(_NEW_THING.findall(before))
+        rivals.append([m[0] for m in _NEW_THING.finditer(before)])
     added = named - _words(quote) - _GRAMMAR
     for names in rivals:
         words = [_words(name) - _GRAMMAR - _POINTERS for name in names]
         shared = set.intersection(*words) if words else set()
         chosen = [bool((w - shared) & added) for w in words if w - shared]
         if any(chosen) and not all(chosen):
-            return True
-    return False
+            word = _IT.search(plain[0])
+            is_sure = word is not None and len({len(name.split()) for name in names}) == 1 and all(
+                _ends_there(name, before) for name in names
+            )
+            return word[0] if word else "", list(names) if is_sure else []
+    return None
 
 
 def clear_problem(
@@ -212,7 +265,7 @@ def clear_problem(
 
     kept = numbers(settled)
     if not kept <= numbers(clear):
-        return "a number is missing"
+        return NUMBER_MISSING
     if (numbers(quote) - kept) & numbers(clear):
         return "a number that was taken back"
 
@@ -227,9 +280,9 @@ def clear_problem(
         return "a condition or doubt was added or lost"
 
     pointless = _GRAMMAR | _POINTERS | _TURNS | _NEGATIONS
-    said = _words(_ORDINAL.sub(" ", settled.translate(STRAIGHT_QUOTES).casefold()))
+    said = _words(ORDINAL.sub(" ", settled.translate(STRAIGHT_QUOTES).casefold()))
     if {w for w in said - pointless if w.removesuffix("'s") not in _words(clear)}:
         return "a word is missing"
-    if _is_guess(clear, quote, sources if before is None else before):
-        return "someone or something else could be meant"
+    if rivals_of(clear, quote, sources if before is None else before):
+        return A_GUESS
     return None

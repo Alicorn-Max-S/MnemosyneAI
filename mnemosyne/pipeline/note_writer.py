@@ -2,15 +2,32 @@
 
 import asyncio
 import logging
+from datetime import UTC, datetime
 
-from mnemosyne.config import NOTE_TYPE_OBSERVATION, TRUST_EXTERNAL
+from mnemosyne.config import (
+    NOTE_TYPE_INFERENCE,
+    NOTE_TYPE_OBSERVATION,
+    PROFILE_LIMIT_SECTIONS,
+    TRUST_EXTERNAL,
+)
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.graph.magma import MAGMAGraph
 from mnemosyne.intelligence.linker import Linker
 from mnemosyne.intelligence.reranker import ColBERTReranker
 from mnemosyne.intelligence.tokens import store_note_tokens
-from mnemosyne.models import Message, NewNote, Note
+from mnemosyne.models import Message, NewNote, Note, UnclearWord
+from mnemosyne.utils.clear import is_pointer
 from mnemosyne.utils.quotes import passage_around
+from mnemosyne.utils.text import any_of, split_sentences
+from mnemosyne.utils.timestamps import to_timestamp
+from mnemosyne.utils.unclear import (
+    bare_word,
+    clean_answer,
+    fill_in,
+    leaves_open,
+    names_rejected,
+    places_of,
+)
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.notes import when_vector_id
 from mnemosyne.vectors.zvec_store import ZvecStore
@@ -105,6 +122,79 @@ class NoteWriter:
             source_message_id=source_message_id, created_at=created_at,
         )
 
+    # ── What a word means ───────────────────────────────────────────
+
+    async def settle(
+        self, peer_id: str, note_id: str, word: str, answer: str,
+        place: int | None = None, by: str = "agent",
+    ) -> Note:
+        """Store what the user says a word of a note means. See MemoryAPI.settle_word().
+
+        The user's words stay as they are. The clear version now says what was meant, and
+        everything that came of another reading is undone. An open limit that named all
+        the meanings ("Either prawns or walnuts ...") stays until the Dreamer has a better
+        one, because it is still true and a missing limit can hurt.
+
+        Raises:
+            ValueError: If the note, the word or the answer cannot be settled, with what to
+                do instead.
+        """
+        async with self._db.transaction():
+            note = await self._db.get_note(note_id)
+            if note is None or note.peer_id != peer_id:
+                raise ValueError(f"There is no memory {note_id!r} of this person")
+            await self._refuse_if_settled_elsewhere(note)
+            entry = _entry_for(note, word, place)
+            answer, is_meaning = clean_answer(entry, answer)
+            if answer == entry.answer:
+                return note
+            settled = entry.model_copy(update={
+                "answer": answer, "settled_by": by,
+                "settled_at": to_timestamp(datetime.now(UTC)),
+            })
+            words = [settled if w is entry else w for w in note.unclear]
+            if entry not in note.unclear:
+                words.append(settled)
+            keep = []
+            if is_meaning:
+                keep = [
+                    s.id for s in await self._db.get_statements_on(note.id)
+                    if s.card_section in PROFILE_LIMIT_SECTIONS and leaves_open(s.content, settled)
+                ][:1]
+            line = "".join(
+                part for a, b in split_sentences(note.context_description or "")
+                if not names_rejected(part := note.context_description[a:b], words)
+            )
+            await self._db.settle_note(
+                note.id, keep,
+                unclear=words, clear_text=fill_in(note.content, words),
+                keywords=[k for k in note.keywords if not names_rejected(k, words)],
+                context_description=line.strip() or None,
+            )
+        note = await self._db.get_note(note_id)
+        await self.index([note])
+        logger.info("Settled a word of note %s", note_id)
+        return await self._db.get_note(note_id) or note
+
+    async def _refuse_if_settled_elsewhere(self, note: Note) -> None:
+        """Say which note to settle instead of one that is outdated or a conclusion.
+
+        Raises:
+            ValueError: If this is such a note.
+        """
+        if note.is_invalidated:
+            instead = (
+                f"; memory {note.invalidated_by!r} replaced it" if note.invalidated_by else ""
+            )
+            raise ValueError(f"Memory {note.id!r} was corrected or withdrawn{instead}")
+        if note.note_type == NOTE_TYPE_INFERENCE:
+            behind = (await self._db.get_evidence([note.id])).get(note.id, [])
+            ids = [e.note.id for e in behind if e.note.unclear] or [e.note.id for e in behind]
+            raise ValueError(
+                f"Memory {note.id!r} is a conclusion. Settle the word in what the user said: "
+                f"{', '.join(ids) or 'nothing is left of it'}"
+            )
+
     async def _check_context(self, peer_id: str, items: list[NewNote]) -> None:
         """Refuse a context quote that is not in the message it names."""
         needed = [item for item in items if item.context_quote is not None]
@@ -148,7 +238,12 @@ class NoteWriter:
         def _run() -> dict[str, list[float]]:
             """Embed and store in one thread."""
             vectors = dict(self._zvec.fetch(list(texts)))
-            missing = [key for key in texts if key not in vectors]
+            # Without a zvec_id a stored vector can be from before a word was settled.
+            unsure = {note.id for note in notes if note.zvec_id is None}
+            unsure |= {when_vector_id(note_id) for note_id in unsure}
+            for key in self._zvec.fetch(list(unsure - texts.keys())):
+                self._zvec.delete(key)
+            missing = [key for key in texts if key not in vectors or key in unsure]
             if missing:
                 embedded = self._embedder.embed_documents([texts[key] for key in missing])
                 new = list(zip(missing, embedded, strict=True))
@@ -183,6 +278,41 @@ class NoteWriter:
                         await self._graph.add_note_entities(note, entities)
         except Exception:
             logger.warning("Entity extraction failed for %d notes", len(notes))
+
+
+def _entry_for(note: Note, word: str, place: int | None) -> UnclearWord:
+    """Return the entry of a word in a note, or a new one for a word nobody flagged.
+
+    "She called again" is not flagged, because nothing that was said tells who. The user
+    can say it all the same.
+
+    Raises:
+        ValueError: If the note has no such word to settle, or several and no `place`.
+    """
+    stem = bare_word(word)
+    found = [w for w in note.unclear if w.word.casefold() == stem]
+    if place is not None:
+        found = [w for w in found if place in w.places]
+    if len(found) == 1:
+        return found[0]
+    if found:
+        each = "; ".join(f"place {w.places[0]}: {any_of([m.text for m in w.meanings])}" for w in found)
+        raise ValueError(f"{word!r} means different things in this memory. Say which place: {each}")
+    known = ", ".join(repr(w.shown) for w in note.unclear)
+    places = [start for start, _ in places_of(note.content, word)]
+    if place is not None:
+        places = [p for p in places if p == place]
+    if not places or not is_pointer(stem):
+        raise ValueError(
+            f"{word!r} is no word of this memory that can be settled"
+            + (f". Its unclear words are: {known}" if known else "")
+        )
+    if note.clear_text is not None and not note.unclear:
+        raise ValueError(
+            f"This memory is already understood as {note.clear_text!r}. If that is wrong, correct it"
+        )
+    first = places[0]
+    return UnclearWord(word=note.content[first:first + len(stem)], places=places)
 
 
 def _with_passage(item: NewNote, message: Message) -> NewNote:

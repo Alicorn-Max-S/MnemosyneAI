@@ -3,7 +3,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -38,6 +38,7 @@ from mnemosyne.models import (
     Replacement,
     Session,
     TaskItem,
+    UnclearWord,
 )
 from mnemosyne.utils.ids import generate_id
 from mnemosyne.utils.order import Place
@@ -69,6 +70,11 @@ def _utcnow(offset_seconds: float = 0.0) -> str:
     """
     moment = datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)
     return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _unclear_json(words: list[UnclearWord]) -> str:
+    """Return the unclear words of a note as they are stored."""
+    return json.dumps([word.model_dump() for word in words], ensure_ascii=False)
 
 
 class SQLiteStore:
@@ -252,6 +258,7 @@ class SQLiteStore:
                 clear_text TEXT,
                 statement_kind TEXT,
                 card_section TEXT,
+                unclear TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 zvec_id TEXT
@@ -713,6 +720,7 @@ class SQLiteStore:
                     "created_at": said_at,
                     "keywords": json.dumps(item.keywords),
                     "tags": json.dumps(item.tags),
+                    "unclear": _unclear_json(item.unclear),
                     "is_buffered": int(item.is_buffered),
                 }
                 # The column names are the field names of NewNote, never input.
@@ -787,6 +795,8 @@ class SQLiteStore:
         for key, value in kwargs.items():
             if key in ("keywords", "tags") and isinstance(value, list):
                 value = json.dumps(value)
+            elif key == "unclear" and isinstance(value, list):
+                value = _unclear_json(value)
             elif key in ("is_buffered", "is_invalidated") and isinstance(value, bool):
                 value = int(value)
             sets.append(f"{key} = ?")
@@ -1587,6 +1597,57 @@ class SQLiteStore:
             await self.retire_dependents(note_ids)
         return await self.get_note(note_id)
 
+    async def settle_note(
+        self, note_id: str, keep: list[str] | tuple[str, ...] = (), **fields: object
+    ) -> Note:
+        """Store another reading of a note, and undo what came of the one before.
+
+        The note leaves the group it was merged with, loses its links and goes back to
+        dedup and the Dreamer, like a new one. What it had replaced holds again. The
+        statements drawn from it are retired, except those in `keep`, which are live
+        afterwards even if they were not before.
+        """
+        async with self.transaction():
+            note = await self.get_note(note_id)
+            await self.retire_dependents([note_id], keep=keep)
+            for statement_id in keep:
+                await self.update_note(statement_id, is_invalidated=False)
+            if note.canonical_note_id is not None:
+                await self._db.execute(
+                    """UPDATE notes SET evidence_count = MAX(evidence_count - 1, 1), is_buffered = 1
+                       WHERE id = ?""",
+                    (note.canonical_note_id,),
+                )
+            await self._db.execute(
+                """UPDATE notes
+                   SET canonical_note_id = NULL, is_buffered = 1, dreamed_at = NULL
+                   WHERE canonical_note_id = ?""",
+                (note_id,),
+            )
+            # A correction replaced something before anybody settled a word of it.
+            kept_type = "supersedes" if note.correction_of and not note.unclear else ""
+            await self._db.execute(
+                """UPDATE notes SET dreamed_at = NULL WHERE id IN (
+                       SELECT COALESCE(old.canonical_note_id, old.id)
+                       FROM links JOIN notes AS old ON old.id = target_note_id
+                       WHERE link_type = 'supersedes' AND source_note_id = ?
+                         AND link_type != ?
+                   )""",
+                (note_id, kept_type),
+            )
+            await self._db.execute(
+                """DELETE FROM links
+                   WHERE (source_note_id = ? OR target_note_id = ?)
+                     AND link_type NOT IN ('derived_from', ?)""",
+                (note_id, note_id, kept_type),
+            )
+            await self._db.execute("DELETE FROM colbert_tokens WHERE note_id = ?", (note_id,))
+            await self._db.execute("DELETE FROM entity_mentions WHERE note_id = ?", (note_id,))
+            return await self.update_note(
+                note_id, canonical_note_id=None, evidence_count=1, is_buffered=True,
+                dreamed_at=None, zvec_id=None, **fields,
+            )
+
     async def _take_over_links(self, note_ids: list[str], new_id: str) -> None:
         """Let a correction replace whatever the corrected notes had replaced.
 
@@ -1873,7 +1934,9 @@ class SQLiteStore:
         )
         return [Note.from_row(dict(r)) for r in await cursor.fetchall()]
 
-    async def retire_dependents(self, note_ids: list[str]) -> list[str]:
+    async def retire_dependents(
+        self, note_ids: list[str], keep: list[str] | tuple[str, ...] = ()
+    ) -> list[str]:
         """Invalidate the inferences that rest on any of the given notes, or beside them.
 
         Beside means on a note of the same message whose passage holds their words: the
@@ -1881,7 +1944,7 @@ class SQLiteStore:
 
         The other notes they rested on go back to the Dreamer, which can then
         conclude again from what is left. So does a note of which a part still
-        holds. Returns the retired inferences.
+        holds. Returns the retired inferences. Those in `keep` stay.
 
         Only inferences are followed: the Dreamer may also put a `derived_from`
         link between two things the user said, and those stand on their own.
@@ -1900,15 +1963,17 @@ class SQLiteStore:
             fallen = list({*note_ids, *(row["id"] for row in await cursor.fetchall())})
             while fallen:
                 placeholders = ", ".join("?" for _ in fallen)
+                kept = ", ".join("?" for _ in keep)
                 cursor = await self._db.execute(
                     f"""UPDATE notes SET is_invalidated = 1, updated_at = ?
-                        WHERE note_type = ? AND is_invalidated = 0 AND id IN (
+                        WHERE note_type = ? AND is_invalidated = 0 AND id NOT IN ({kept})
+                          AND id IN (
                             SELECT source_note_id FROM links
                             WHERE link_type = 'derived_from'
                               AND target_note_id IN ({placeholders})
                         )
                         RETURNING id""",
-                    [_utcnow(), NOTE_TYPE_INFERENCE, *fallen],
+                    [_utcnow(), NOTE_TYPE_INFERENCE, *keep, *fallen],
                 )
                 fallen = [row["id"] for row in await cursor.fetchall()]
                 retired.extend(fallen)
@@ -1934,6 +1999,40 @@ class SQLiteStore:
                 )
                 logger.info("Retired %d inferences with their evidence", len(retired))
         return retired
+
+    # ── Words that could mean several things ─────────────────────
+
+    async def get_unclear_notes(self, message_ids: Collection[str]) -> list[Note]:
+        """Return the live notes from these messages that have an open word."""
+        placeholders = ", ".join("?" for _ in message_ids)
+        cursor = await self._db.execute(
+            f"""SELECT * FROM notes
+                WHERE source_message_id IN ({placeholders}) AND unclear != '[]'
+                  AND is_invalidated = 0""",
+            list(message_ids),
+        )
+        notes = [Note.from_row(dict(r)) for r in await cursor.fetchall()]
+        return [note for note in notes if note.open_words]
+
+    async def get_statements_on(self, note_id: str) -> list[Note]:
+        """Return the statements that rest or rested on a note, newest first.
+
+        Also those that are retired by now, unless the user corrected them or something
+        else they rested on fell away as well.
+        """
+        cursor = await self._db.execute(
+            """SELECT statements.* FROM notes AS statements
+               JOIN links ON links.source_note_id = statements.id
+               WHERE links.link_type = 'derived_from' AND links.target_note_id = ?
+                 AND statements.invalidated_by IS NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM links AS other JOIN notes ON notes.id = other.target_note_id
+                     WHERE other.link_type = 'derived_from'
+                       AND other.source_note_id = statements.id AND notes.is_invalidated = 1)
+               ORDER BY statements.created_at DESC, statements.id DESC""",
+            (note_id,),
+        )
+        return [Note.from_row(dict(r)) for r in await cursor.fetchall()]
 
     # ── Statements and their evidence ────────────────────────────
 

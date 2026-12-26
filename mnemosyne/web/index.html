@@ -53,8 +53,12 @@ select { min-height: 44px; }
 .quote { border-left: 3px solid var(--line); padding-left: 10px; margin-top: 10px; }
 .quote p { font-size: 16px; }
 .quote .meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 0; }
-.quote .meta button { font-size: 14px; border: 0; background: none; color: var(--accent); padding: 8px 0 8px 12px; }
+.quote .meta button { flex: none; font-size: 14px; border: 0; background: none; color: var(--accent); padding: 8px 0 8px 12px; }
 h3 { font-size: 14px; font-weight: 600; color: var(--soft); margin: 18px 0 0; }
+.unclear { margin-top: 12px; }
+.unclear .ask { font-size: 16px; }
+.unclear .meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 0; }
+.unclear .meta button { flex: none; font-size: 14px; border: 0; background: none; color: var(--accent); padding: 8px 0 8px 12px; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .row button { flex: 1 1 auto; }
 details { margin-top: 10px; font-size: 14px; color: var(--soft); }
@@ -236,6 +240,47 @@ function correctionEditor(row, noteId, text, status, done) {
   box.focus();
 }
 
+// Asks what a word like "it" means, or shows the answer, which can be changed. One tap
+// settles it, and `done` gets the memory as it reads now.
+function unclearRows(noteId, content, words, done) {
+  const same = w => words.filter(o => o.word.toLowerCase() === w.word.toLowerCase()).length > 1;
+  return words.map(w => {
+    const word = w.word[0].toLowerCase() + w.word.slice(1);
+    const where = same(w) ? " in “…" + content.slice(w.places[0], w.places[0] + 30).trim() + "…”" : "";
+    const status = el("div", { className: "meta bad", role: "status" });
+    const box = el("div", { className: "unclear" });
+    const ask = () => {
+      const row = el("div", { className: "row" });
+      const settle = async answer => {
+        for (const b of box.querySelectorAll("button")) b.disabled = true;
+        try {
+          done(await call("/settle", { note_id: noteId, word, answer, place: same(w) ? w.places[0] : null }));
+        } catch (e) {
+          status.textContent = e.message;
+          for (const b of box.querySelectorAll("button")) b.disabled = false;
+        }
+      };
+      const other = el("button", { textContent: w.meanings.length ? "Something else" : "Say what it is" });
+      other.onclick = () => {
+        const input = el("input", { type: "text", maxLength: 120, ariaLabel: `What “${word}” means` });
+        const save = el("button", { className: "main", textContent: "Save" });
+        const form = el("form", {}, input, save);
+        form.onsubmit = e => { e.preventDefault(); if (input.value.trim()) settle(input.value.trim()); };
+        other.remove();
+        row.after(form);
+        input.focus();
+      };
+      row.append(...w.meanings.map(m => el("button", { textContent: m.text, onclick: () => settle(m.text) })), other);
+      box.replaceChildren(el("div", { className: "ask", textContent: `What does “${word}”${where} mean?` }), row, status);
+    };
+    if (w.answer === null) ask();
+    else box.append(el("div", { className: "meta" },
+      el("span", { textContent: `You said “${word}”${where} means ${w.answer}.` }),
+      el("button", { textContent: "Change", ariaLabel: `Change what “${word}” means`, onclick: ask })));
+    return box;
+  });
+}
+
 const dayOf = iso => new Date(iso + "T00:00").toLocaleDateString([], { dateStyle: "medium" });
 
 // The user's own words behind a conclusion. Each can be corrected by itself, because
@@ -261,6 +306,9 @@ function evidenceRows({ evidence = [], said_otherwise = [] }, onCorrected) {
       ...(e.meaning ? [el("div", { className: "meta around", textContent: "Meaning: " + e.meaning })] : []),
       ...e.replaced_parts.map(p => el("div", { className: "meta around", textContent: "“" + p.quote + "” was replaced on " + dayOf(p.on) + "." })),
       ...(e.disputed_by ? [el("div", { className: "meta around", textContent: "The assistant disagreed: “" + e.disputed_by + "”" })] : []),
+      ...unclearRows(e.note_id, e.words, e.unclear || [], note => {
+        quote.replaceWith(row({ ...e, meaning: note.clear_text, unclear: note.unclear }));
+      }),
       line, status);
     return quote;
   };
@@ -300,6 +348,9 @@ function noteCard(note, hit) {
       for (const part of card.querySelectorAll(":scope > .row, :scope > details")) part.remove();
     })),
     ...around.map(text => el("div", { className: "meta around", textContent: text })),
+    ...(note.is_invalidated || isConclusion ? [] : unclearRows(note.id, note.content, note.unclear, updated => {
+      card.replaceWith(noteCard(updated, hit));
+    })),
     el("div", { className: "meta", textContent: bits.join(" · ") }));
   if (!hit) return card;
 

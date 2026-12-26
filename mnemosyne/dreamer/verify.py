@@ -38,6 +38,7 @@ from mnemosyne.utils.quotes import (
     widen_quote,
 )
 from mnemosyne.utils.text import wording
+from mnemosyne.utils.unclear import misreads
 
 logger = logging.getLogger(__name__)
 
@@ -189,6 +190,7 @@ class EvidenceChecker:
         if claim.refused:
             return
         problems = []
+        misread: dict[str, str] = {}  # by message, what the statement gets wrong
         evidence: dict[str, Evidence] = {}
         claim.cited = [(_home_of(i, quote, offered), quote) for i, quote in claim.cited]
         fresh = await self._db.get_notes_by_ids([i for i, _ in claim.cited if i in offered])
@@ -196,6 +198,8 @@ class EvidenceChecker:
         for note_id, quote in claim.cited:
             note = fresh.get(note_id)
             problem = _note_problem(note, peer_id)
+            if problem is None and note.reading != offered[note_id].reading:
+                problem = "a note that the user settled meanwhile"
             if problem is None:
                 parts = [p.quote for p in replaced[note_id].parts] if note_id in replaced else []
                 whole = note_id in replaced and replaced[note_id].is_whole
@@ -205,6 +209,8 @@ class EvidenceChecker:
                     problem = "a note that was replaced"
                 elif kept is None:
                     problem = "a quote that is not in the note, too short or replaced"
+                elif problem := misreads(note.content, quote, note.unclear, claim.content):
+                    misread[note.source_message_id or note_id] = problem
             if problem is not None:
                 problems.append(problem)
                 continue
@@ -214,6 +220,10 @@ class EvidenceChecker:
                     disputed_by=await self._disputed(note, claim.disputed_by),
                 )
         claim.evidence = list(evidence.values())
+        # "I kept the bike" does not save "The user's bike is rusty" from the open "it".
+        if misread and all((e.note.source_message_id or e.note.id) in misread for e in claim.evidence):
+            claim.refused = next(iter(misread.values()))
+            return
         if not claim.evidence:
             claim.refused = f"no evidence left: {', '.join(dict.fromkeys(problems)) or 'none cited'}"
             return
@@ -229,7 +239,10 @@ class EvidenceChecker:
         if known is not None:
             have = {e.note.id for e in claim.evidence}
             older = (await self._db.get_evidence([known.id])).get(known.id, [])
-            claim.evidence += [e for e in older if e.note.id not in have]
+            claim.evidence += [
+                e for e in older if e.note.id not in have
+                and not misreads(e.note.content, e.quote, e.note.unclear, claim.content)
+            ]
 
     async def _introduce(self, claim: Claim, peer_id: str) -> None:
         """Add the user's words that say who somebody in the statement is.

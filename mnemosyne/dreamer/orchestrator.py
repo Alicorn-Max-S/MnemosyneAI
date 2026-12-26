@@ -124,8 +124,14 @@ class DreamerOrchestrator:
                 if result.stopped is None:
                     failed |= await self._conclude(peer_id, notes, result)
                 if result.stopped is None:
-                    done = [n.id for n in notes if n.id not in failed]
-                    await self._db.mark_notes_dreamed(done)
+                    async with self._db.transaction():
+                        # One that the user settled meanwhile was read as it was before.
+                        now = await self._db.get_notes_by_ids([n.id for n in notes])
+                        done = [
+                            n.id for n in notes if n.id not in failed
+                            and n.id in now and now[n.id].reading == n.reading
+                        ]
+                        await self._db.mark_notes_dreamed(done)
                     result.notes_dreamed = len(done)
                     result.failed_note_ids = [n.id for n in notes if n.id in failed]
             except GeminiError as exc:

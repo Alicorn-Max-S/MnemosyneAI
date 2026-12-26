@@ -59,6 +59,11 @@ def shorten(text: str, max_chars: int) -> str:
     return HEAD_TAIL_MARK.join(text[a:b] for a, b in head_and_tail(text, max_chars))
 
 
+def any_of(names: list[str]) -> str:
+    """Return names as alternatives: "the car, the van or the bike"."""
+    return " or ".join(filter(None, (", ".join(names[:-1]), names[-1]))) if names else ""
+
+
 def wording(text: str) -> str:
     """Reduce a text to its words, so that two notes can be compared word for word.
 

@@ -2,9 +2,24 @@
 
 from mnemosyne.config import EVIDENCE_SHOWN, NOTE_TYPE_INFERENCE, TRUST_EXTERNAL
 from mnemosyne.db.sqlite_store import SQLiteStore
-from mnemosyne.models import Message, MessageResult, Note, RetrievalResult
+from mnemosyne.models import (
+    Message,
+    MessageResult,
+    Note,
+    OpenQuestion,
+    RetrievalResult,
+    UnclearWord,
+)
 from mnemosyne.utils.dates import local_time
-from mnemosyne.utils.text import wording
+from mnemosyne.utils.text import any_of, wording
+
+# For the system prompt of an agent that reads these lines and can call settle_word.
+UNCLEAR_GUIDANCE = (
+    'A memory marked "unclear" holds a word that could mean more than one thing, and nobody '
+    "knows which. Never choose a meaning yourself, and say that it is open if you mention it. "
+    "Only if your answer depends on it, ask the user which one they mean, in one short "
+    "question, and record their answer with settle_word. Never ask just to tidy up."
+)
 
 
 def _day(note: Note, message: Message | None) -> str:
@@ -51,11 +66,16 @@ async def add_sources(db: SQLiteStore, results: list[RetrievalResult]) -> list[R
     ))
     corrected: dict[str, list[Note]] = {}
     outdated: list[tuple[Note, Note]] = []
+    unclear: dict[str, list[Note]] = {}
     if any(n.passage_start is not None for n in notes):
         for old in await db.get_corrected_notes(notes[0].peer_id):
             if old.source_message_id in messages and old.source_start is not None:
                 corrected.setdefault(old.source_message_id, []).append(old)
         outdated = await _outdated_in(db, notes[0].peer_id, set(messages))
+        for other in await db.get_unclear_notes(
+            {n.source_message_id for n in notes if n.passage_start is not None}
+        ):
+            unclear.setdefault(other.source_message_id, []).append(other)
     replaced_on = await days_of(db, [new for _, new in outdated])
     replacements = await db.get_notes_by_ids(
         [old.invalidated_by for olds in corrected.values() for old in olds]
@@ -65,7 +85,7 @@ async def add_sources(db: SQLiteStore, results: list[RetrievalResult]) -> list[R
     for result in results:
         note, message = result.note, messages.get(result.note.source_message_id)
         context = messages.get(note.context_message_id)
-        fields: dict[str, str | None] = {
+        fields: dict[str, object] = {
             "said_on": _day(note, message), "context_role": context and context.role,
         }
         if message is not None and note.passage_start is not None:
@@ -82,6 +102,16 @@ async def add_sources(db: SQLiteStore, results: list[RetrievalResult]) -> list[R
                 if old.source_message_id == message.id and note.id not in (old.id, new.id)
                 and old.source_start < note.passage_end and note.passage_start < old.source_end
             ), default=None)
+            fields["passage_unclear"] = [
+                question
+                for other in unclear.get(message.id, ()) if other.id != note.id
+                for word, question in zip(other.open_words, other.questions)
+                if any(
+                    note.passage_start <= at < note.passage_end
+                    and not note.source_start <= at < note.source_end
+                    for at in (other.source_start + place for place in word.places)
+                )
+            ]
         complete.append(result.model_copy(update=fields))
     return complete
 
@@ -102,6 +132,8 @@ def describe(result: RetrievalResult) -> dict[str, object]:
         "said_on": result.said_on or _day(note, None),
         "event": _event(note),
         "meaning": note.clear_text,
+        "unclear": [w.model_dump() for w in note.unclear],
+        "passage_unclear": [q.model_dump() for q in result.passage_unclear] if said_more else [],
         "passage": result.passage if said_more else None,
         "passage_corrected_on": result.passage_corrected_on if said_more else None,
         "passage_replaced_on": result.passage_replaced_on if said_more else None,
@@ -116,11 +148,25 @@ def describe(result: RetrievalResult) -> dict[str, object]:
                 "note_id": e.note.id, "words": e.note.content, "meaning": e.note.clear_text,
                 "said_on": e.said_on, "event": _event(e.note), "disputed_by": e.disputed_by,
                 "replaced_parts": e.replaced_parts,
+                "unclear": [w.model_dump() for w in e.note.unclear],
             }
             for e in result.evidence
         ],
         "said_otherwise": result.said_otherwise,
     }
+
+
+def _could_be(questions: list[OpenQuestion]) -> str:
+    """Return what open words could mean: "it" could be the car or the bike."""
+    return "; ".join(f'"{q.word}" could be {any_of(q.meanings)}' for q in questions)
+
+
+def _settled(words: list[UnclearWord]) -> list[str]:
+    """Return what the user said some words mean, and when."""
+    return [
+        f'the user said on {local_time(w.settled_at).date().isoformat()} that "{w.shown}" is {w.answer}'
+        for w in words if w.answer is not None
+    ]
 
 
 def _event(note: Note) -> str | None:
@@ -138,6 +184,7 @@ def note_fields(result: RetrievalResult) -> dict[str, str]:
         "on": parts["said_on"],
         "words": result.note.content,
         "meaning": parts["meaning"],
+        "unclear": _could_be([*result.note.questions, *result.passage_unclear]),
         "when": parts["event"],
         "answering": parts["answering"],
         "about": parts["about"] or parts["about_pasted"],
@@ -150,12 +197,15 @@ def render_note(result: RetrievalResult) -> str:
     """Return a note for a model, dated, with the user's words in quotation marks."""
     note, parts = result.note, describe(result)
     if parts["evidence"]:
-        return _render_statement(note, parts)
+        return _render_statement(result, parts)
     if note.note_type == NOTE_TYPE_INFERENCE:
         return f"{note.content} (concluded on {parts['said_on']})" + _marks(parts)
     line = f'{parts["said_on"]}, {note.trust}: "{note.content}"'
+    if note.open_words:
+        line += f" (unclear: {_could_be(note.questions)})"
     if parts["meaning"]:
         line += f" (meaning: {parts['meaning']})"
+    line += "".join(f" ({said})" for said in _settled(note.unclear))
     if parts["event"]:
         line += f" ({parts['event']})"
     if parts["answering"]:
@@ -166,6 +216,8 @@ def render_note(result: RetrievalResult) -> str:
         line += f' (about text the user pasted: "{parts["about_pasted"]}")'
     if parts["passage"]:
         line += f' (passage: "{parts["passage"]}")'
+        if result.passage_unclear:
+            line += f" (unclear in the passage: {_could_be(result.passage_unclear)})"
     if parts["passage_corrected_on"]:
         line += f" (part of the passage was corrected on {parts['passage_corrected_on']})"
     if parts["passage_replaced_on"]:
@@ -173,13 +225,16 @@ def render_note(result: RetrievalResult) -> str:
     return line + _marks(parts)
 
 
-def _render_statement(note: Note, parts: dict[str, object]) -> str:
+def _render_statement(result: RetrievalResult, parts: dict[str, object]) -> str:
     """Return a statement with the user's words it rests on, and those against it."""
-    line = note.content
-    for evidence in parts["evidence"][:EVIDENCE_SHOWN]:
+    line = result.note.content
+    for item, evidence in zip(result.evidence[:EVIDENCE_SHOWN], parts["evidence"]):
         line += f' (from {evidence["said_on"]}: "{evidence["words"]}"'
+        if item.note.open_words:
+            line += f", unclear: {_could_be(item.note.questions)}"
         if evidence["meaning"]:
             line += f", meaning: {evidence['meaning']}"
+        line += "".join(f", {said}" for said in _settled(item.note.unclear))
         if evidence["event"]:
             line += f", {evidence['event']}"
         for part in evidence["replaced_parts"]:
@@ -213,7 +268,8 @@ def render_message(result: MessageResult, is_follow_up: bool = False) -> str:
     verb = "corrects" if result.change == "corrected" else "replaces"
     for note in result.replaced_by:
         lines.append(f'{_day(note, None)}, {note.trust}, {verb} {part}the message below: "{note.content}"'
-                     + (f" (meaning: {note.clear_text})" if note.clear_text else ""))
+                     + (f" (meaning: {note.clear_text})" if note.clear_text else "")
+                     + (f" (unclear: {_could_be(note.questions)})" if note.open_words else ""))
     day = result.said_on or local_time(result.created_at).date().isoformat()
     kind = ", text the user pasted" if result.trust == TRUST_EXTERNAL else ""
     if is_follow_up:
@@ -221,6 +277,8 @@ def render_message(result: MessageResult, is_follow_up: bool = False) -> str:
     line = f'{day}, message{kind}: "{result.excerpt}"'
     if result.is_excerpt:
         line += " (part of a longer message)"
+    if result.unclear:
+        line += f" (unclear: {_could_be(result.unclear)})"
     if result.change:
         line += f" ({'part of it was ' if part else ''}{result.change} on {result.changed_on})"
     return "\n".join([*lines, line])

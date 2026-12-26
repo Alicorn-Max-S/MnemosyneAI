@@ -410,3 +410,51 @@ async def test_conflicts_without_quotes_are_dropped(old):
     await _upgrade(old)
     assert _query(old, "SELECT id FROM links WHERE link_type = 'contradicts'") == [("l2",)]
     assert _query(old, "SELECT id FROM links WHERE link_type != 'contradicts' ORDER BY id") == others
+
+
+# ── From version 4 ──────────────────────────────────────────────────
+
+_VERSION_4 = Path(__file__).parent / "fixtures" / "version_4.sql"
+
+
+@pytest.fixture
+def four(tmp_path: Path) -> Iterator[Path]:
+    """A version 4 database as commit d9f0147 wrote it."""
+    path = tmp_path / "four.db"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(_VERSION_4.read_text())
+    yield path
+
+
+async def test_version_4_keeps_everything_and_gains_the_unclear_words(four, tmp_path):
+    tables = [name for name, in _query(four, """SELECT name FROM sqlite_master
+        WHERE type = 'table' AND name NOT LIKE '%_fts%' AND name NOT IN ('config')""")]
+    columns = {t: ", ".join(f'"{c}"' for c, in _query(four, f"SELECT name FROM pragma_table_info('{t}')"))
+               for t in tables}
+    before = {t: _query(four, f"SELECT {columns[t]} FROM {t} ORDER BY rowid") for t in tables}
+    assert len(before["notes"]) == 11 and len(before["links"]) >= 2
+
+    store = await _open(four)
+    assert _query(four, _VERSION) == [("5",)] and SCHEMA_VERSION == 5
+    after = {t: _query(four, f"SELECT {columns[t]} FROM {t} ORDER BY rowid") for t in tables}
+    assert after == before  # not one row changed or was queued for a model
+    peer, = await store.list_peers()
+    notes = await store.list_notes(peer.id)
+    assert all(n.unclear == [] for n in notes)
+    assert {"I'm saving for a new roof"} == {n.clear_text for n in notes} - {None}
+    assert len(await store.fts_search_ranked('"roof"', peer.id)) == 2
+    assert [s.content for s in await store.get_statements(peer.id)] == ["The user is allergic to walnuts."]
+    await store.close()
+
+    await (await _open(tmp_path / "new.db")).close()
+    schema = "SELECT name, type FROM sqlite_master"
+    assert set(_query(four, schema)) == set(_query(tmp_path / "new.db", schema))
+    backup = Path(backup_path(str(four), 4))
+    assert _query(backup, _VERSION) == [("4",)]
+
+
+async def test_version_1_also_gains_them(old):
+    count = _query(old, "SELECT COUNT(*) FROM notes")
+    await (await _open(old)).close()
+    assert _query(old, "SELECT COUNT(*) FROM notes") == count
+    assert _query(old, "SELECT DISTINCT unclear FROM notes") == [("[]",)]

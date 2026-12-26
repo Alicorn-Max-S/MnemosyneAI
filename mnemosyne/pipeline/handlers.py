@@ -81,6 +81,10 @@ def _new_note(source: Source, excerpt: Excerpt, labels: dict) -> NewNote:
         fields |= {
             "event_start": event.start, "event_end": event.end, "event_quote": event.quote,
         }
+    # So that a question about either thing finds it, also by its words.
+    fields["keywords"] = list(dict.fromkeys(
+        [*fields["keywords"], *(m.text for word in excerpt.unclear for m in word.meanings)]
+    ))
     return NewNote(
         content=source.text[excerpt.start:excerpt.end],
         source_start=excerpt.start,
@@ -90,6 +94,7 @@ def _new_note(source: Source, excerpt: Excerpt, labels: dict) -> NewNote:
         context_message_id=excerpt.context_message_id,
         context_quote=excerpt.context_quote,
         clear_text=excerpt.clear,
+        unclear=list(excerpt.unclear),
         importance=compute_importance(fields["emotional_weight"]),
         **fields,
     )

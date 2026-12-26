@@ -73,6 +73,15 @@ class FeedbackRequest(BaseModel):
     query: str | None = Field(default=None, min_length=1, max_length=WEB_MAX_TEXT_CHARS)
 
 
+class SettleRequest(BaseModel):
+    """What an unclear word of a memory means."""
+
+    note_id: str
+    word: str = Field(min_length=1, max_length=100)
+    answer: str = Field(min_length=1, max_length=WEB_MAX_TEXT_CHARS)
+    place: int | None = Field(default=None, ge=0)
+
+
 class KeyRequest(BaseModel):
     """A provider's API key to save, or None to remove the saved one."""
 
@@ -111,7 +120,7 @@ def _note_json(note: Note) -> dict:
     return note.model_dump(
         include={
             "id", "content", "clear_text", "correction_of", "keywords", "tags", "provenance", "durability",
-            "q_value", "is_invalidated", "created_at", "statement_kind",
+            "q_value", "is_invalidated", "created_at", "statement_kind", "unclear",
         }
     )
 
@@ -339,7 +348,7 @@ def create_app(
                         "note", "source", "said_on", "passage", "passage_corrected_on",
                         "passage_replaced_on", "context_role", "replaced_by", "replaced_on",
                         "replaced_parts", "conflicts_with", "conflict_days", "evidence",
-                        "said_otherwise",
+                        "said_otherwise", "passage_unclear", "unclear",
                     }),
                     **describe(r),
                 }
@@ -366,6 +375,24 @@ def create_app(
         if isinstance(result, Note):
             return _note_json(result)
         return _note_json(await state.api.get_note(body.note_id))
+
+    @router.post("/settle")
+    async def settle(request: Request, body: SettleRequest) -> dict:
+        """Record what an unclear word means, and return the memory as it reads now."""
+        state = request.app.state
+        await own_note(request, body.note_id)
+        had_statements = await state.api.has_statements_on(body.note_id)
+        try:
+            note = await state.api.settle_word(
+                state.peer_id, body.note_id, body.word, body.answer, body.place,
+                settled_by="user",
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        # They fell, or are a limit that names all the meanings and waits for a better one.
+        if had_statements:
+            state.dreams.start_soon(lambda: state.settings.nightly)
+        return _note_json(note)
 
     async def settings_json(state) -> dict:
         """Describe the settings without the keys themselves."""

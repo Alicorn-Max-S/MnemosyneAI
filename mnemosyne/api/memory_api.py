@@ -526,6 +526,40 @@ class MemoryAPI:
         logger.info("Added note %s for peer %s", note.id, peer_id)
         return note
 
+    async def settle_word(
+        self, peer_id: str, note_id: str, word: str, answer: str,
+        place: int | None = None, settled_by: str = "agent",
+    ) -> Note:
+        """Record what a word in a memory means, once the user has said it.
+
+        For a memory marked "unclear", such as "It's rusty" when "it" could be the car or
+        the bike. **The answer has to come from the user.** Never call this with a guess of
+        your own, however likely it seems: ask, or leave the word open.
+
+        Safe to call twice, and with another answer if the user changes theirs. From then
+        on the memory is found and understood by the answer, and what was concluded from
+        another reading is withdrawn. The user's own words are never changed.
+
+        Args:
+            peer_id: Whose memory it is.
+            note_id: The memory, from `settle_with` in a search result.
+            word: The unclear word, such as "it". A pointing word that nobody marked can
+                be settled too: "she" in "she called again".
+            answer: One of the meanings ("the bike"), or the user's own words if it was
+                none of them ("my old scooter").
+            place: Only if `settle_with` holds one: where the word stands, when the same
+                word means different things in one memory.
+            settled_by: Who passed the answer on: "agent", or "user" for a tap in the app.
+
+        Returns:
+            The memory as it is understood now, in `clear_text`.
+
+        Raises:
+            ValueError: If there is no such memory or word, or the answer names nothing. The
+                message says what to do instead.
+        """
+        return await self._writer.settle(peer_id, note_id, word, answer, place, settled_by)
+
     async def delete_note(self, note_id: str) -> bool:
         """Delete a note and its vectors. Returns whether the note existed.
 
@@ -623,6 +657,11 @@ class MemoryAPI:
     async def count_statements(self, peer_id: str) -> int:
         """Count the live statements that the Dreamer drew about a peer."""
         return len(await self._sqlite.get_statements(peer_id))
+
+    async def has_statements_on(self, note_id: str) -> bool:
+        """Whether a live statement rests on this note."""
+        found = await self._sqlite.get_statements_on(note_id)
+        return any(not s.is_invalidated for s in found)
 
     async def with_evidence(self, notes: list[Note]) -> list[RetrievalResult]:
         """Wrap notes as results, the Dreamer's statements with what they rest on."""

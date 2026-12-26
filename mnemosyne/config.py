@@ -12,7 +12,7 @@ EMBEDDING_QUERY_PREFIX = "search_query: "
 EMBEDDING_DOC_PREFIX = "search_document: "
 
 RRF_K = 60
-SCHEMA_VERSION = 4                    # one step per entry in db/migrations.py
+SCHEMA_VERSION = 5                    # one step per entry in db/migrations.py
 
 PROVENANCE_ORGANIC = "organic"
 PROVENANCE_AGENT_PROMPTED = "agent_prompted"
@@ -151,6 +151,9 @@ EXTRACT_MAX_CHARS = 12_000            # longer messages keep their head and tail
 CONTEXT_TURN_MAX_CHARS = 1_500        # same, for each preceding turn
 QUOTE_RETRIES = 1                     # times the Extractor is told which quote failed
 CONTEXT_QUOTE_MAX_CHARS = 300
+UNCLEAR_WORD_MAX_WORDS = 4            # "it", "the other one"
+UNCLEAR_MEANING_MAX_CHARS = 80
+UNCLEAR_ANSWER_MAX_CHARS = 120
 SHORT_REPLY_MAX_WORDS = 8             # one whose context fails gets the end of the last answer
 PASSAGE_MAX_CHARS = 800
 TIMEZONE_ENV = "MNEMOSYNE_TIMEZONE"   # used when a message carries no timezone

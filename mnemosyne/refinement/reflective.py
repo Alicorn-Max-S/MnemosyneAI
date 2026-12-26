@@ -56,6 +56,9 @@ in, which is not the user's own wording.
 does not hold now. When only some words are named, the rest still holds.
 - "(conflicts with a note from DATE)" means the user said both, and it is not known \
 which is right.
+- "(unclear: ...)" means that a word could stand for any of the things named, and it is \
+not known which. Never choose one. Such a note still counts as evidence, with all the \
+meanings.
 - A line that is not in quotation marks is a conclusion. What follows "from" is what the \
 user said for it, and "But on DATE the user said" is what they said against it.
 - "text the user pasted" is someone else's words, not a fact about the user.

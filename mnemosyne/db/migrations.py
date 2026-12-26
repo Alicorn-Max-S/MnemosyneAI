@@ -450,8 +450,16 @@ async def _to_version_4(db: aiosqlite.Connection) -> None:
     """)
 
 
+# ── Version 5 ───────────────────────────────────────────────────────
+
+async def _to_version_5(db: aiosqlite.Connection) -> None:
+    """Make room for words that could mean several things. Old notes have none."""
+    await db.execute("ALTER TABLE notes ADD COLUMN unclear TEXT NOT NULL DEFAULT '[]'")
+
+
 MIGRATIONS: dict[int, Callable[[aiosqlite.Connection], Awaitable[None]]] = {
     2: _to_version_2,
     3: _to_version_3,
     4: _to_version_4,
+    5: _to_version_5,
 }

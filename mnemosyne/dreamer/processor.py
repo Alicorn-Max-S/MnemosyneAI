@@ -25,6 +25,7 @@ from mnemosyne.dreamer.relations import (
 from mnemosyne.utils.clear import numbers
 from mnemosyne.utils.quotes import find_quote, opens_like_a_correction, says_it_changed
 from mnemosyne.utils.text import wording
+from mnemosyne.utils.unclear import words_in
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,14 @@ def _check(pair: Pair, entry: dict) -> _Verdict:
             logger.info("Dropped a relation: its quote is not in note %s", note.id)
             return separate
         quotes.append(note.content[slice(*span)])
+
+    if (
+        relation == RELATION_SAME and (older.open_words or newer.open_words)
+        or words_in(older.content, quotes[0], older.open_words)
+        or words_in(newer.content, quotes[1], newer.open_words)
+    ):
+        logger.info("Dropped a relation: it hangs on a word that could mean several things")
+        return separate
 
     if (
         relation == RELATION_UPDATE and entry.get("kind") == KIND_SEVERAL
@@ -218,9 +227,11 @@ class DreamerProcessor:
         return counts
 
     async def _still_there(self, pair: Pair) -> bool:
-        """Whether both notes are live. A batch can take hours."""
+        """Whether both notes are live and mean what they did. A batch can take hours."""
         found = await self._db.get_notes_by_ids([pair.older.id, pair.newer.id])
-        return len(found) == 2 and not any(n.is_invalidated for n in found.values())
+        return len(found) == 2 and not any(n.is_invalidated for n in found.values()) and all(
+            found[n.id].reading == n.reading for n in (pair.older, pair.newer)
+        )
 
     async def _apply_update(self, verdict: _Verdict, counts: RelationCounts) -> None:
         """Let the newer note replace what no longer holds of the older one."""

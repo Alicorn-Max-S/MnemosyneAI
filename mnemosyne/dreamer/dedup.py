@@ -69,7 +69,9 @@ class DedupProcessor:
 def _meaning(note: Note) -> Hashable:
     """Return what must be equal for two notes to be a repeat, word for word."""
     words = wording(note.content)
-    if not words:  # without a single word left to compare, a note is only itself
+    # Without a single word left to compare, a note is only itself. So is one with an open
+    # word: "it" can be something else each time.
+    if not words or note.open_words:
         return note.id
     return (
         words, wording(note.clear_text or ""), wording(note.context_quote or ""),
