@@ -147,11 +147,14 @@ def _note_json(note: Note) -> dict:
 
 
 def _statement_json(result: RetrievalResult) -> dict:
-    """Return a note with what it rests on and what speaks against it, if it is a statement."""
+    """Return a note with what is around it, and what it rests on if it is a statement."""
     parts = describe(result)
     return {
         **_note_json(result.note),
-        "evidence": parts["evidence"], "said_otherwise": parts["said_otherwise"],
+        **{name: parts[name] for name in (
+            "evidence", "said_otherwise", "answering", "about", "about_pasted", "passage",
+            "outcome", "title",
+        )},
     }
 
 
@@ -403,7 +406,7 @@ def create_app(
                         "note", "source", "said_on", "passage", "passage_corrected_on",
                         "passage_replaced_on", "context_role", "replaced_by", "replaced_on",
                         "replaced_parts", "conflicts_with", "conflict_days", "evidence",
-                        "said_otherwise", "passage_unclear", "unclear",
+                        "said_otherwise", "passage_unclear", "unclear", "title",
                     }),
                     **describe(r),
                 }

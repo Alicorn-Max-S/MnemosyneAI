@@ -139,6 +139,8 @@ class Note(BaseModel):
     passage_end: int | None = None
     context_message_id: str | None = None
     context_quote: str | None = None
+    outcome_message_id: str | None = None
+    outcome_quote: str | None = None  # what came of a request, in the assistant's words
     trust: str = "user"
     event_start: str | None = None
     event_end: str | None = None
@@ -221,6 +223,8 @@ class NewNote(BaseModel):
     passage_end: int | None = None
     context_message_id: str | None = None
     context_quote: str | None = None
+    outcome_message_id: str | None = None
+    outcome_quote: str | None = None  # what came of a request, in the assistant's words
     context_description: str | None = None
     keywords: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
@@ -359,6 +363,7 @@ class RetrievalResult(BaseModel):
     # Read from the source message; see retrieval/render.py.
     said_on: str | None = None
     passage: str | None = None
+    title: str | None = None         # of its conversation; mostly written by a model
     passage_corrected_on: str | None = None
     passage_replaced_on: str | None = None
     context_role: str | None = None  # who wrote the words in the note's context quote

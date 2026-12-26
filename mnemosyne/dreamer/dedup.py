@@ -76,6 +76,7 @@ def _meaning(note: Note) -> Hashable:
         return note.id
     return (
         words, wording(note.clear_text or ""), wording(note.context_quote or ""),
+        wording(note.outcome_quote or ""),
         note.event_start, note.event_end,
     )
 

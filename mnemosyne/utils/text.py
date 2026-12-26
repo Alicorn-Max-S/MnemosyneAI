@@ -2,7 +2,7 @@
 
 import re
 
-from mnemosyne.config import FORGOTTEN_CHAR, FORGOTTEN_SHOWN
+from mnemosyne.config import FORGOTTEN_CHAR, FORGOTTEN_SHOWN, TITLE_MAX_CHARS
 
 HEAD_TAIL_MARK = "\n[…]\n"
 
@@ -75,6 +75,13 @@ def is_forgotten(text: str) -> bool:
 def shorten(text: str, max_chars: int) -> str:
     """Return a text, or its head and tail if it is too long."""
     return HEAD_TAIL_MARK.join(text[a:b] for a, b in head_and_tail(text, max_chars))
+
+
+def title_line(title: object) -> str | None:
+    """Return a conversation's title on one line and not too long, None if there is none."""
+    if not isinstance(title, str) or not (line := " ".join(title.split())):
+        return None
+    return line if len(line) <= TITLE_MAX_CHARS else line[:TITLE_MAX_CHARS - 1].rstrip() + "…"
 
 
 def any_of(names: list[str]) -> str:

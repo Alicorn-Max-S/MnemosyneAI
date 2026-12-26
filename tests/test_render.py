@@ -1,12 +1,14 @@
 """How notes reach a model and the recall cards: dated, quoted, with what surrounds them."""
 
+import json
 from datetime import UTC, datetime
 
 import pytest
 
+from mnemosyne.config import TITLE_MAX_CHARS
 from mnemosyne.models import MessageResult, NewNote, Note, RetrievalResult
 from mnemosyne.refinement.reflective import _format_reflect_input
-from mnemosyne.retrieval.render import add_sources, describe, render_note
+from mnemosyne.retrieval.render import add_sources, describe, note_fields, render_note
 from mnemosyne.utils.dates import describe_day
 from tests.test_note_writer import _System, system  # noqa: F401
 
@@ -38,6 +40,9 @@ def _result(note: Note | None = None, **fields) -> RetrievalResult:
     ({"clear_text": "I hate the gym on 5th"}, {"passage": "I hate the gym. The one on 5th."},
      '2026-06-10, user: "I hate the gym" (meaning: I hate the gym on 5th)'
      ' (passage: "I hate the gym. The one on 5th.")'),
+    ({"outcome_quote": "**Try the pool.**"}, {"title": "Getting fit"},
+     '2026-06-10, user: "I hate the gym" (the assistant answered: "Try the pool.")'
+     ' (title of the conversation: "Getting fit")'),
     ({"note_type": "inference"}, {}, "I hate the gym (concluded on 2026-06-10)"),
     ({}, {"replaced_on": "2026-07-01"}, '2026-06-10, user: "I hate the gym" (replaced on 2026-07-01)'),
     ({}, {"replaced_parts": [{"quote": "the gym", "on": "2026-07-01"}]},
@@ -66,6 +71,28 @@ async def test_passage_and_day_come_from_the_message(system: _System):  # noqa: 
     assert render_note(shown).endswith(f"(part of the passage was corrected on {new.created_at[:10]})")
     (plain,) = await add_sources(system.store, [_result(new)])
     assert plain.passage is None
+
+
+async def test_the_title_is_one_short_line_and_not_for_the_dreamer(system: _System):  # noqa: F811
+    message_id = (await system.say("I hate the gym")).payload["message_id"]
+    note, = await system.writer.save(system.peer_id, [
+        NewNote(content="I hate the gym", source_start=0, source_end=14),
+    ], source_message_id=message_id)
+    for stored, shown in (
+        ("Getting\n\n  fit", "Getting fit"), ("long " * 60, "…"), ("", None), (7, None), (None, None),
+    ):
+        await system.store.connection.execute(
+            "UPDATE sessions SET metadata = ? WHERE id = ?",
+            (json.dumps({"title": stored}), system.session_id),
+        )
+        (result,) = await add_sources(system.store, [_result(note)])
+        if shown == "…":
+            assert result.title.endswith(shown) and len(result.title) <= TITLE_MAX_CHARS
+        else:
+            assert result.title == shown
+        assert (result.title or "\0") not in json.dumps(note_fields(result), ensure_ascii=False)
+        line = render_note(result)
+        assert line.count("\n") == 0 and ("title of the conversation" in line) == bool(shown)
 
 
 async def test_words_about_the_users_own_turn_answer_nothing(system: _System):  # noqa: F811

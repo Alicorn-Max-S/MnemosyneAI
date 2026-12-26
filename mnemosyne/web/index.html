@@ -404,11 +404,14 @@ function noteCard(note, hit) {
   if (hit) bits.push("found by " + hit.source);
   if (note.is_invalidated) bits.push("corrected");
   const around = note.clear_text ? ["Your words: “" + note.content + "”"] : [];
+  const said = hit || note;
+  if (said.answering) around.push("Answering: “" + said.answering + "”");
+  if (said.about) around.push("About what you said before: “" + said.about + "”");
+  if (said.about_pasted) around.push("About text you pasted: “" + said.about_pasted + "”");
+  if (said.passage) around.push("In full: “" + said.passage + "”");
+  if (said.outcome) around.push("The assistant answered: “" + said.outcome + "”");
+  if (said.title) around.push("From the conversation titled “" + said.title + "”");
   if (hit) {
-    if (hit.answering) around.push("Answering: “" + hit.answering + "”");
-    if (hit.about) around.push("About what you said before: “" + hit.about + "”");
-    if (hit.about_pasted) around.push("About text you pasted: “" + hit.about_pasted + "”");
-    if (hit.passage) around.push("In full: “" + hit.passage + "”");
     if (hit.passage_corrected_on) around.push("Part of that was corrected on " + hit.passage_corrected_on + ".");
     if (hit.passage_replaced_on) around.push("Part of that was replaced on " + hit.passage_replaced_on + ".");
     if (hit.event) around.push("When: " + hit.event);

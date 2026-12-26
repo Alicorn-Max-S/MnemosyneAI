@@ -515,6 +515,16 @@ async def _to_version_8(db: aiosqlite.Connection) -> None:
         await db.execute("ALTER TABLE behavioral_notes ADD COLUMN distilled_at TEXT")
 
 
+# ── Version 9 ───────────────────────────────────────────────────────
+
+async def _to_version_9(db: aiosqlite.Connection) -> None:
+    """Make room for what came of a request, in the words of the assistant's reply."""
+    await execute_script(db, """
+        ALTER TABLE notes ADD COLUMN outcome_message_id TEXT REFERENCES messages(id);
+        ALTER TABLE notes ADD COLUMN outcome_quote TEXT;
+    """)
+
+
 MIGRATIONS: dict[int, Callable[[aiosqlite.Connection], Awaitable[None]]] = {
     2: _to_version_2,
     3: _to_version_3,
@@ -523,4 +533,5 @@ MIGRATIONS: dict[int, Callable[[aiosqlite.Connection], Awaitable[None]]] = {
     6: _to_version_6,
     7: _to_version_7,
     8: _to_version_8,
+    9: _to_version_9,
 }

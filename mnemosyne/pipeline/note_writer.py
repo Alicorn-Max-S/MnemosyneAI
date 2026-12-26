@@ -195,18 +195,22 @@ class NoteWriter:
             )
 
     async def _check_context(self, peer_id: str, items: list[NewNote]) -> None:
-        """Refuse a context quote that is not in the message it names."""
-        needed = [item for item in items if item.context_quote is not None]
-        messages = await self._db.get_messages_by_ids(
-            list({item.context_message_id for item in needed if item.context_message_id})
-        )
-        for item in needed:
-            message = messages.get(item.context_message_id)
-            if (
-                message is None or message.peer_id != peer_id
-                or item.context_quote not in message.content
-            ):
-                raise ValueError("A context quote is not in the message it names")
+        """Refuse a context quote or an outcome that is not in the message it names."""
+        needed = [
+            (message_id, quote) for item in items for message_id, quote in (
+                (item.context_message_id, item.context_quote),
+                (item.outcome_message_id, item.outcome_quote),
+            ) if quote is not None
+        ]
+        messages = await self._db.get_messages_by_ids(list({i for i, _ in needed if i}))
+        for message_id, quote in needed:
+            message = messages.get(message_id)
+            if message is None or message.peer_id != peer_id or quote not in message.content:
+                raise ValueError("A context quote or an outcome is not in the message it names")
+        if any(
+            messages[i.outcome_message_id].role == "user" for i in items if i.outcome_quote is not None
+        ):
+            raise ValueError("An outcome has to be the assistant's words")
 
     async def index(self, notes: list[Note]) -> bool:
         """Do everything that follows storing. Returns whether the vectors are stored.

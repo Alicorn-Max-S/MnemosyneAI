@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import datetime
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
@@ -9,7 +10,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
-from mnemosyne.config import EXTRACT_MAX_CHARS
+from mnemosyne.config import EXTRACT_MAX_CHARS, FORGOTTEN_CHAR, REPLY_MAX_CHARS
 from mnemosyne.pipeline.deriver import Deriver, DeriverAPIError, DeriverParseError, SplitDeriver, VerbatimDeriver
 from mnemosyne.pipeline.extraction import Extraction, Source, Turn
 from tests.fakes import extracted
@@ -76,6 +77,73 @@ async def test_a_long_message_is_shown_in_part_and_matched_in_full(ask):
     assert len(user["content"]) < EXTRACT_MAX_CHARS + 1000
     assert "[…]" in user["content"] and "Joy" not in user["content"]
     assert _texts(source, result) == ["My middle name is Joy", "I like jam"]
+
+
+async def test_title_and_reply_are_hints_around_the_message(ask):
+    source = replace(_source("Find me a kettle"), title="Kettles",
+                     reply=Turn("r", "assistant", f"The Boilo.{FORGOTTEN_CHAR * 9}" + "x" * 9000))
+    _, ((_, user),) = await ask(source, {"notes": []})
+    text = user["content"]
+    assert text.index("<title>Kettles</title>") < text.index("<user_message>") < text.index("<reply>")
+    assert FORGOTTEN_CHAR not in text and len(text) < REPLY_MAX_CHARS + 500
+
+
+# ── What came of a request ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("fields", "outcome", "dropped"), [
+    ({"request": True, "outcome": "I'd take the Boilo at $30."}, "I'd take the Boilo at $30.", 0),
+    ({"request": True, "outcome": "The Boilo is best."}, None, 1),  # not its words
+    ({"request": True, "outcome": "word " * 80}, None, 1),  # too long
+    ({"request": True, "outcome": None}, None, 0),
+    ({"request": False, "outcome": "I'd take the Boilo at $30."}, None, 0),
+])
+async def test_an_outcome_is_the_exact_words_of_the_reply(ask, fields, outcome, dropped):
+    text = "Find me a kettle under $40."
+    reply = Turn("r", "assistant", "Three fit. I'd take the Boilo at $30. " + "word " * 80)
+    result, _ = await ask(
+        replace(_source(text), reply=reply), {"notes": [_quote(1, text, **fields)]}
+    )
+    (note,) = result.excerpts
+    assert (note.outcome_quote, note.outcome_message_id) == (outcome, outcome and "r")
+    assert result.dropped_outcomes == dropped
+
+
+async def test_without_a_reply_there_is_no_outcome(ask):
+    result, _ = await ask(_source("Find me a kettle."), {"notes": [
+        _quote(1, "Find me a kettle.", request=True, outcome="The Boilo.")]})
+    assert result.excerpts[0].outcome_quote is None and result.dropped_outcomes == 1
+
+
+async def test_the_sentences_of_one_request_are_one_note(ask):
+    text = "Find me a desk. It has to fit a small flat. I like tea. I like jam."
+    source = replace(_source(text), reply=Turn("r", "assistant", "Take the Nook."))
+    result, _ = await ask(source, {"notes": [
+        _quote(1, "Find me a desk.", request=True),
+        _quote(2, "It has to fit a small flat.", request=True, alone=False, outcome="Take the Nook."),
+        _quote(3, "I like tea."), _quote(4, "I like jam."),
+    ]})
+    assert _texts(source, result) == [
+        "Find me a desk. It has to fit a small flat.", "I like tea.", "I like jam."]
+    assert result.excerpts[0].outcome_quote == "Take the Nook."
+
+
+# ── What nobody could understand ────────────────────────────────────
+
+
+@pytest.mark.parametrize(("text", "note", "is_kept"), [
+    ("The blue one is much louder than I thought.", {}, False),
+    ("The blue one is much louder than I thought.",
+     {"clear": "The blue kettle is much louder than I thought."}, True),
+    ("The blue one is much louder than I thought.",
+     {"context": {"turn": 1, "quote": "How is the blue kettle?"}}, False),
+    ("half past six", {"context": {"turn": 1, "quote": "How is the blue kettle?"}}, True),
+    ("half past six", {}, False),
+])
+async def test_what_says_nothing_by_itself_needs_help(ask, text, note, is_kept):
+    source = _source(text, ("assistant", "How is the blue kettle?"))
+    result, _ = await ask(source, {"notes": [_quote(1, text, alone=False, **note)]})
+    assert (len(result.excerpts), result.dropped_vague) == ((1, 0) if is_kept else (0, 1))
 
 
 # ── Quotes that fail ────────────────────────────────────────────────

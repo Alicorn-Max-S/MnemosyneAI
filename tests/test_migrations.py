@@ -559,9 +559,27 @@ async def test_version_7_keeps_its_reactions_and_gains_the_mark_for_the_distille
     note = await react(store, peer.id, "Use python3")
     await store.close()
     _execute(path, "ALTER TABLE behavioral_notes DROP COLUMN distilled_at")
+    for column in ("outcome_message_id", "outcome_quote"):
+        _execute(path, f"ALTER TABLE notes DROP COLUMN {column}")
     _execute(path, "UPDATE config SET value = '7' WHERE key = 'schema_version'")
 
     await (await _open(path)).close()
     assert _query(path, _VERSION) == [(str(SCHEMA_VERSION),)]
     assert _query(path, "SELECT id, lesson, distilled_at FROM behavioral_notes") == [
         (note, "Use python3", None)]
+
+
+async def test_version_8_keeps_its_notes_and_gains_the_outcome(tmp_path):
+    path = tmp_path / "eight.db"
+    store = await _open(path)
+    peer = await store.create_peer("me")
+    note = await store.create_note(peer.id, "I like tea")
+    await store.close()
+    for column in ("outcome_message_id", "outcome_quote"):
+        _execute(path, f"ALTER TABLE notes DROP COLUMN {column}")
+    _execute(path, "UPDATE config SET value = '8' WHERE key = 'schema_version'")
+
+    await (await _open(path)).close()
+    assert _query(path, _VERSION) == [(str(SCHEMA_VERSION),)]
+    assert _query(path, "SELECT id, content, outcome_message_id, outcome_quote FROM notes") == [
+        (note.id, "I like tea", None, None)]

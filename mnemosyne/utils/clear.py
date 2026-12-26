@@ -13,6 +13,7 @@ from mnemosyne.utils.text import STRAIGHT_QUOTES
 # What clear_problem() says when a pronoun has rivals, which rivals_of() names.
 A_GUESS = "someone or something else could be meant"
 NUMBER_MISSING = "a number is missing"
+WORD_MISSING = "a word is missing"
 
 _WORD = re.compile(r"[\w$€£%]+(?:['.,:/-][\w%]+)*")
 
@@ -282,7 +283,7 @@ def clear_problem(
     pointless = _GRAMMAR | _POINTERS | _TURNS | _NEGATIONS
     said = _words(ORDINAL.sub(" ", settled.translate(STRAIGHT_QUOTES).casefold()))
     if {w for w in said - pointless if w.removesuffix("'s") not in _words(clear)}:
-        return "a word is missing"
+        return WORD_MISSING
     if rivals_of(clear, quote, sources if before is None else before):
         return A_GUESS
     return None

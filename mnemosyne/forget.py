@@ -379,12 +379,12 @@ class Forgetter:
         tied = await self._notes_where(
             f"""note_type != 'inference' AND (
                     source_message_id IN ({_marks(read_with)})
-                    OR context_message_id IN ({marks})
+                    OR context_message_id IN ({marks}) OR outcome_message_id IN ({marks})
                     OR EXISTS (
                         SELECT 1 FROM json_each(notes.unclear) AS word,
                                       json_each(word.value, '$.meanings') AS meaning
                         WHERE json_extract(meaning.value, '$.message_id') IN ({marks})))""",
-            *read_with, *texts, *texts,
+            *read_with, *texts, *texts, *texts,
         )
         still_said: dict[str | None, set[str]] = {None: set()}
         sessions = {n.session_id for n in tied.values()} | {
@@ -829,6 +829,9 @@ def _without(note: Note, texts: dict[str, str], gone: set[str]) -> dict[str, obj
         not note.context_quote or note.context_quote not in texts[note.context_message_id]
     ):
         fields |= {"context_message_id": None, "context_quote": None}
+    # The reply itself stays, and the report names it. No memory repeats it.
+    if note.outcome_quote and (note.outcome_message_id in texts or _is_gone(note.outcome_quote)):
+        fields |= {"outcome_message_id": None, "outcome_quote": None}
 
     lost: set[str] = set()
     words = []

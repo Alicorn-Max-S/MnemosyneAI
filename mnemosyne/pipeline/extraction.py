@@ -10,6 +10,8 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from mnemosyne.config import (
+    MESSAGE_CHUNK_CHARS,
+    OUTCOME_QUOTE_MAX_CHARS,
     FORGOTTEN_CHAR,
     CONTEXT_QUOTE_MAX_CHARS,
     EXTRACT_MAX_CHARS,
@@ -17,7 +19,14 @@ from mnemosyne.config import (
 )
 from mnemosyne.models import UnclearWord
 from mnemosyne.pipeline.message_index import chunk_spans
-from mnemosyne.utils.clear import A_GUESS, NUMBER_MISSING, clear_problem, content_words, rivals_of
+from mnemosyne.utils.clear import (
+    A_GUESS,
+    NUMBER_MISSING,
+    WORD_MISSING,
+    clear_problem,
+    content_words,
+    rivals_of,
+)
 from mnemosyne.utils.dates import event_problem
 from mnemosyne.utils.quotes import (
     Span,
@@ -57,6 +66,9 @@ class Source:
     sent_at: datetime  # in the sender's timezone
     turns: tuple[Turn, ...] = ()
     message_id: str = ""
+    # Hints, which may come or go without the message meaning anything else.
+    title: str | None = field(default=None, compare=False)
+    reply: Turn | None = field(default=None, compare=False)  # what the assistant answered
 
     @property
     def shown(self) -> list[Span]:
@@ -87,6 +99,10 @@ class Excerpt:
     clear: str | None = None  # the quote with what it points at filled in
     quoted: tuple[tuple[Span, str | None], ...] = ()  # what the model named, and made clear
     unclear: tuple[UnclearWord, ...] = ()
+    outcome_message_id: str | None = None
+    outcome_quote: str | None = None  # what came of a request, in the assistant's words
+    is_request: bool = False  # for something the user is building, buying or setting up
+    is_alone: bool = True  # whether the model says that a stranger knows what it is about
 
 
 @dataclass
@@ -98,6 +114,8 @@ class Extraction:
     fell_back: bool = False  # the whole message was stored as well
     dropped_events: list[str] = field(default_factory=list)  # the reasons
     dropped_as_pasted: int = 0
+    dropped_vague: int = 0  # nobody could tell what they are about
+    dropped_outcomes: int = 0  # not in the reply
     dropped_clear: list[str] = field(default_factory=list)  # the reasons
     contradicted: int = 0  # the model named several meanings and chose one all the same
 
@@ -263,7 +281,8 @@ def _read_context(source: Source, raw: object, pasted: list[Span]) -> dict[str, 
 def _merge(text: str, excerpts: list[Excerpt]) -> list[Excerpt]:
     """Make one excerpt of those that lie in another, or that say the same again.
 
-    So are two with only a space between them, as in "I'm in Rome" and "for work".
+    So are two with only a space between them, as in "I'm in Rome" and "for work", and the
+    sentences of one request, because "it has to fit a small flat" says nothing by itself.
 
     When the merged ones name different dates, none of them can be trusted.
     """
@@ -273,7 +292,10 @@ def _merge(text: str, excerpts: list[Excerpt]) -> list[Excerpt]:
         for group in groups:
             outer = group[0]
             gap = text[outer.end:excerpt.start]
-            if gap and not gap.strip(" ") and text[outer.end - 1] not in ".!?…":
+            if gap and not gap.strip(" ") and text[outer.end - 1] not in ".!?…" or (
+                outer.is_request and excerpt.is_request and outer.end <= excerpt.start
+                and not gap.strip() and excerpt.end - outer.start <= MESSAGE_CHUNK_CHARS
+            ):
                 group[0] = replace(
                     outer, end=excerpt.end,
                     passage=(outer.passage[0], max(outer.passage[1], excerpt.passage[1])),
@@ -293,11 +315,15 @@ def _merge(text: str, excerpts: list[Excerpt]) -> list[Excerpt]:
         events = [e.event for e in group if e.event is not None]
         agreed = len({(e.start, e.end) for e in events}) == 1
         context = next((e for e in group if e.context_quote), group[0])
+        outcome = next((e for e in group if e.outcome_quote), group[0])
         merged.append(replace(
             group[0],
             event=events[0] if agreed else None,
             context_message_id=context.context_message_id,
             context_quote=context.context_quote,
+            outcome_message_id=outcome.outcome_message_id,
+            outcome_quote=outcome.outcome_quote,
+            is_alone=any(e.is_alone for e in group),
             is_confirmation=any(e.is_confirmation for e in group),
             quoted=tuple(part for e in group for part in e.quoted),
         ))
@@ -401,7 +427,7 @@ def _make_clear(
     if clear is None:
         return excerpt
     problem = clear_problem(clear, said, [*earlier, text], before=[*earlier, before])
-    if problem == NUMBER_MISSING:
+    if problem in (NUMBER_MISSING, WORD_MISSING):
         whole = _fill_quotes(text, excerpt)
         if clear_problem(whole, said, [*earlier, text], before=[*earlier, before]) is None:
             clear, problem = whole, None
@@ -442,6 +468,21 @@ def _whole_message(source: Source, pasted: list[Span]) -> list[Excerpt]:
     return pieces
 
 
+def _read_outcome(source: Source, note: dict, result: Extraction) -> dict[str, str]:
+    """Return the words of the reply that say what came of a request, as fields of an Excerpt."""
+    raw = _text(note, "outcome")
+    if not raw.strip() or note.get("request") is not True:
+        return {}
+    span = source.reply and find_quote(source.reply.content, raw)
+    if not span or span[1] - span[0] > OUTCOME_QUOTE_MAX_CHARS:
+        result.dropped_outcomes += 1
+        return {}
+    return {
+        "outcome_message_id": source.reply.message_id,
+        "outcome_quote": source.reply.content[slice(*span)],
+    }
+
+
 def build(source: Source, reply: Reply, failed: bool) -> Extraction:
     """Turn a checked reply into the excerpts to store.
 
@@ -467,12 +508,25 @@ def build(source: Source, reply: Reply, failed: bool) -> Extraction:
                 event=_read_event(text, span, note.get("event"), result.dropped_events),
                 is_confirmation=note.get("is_confirmation") is True,
                 quoted=((place, _text(note, "clear").strip() or None),),
+                is_alone=note.get("alone") is not False,
+                is_request=note.get("request") is True,
                 **_read_context(source, note.get("context"), pasted),
+                **_read_outcome(source, note, result),
             ))
     points = _place_points(text, reply.points)
     result.excerpts = [
         _make_clear(source, e, pasted, points, result) for e in _merge(text, excerpts)
     ]
+
+    # What it points at has to be filled in or open between things that are known. A short
+    # answer says it with what it answers. Otherwise nobody can tell later what it was about.
+    is_answer = len(text.split()) <= SHORT_REPLY_MAX_WORDS
+    kept = [
+        e for e in result.excerpts
+        if e.is_alone or e.clear or e.unclear or is_answer and e.context_quote
+    ]
+    result.dropped_vague = len(result.excerpts) - len(kept)
+    result.excerpts = kept
 
     if failed and not missing:
         known = {wording(text[e.start:e.end]) for e in result.excerpts}
