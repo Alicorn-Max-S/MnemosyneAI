@@ -50,6 +50,11 @@ h2 { font: 600 20px/1.3 Georgia, "Times New Roman", serif; margin: 28px 0 4px; }
 select { min-height: 44px; }
 .meta { font-size: 14px; color: var(--soft); margin-top: 6px; }
 .around { white-space: pre-wrap; }
+.quote { border-left: 3px solid var(--line); padding-left: 10px; margin-top: 10px; }
+.quote p { font-size: 16px; }
+.quote .meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 0; }
+.quote .meta button { font-size: 14px; border: 0; background: none; color: var(--accent); padding: 8px 0 8px 12px; }
+h3 { font-size: 14px; font-weight: 600; color: var(--soft); margin: 18px 0 0; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .row button { flex: 1 1 auto; }
 details { margin-top: 10px; font-size: 14px; color: var(--soft); }
@@ -108,7 +113,14 @@ nav button[aria-current=page] { color: var(--accent); border-top-color: var(--ac
   </section>
 
   <section id="notes" hidden>
-    <h1>Everything stored</h1>
+    <h1>Memories</h1>
+    <div id="card" hidden>
+      <h2>What it always knows about you</h2>
+      <div class="meta">Drawn from your own words, and given to your assistant in every conversation.</div>
+      <div id="card-limits"></div>
+      <details id="card-rest"><summary></summary><div></div></details>
+    </div>
+    <h2>Everything stored</h2>
     <div class="msg" role="status"></div>
     <div class="list"></div>
   </section>
@@ -125,7 +137,7 @@ nav button[aria-current=page] { color: var(--accent); border-top-color: var(--ac
     <div id="jobs"></div>
     <h2>Daily tidy-up</h2>
     <div class="note">
-      <p>Merges duplicates, marks what a newer memory replaced, links related memories, spots contradictions and updates your profile.</p>
+      <p>Merges duplicates, marks what a newer memory replaced, links related memories, spots contradictions, and works out what your words say about you. Every conclusion shows the words it comes from.</p>
       <label class="check"><input type="checkbox" id="nightly"> Run once a day</label>
       <div class="row"><button id="dream">Run it now</button></div>
       <div class="meta" id="dream-status" role="status"></div>
@@ -203,9 +215,66 @@ const SCORE_LABELS = {
   q_value_boost: "Learned from feedback", agent_topic_penalty: "Agent-topic penalty",
 };
 
+// Opens a box below `row` to correct one memory. `text` is what is in it at first.
+function correctionEditor(row, noteId, text, status, done) {
+  const box = el("textarea", { value: text, maxLength: 4000, ariaLabel: "Corrected memory" });
+  const save = el("button", { className: "main", textContent: "Save correction" });
+  save.onclick = async () => {
+    const correction = box.value.trim();
+    if (!correction) return;
+    save.disabled = true;
+    try {
+      await call("/feedback", { note_id: noteId, kind: "correction", correction });
+      status.textContent = "Corrected. The old version is kept but no longer recalled.";
+      editor.remove();
+      done(correction);
+    } catch (e) { status.textContent = e.message; }
+    save.disabled = false;
+  };
+  const editor = el("div", { className: "row" }, box, save);
+  row.after(editor);
+  box.focus();
+}
+
+const dayOf = iso => new Date(iso + "T00:00").toLocaleDateString([], { dateStyle: "medium" });
+
+// The user's own words behind a conclusion. Each can be corrected by itself, because
+// a wrong conclusion and wrong words are two different things.
+function evidenceRows({ evidence = [], said_otherwise = [] }, onCorrected) {
+  const SHOWN = 3;
+  const row = e => {
+    const status = el("div", { className: "meta", role: "status" });
+    const notes = [dayOf(e.said_on)];
+    if (e.event) notes.push(e.event);
+    const fix = el("button", { textContent: "Correct", ariaLabel: "Correct what you said: " + e.words });
+    const line = el("div", { className: "meta" }, el("span", { textContent: notes.join(" · ") }), fix);
+    const words = el("p", { textContent: "“" + e.words + "”" });
+    fix.onclick = () => {
+      fix.remove();
+      correctionEditor(line, e.note_id, e.meaning || e.words, status, text => {
+        words.textContent = text;
+        onCorrected();
+      });
+    };
+    return el("div", { className: "quote" }, words,
+      ...(e.meaning ? [el("div", { className: "meta around", textContent: "Meaning: " + e.meaning })] : []),
+      ...e.replaced_parts.map(p => el("div", { className: "meta around", textContent: "“" + p.quote + "” was replaced on " + dayOf(p.on) + "." })),
+      ...(e.disputed_by ? [el("div", { className: "meta around", textContent: "The assistant disagreed: “" + e.disputed_by + "”" })] : []),
+      line, status);
+  };
+  const more = evidence.slice(SHOWN);
+  return [
+    ...evidence.slice(0, SHOWN).map(row),
+    ...(more.length ? [el("details", {}, el("summary", { textContent: `${more.length} more` }), ...more.map(row))] : []),
+    ...said_otherwise.map(o => el("div", { className: "meta around", textContent: "But on " + dayOf(o.on) + " you said: “" + o.quote + "”" })),
+  ];
+}
+
 function noteCard(note, hit) {
   const when = new Date(note.created_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
-  const bits = [when, note.provenance.replaceAll("_", " "), note.durability];
+  const isConclusion = Boolean(note.statement_kind);
+  const bits = isConclusion ? [when, note.statement_kind]
+    : [when, note.provenance.replaceAll("_", " "), note.durability];
   if (hit) bits.push("found by " + hit.source);
   if (note.is_invalidated) bits.push("corrected");
   const around = note.clear_text ? ["Your words: “" + note.content + "”"] : [];
@@ -223,6 +292,11 @@ function noteCard(note, hit) {
   }
   const card = el("article", { className: "note" + (note.is_invalidated ? " old" : "") },
     el("p", { textContent: note.clear_text || note.content }),
+    ...(isConclusion && !note.is_invalidated ? [el("div", { className: "meta", textContent: "Concluded from what you said:" })] : []),
+    ...(note.is_invalidated ? [] : evidenceRows(hit || note, () => {
+      $("p", card).textContent = "This conclusion was dropped, because you corrected the words behind it.";
+      for (const part of card.querySelectorAll(":scope > .row, :scope > details")) part.remove();
+    })),
     ...around.map(text => el("div", { className: "meta around", textContent: text })),
     el("div", { className: "meta", textContent: bits.join(" · ") }));
   if (!hit) return card;
@@ -253,23 +327,12 @@ function noteCard(note, hit) {
   const not = el("button", { textContent: "Not useful", onclick: () => send({ kind: "thumbs_down", query: hit.query }, learned) });
   const fix = el("button", { textContent: "Correct it" });
   fix.onclick = () => {
-    const box = el("textarea", { value: note.clear_text || note.content, maxLength: 4000, ariaLabel: "Corrected memory" });
-    const save = el("button", { className: "main", textContent: "Save correction" });
-    save.onclick = async () => {
-      if (!box.value.trim()) return;
-      save.disabled = true;
-      if (await send({ kind: "correction", correction: box.value }, () => "Corrected. The old version is kept but no longer recalled.")) {
-        $("p", card).textContent = box.value.trim();
-        for (const old of card.querySelectorAll(".around")) old.remove();
-        editor.remove();
-        row.remove();
-      }
-      save.disabled = false;
-    };
-    const editor = el("div", { className: "row" }, box, save);
-    row.after(editor);
+    correctionEditor(row, note.id, note.clear_text || note.content, status, text => {
+      $("p", card).textContent = text;
+      for (const old of card.querySelectorAll(".around, .quote")) old.remove();
+      row.remove();
+    });
     fix.remove();
-    box.focus();
   };
   row.append(useful, not, fix);
   card.append(el("details", {}, el("summary", { textContent: "Why this ranked here" }), list), row, status);
@@ -392,9 +455,29 @@ onSubmit("recall", async () => {
   }
 });
 
+const SECTIONS = {
+  limits: "Limits", limits_of_others: "Limits of people and pets around you", preferences: "Preferences",
+  identity: "Who you are", professional: "Work and studies", relationships: "People and pets",
+};
+function drawCard({ limit_sections, sections }) {
+  const line = s => {
+    const box = el("article", { className: "note" }, el("p", { textContent: s.content }),
+      ...evidenceRows(s, () => { $("p", box).textContent = "Dropped, because you corrected the words behind it."; }));
+    return box;
+  };
+  const part = name => [el("h3", { textContent: SECTIONS[name] }), ...sections[name].map(line)];
+  const names = Object.keys(sections), rest = names.filter(n => !limit_sections.includes(n));
+  $("#card").hidden = !names.length;
+  $("#card-limits").replaceChildren(...names.filter(n => limit_sections.includes(n)).flatMap(part));
+  $("#card-rest").hidden = !rest.length;
+  $("#card-rest summary").textContent = `${rest.map(n => SECTIONS[n]).join(", ")} (${rest.reduce((n, r) => n + sections[r].length, 0)})`;
+  $("#card-rest div").replaceChildren(...rest.flatMap(part));
+}
+
 async function loadNotes() {
   say("notes", "Loading…");
   try {
+    drawCard(await call("/card"));
     const all = await call("/notes");
     say("notes", all.length ? (all.length === 100 ? "Showing the newest 100." : `${all.length} stored.`) : "Nothing yet. Add your first memory under Remember.");
     $("#notes .list").replaceChildren(...all.map(n => noteCard(n)));
@@ -495,7 +578,7 @@ function dreamText({ running, last }) {
   if (!last.requests_sent && !last.notes_deduped) return `${when}: nothing new to tidy.`;
   const failed = last.requests_failed ? ` ${last.requests_failed} of ${last.requests_sent} model calls failed.` : "";
   const waits = left ? ` ${left} ${left === 1 ? "memory waits" : "memories wait"} for the next run.` : "";
-  return `${when}: duplicates merged ${last.notes_deduped}, replaced by newer ones ${last.superseded || 0}, links ${last.links_created}, patterns ${last.patterns_found}, contradictions ${last.contradictions_found}.${failed}${waits}`;
+  return `${when}: duplicates merged ${last.notes_deduped}, replaced by newer ones ${last.superseded || 0}, links ${last.links_created}, conclusions ${last.statements_found || 0}, contradictions ${last.contradictions_found}.${failed}${waits}`;
 }
 
 function drawDream(dream) {

@@ -5,14 +5,8 @@ import sqlite3
 from dataclasses import dataclass
 
 from mnemosyne.config import (
-    DEFAULT_CONFIDENCE_INFERENCE,
-    DEFAULT_EMOTIONAL_WEIGHT,
-    DURABILITY_CONTEXTUAL,
-    NOTE_TYPE_INFERENCE,
     OFFERED_LINK_TYPES,
-    PROVENANCE_INFERRED,
     RELATION_PAIRS_PER_REQUEST,
-    TRUST_AGENT,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.dreamer.dedup import merge
@@ -28,9 +22,6 @@ from mnemosyne.dreamer.relations import (
     read_relations,
     root_id,
 )
-from mnemosyne.models import NewNote
-from mnemosyne.pipeline.note_writer import NoteWriter
-from mnemosyne.retrieval.scorer import compute_importance
 from mnemosyne.utils.clear import numbers
 from mnemosyne.utils.quotes import find_quote, opens_like_a_correction, says_it_changed
 from mnemosyne.utils.text import wording
@@ -93,7 +84,10 @@ def _check(pair: Pair, entry: dict) -> _Verdict:
         return separate
     if relation == RELATION_UPDATE and (
         not pair.in_order  # nothing tells which of them holds now
-        or (entry.get("kind") == KIND_FIXED and not opens_like_a_correction(newer.content))
+        or (
+            entry.get("kind") == KIND_FIXED and newer.correction_of is None
+            and not opens_like_a_correction(newer.content)
+        )
     ):
         relation = RELATION_CONFLICT
     if relation == RELATION_SAME:
@@ -119,10 +113,9 @@ class DreamerProcessor:
     raised. Return values reflect partial success counts.
     """
 
-    def __init__(self, db: SQLiteStore, note_writer: NoteWriter) -> None:
-        """Initialize with the database and the writer for inferences."""
+    def __init__(self, db: SQLiteStore) -> None:
+        """Initialize with the database."""
         self._db = db
-        self._writer = note_writer
 
     async def process_links(self, results: list[dict]) -> int:
         """Parse link generation results and create links in SQLite.
@@ -174,73 +167,6 @@ class DreamerProcessor:
                     )
 
         logger.info("Processed links: %d created", count)
-        return count
-
-    async def process_patterns(self, results: list[dict], peer_id: str) -> int:
-        """Create inference notes from detected patterns.
-
-        Each pattern becomes a Note with ``note_type="inference"``,
-        ``provenance="inferred"``, ``durability="contextual"``.
-
-        Args:
-            results: Parsed JSON dicts from Gemini, each containing a
-                ``patterns`` list.
-            peer_id: The peer these patterns belong to.
-
-        Returns:
-            Number of inference notes successfully created.
-        """
-        count = 0
-        for result in results:
-            patterns = _items(result, "patterns")
-            for pattern in patterns:
-                try:
-                    content = pattern.get("content")
-                    if not isinstance(content, str) or not content.strip():
-                        continue
-
-                    keywords = [
-                        k for k in pattern.get("keywords") or [] if isinstance(k, str)
-                    ]
-                    supporting_ids = [
-                        i for i in pattern.get("supporting_note_ids") or []
-                        if isinstance(i, str)
-                    ]
-                    occasions = await self._db.count_occasions(supporting_ids)
-
-                    # An inference is never stored without its evidence.
-                    async with self._db.transaction():
-                        note, = await self._writer.store(peer_id, [NewNote(
-                            content=content,
-                            keywords=keywords,
-                            note_type=NOTE_TYPE_INFERENCE,
-                            provenance=PROVENANCE_INFERRED,
-                            trust=TRUST_AGENT,
-                            durability=DURABILITY_CONTEXTUAL,
-                            importance=compute_importance(DEFAULT_EMOTIONAL_WEIGHT, occasions),
-                            confidence=DEFAULT_CONFIDENCE_INFERENCE,
-                            is_buffered=False,
-                        )])
-                        for supporting_id in supporting_ids:
-                            try:
-                                await self._db.create_link(
-                                    source_note_id=note.id,
-                                    target_note_id=supporting_id,
-                                    link_type="derived_from",
-                                )
-                            except sqlite3.IntegrityError:
-                                logger.debug("No derived_from link to %s", supporting_id)
-                    await self._writer.index([note])
-
-                    count += 1
-                except Exception:
-                    logger.warning(
-                        "Failed to process pattern: %s",
-                        str(pattern.get("content"))[:80],
-                        exc_info=True,
-                    )
-
-        logger.info("Processed patterns: %d created", count)
         return count
 
     async def process_relations(
@@ -349,25 +275,3 @@ class DreamerProcessor:
             merged = await self._db.get_notes_by_ids(roots)
             joined[root_id(merged[roots[0]])] = first | second
             counts.merged += 1
-
-    async def process_profile(self, result: dict, peer_id: str) -> None:
-        """Update the peer's static profile from Gemini results.
-
-        Args:
-            result: Parsed JSON dict containing profile sections.
-            peer_id: The peer to update.
-        """
-        try:
-            # Handle both {"profile": {...}} and direct section dict
-            profile = result.get("profile", result)
-
-            if not isinstance(profile, dict):
-                logger.warning("Invalid profile format: expected dict, got %s", type(profile))
-                return
-
-            await self._db.update_peer(peer_id, static_profile=profile)
-            logger.info("Updated static profile for peer %s", peer_id)
-        except Exception:
-            logger.warning(
-                "Failed to update profile for peer %s", peer_id, exc_info=True
-            )

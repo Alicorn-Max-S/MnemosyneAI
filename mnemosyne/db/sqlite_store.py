@@ -28,13 +28,13 @@ from mnemosyne.db.migrations import (
     write_version,
 )
 from mnemosyne.models import (
+    Evidence,
     FeedbackEvent,
     Link,
     Message,
     NewNote,
     Note,
     Peer,
-    PeerProfile,
     Replacement,
     Session,
     TaskItem,
@@ -179,8 +179,6 @@ class SQLiteStore:
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 peer_type TEXT NOT NULL DEFAULT 'user',
-                static_profile TEXT,
-                profile_updated_at TEXT,
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 metadata TEXT NOT NULL DEFAULT '{}'
             );
@@ -252,6 +250,8 @@ class SQLiteStore:
                 event_end TEXT,
                 event_quote TEXT,
                 clear_text TEXT,
+                statement_kind TEXT,
+                card_section TEXT,
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 zvec_id TEXT
@@ -281,14 +281,6 @@ class SQLiteStore:
                 started_at TEXT,
                 completed_at TEXT,
                 next_attempt_at TEXT
-            );
-
-            CREATE TABLE IF NOT EXISTS peer_profiles (
-                peer_id TEXT PRIMARY KEY REFERENCES peers(id),
-                sections TEXT NOT NULL DEFAULT '{}',
-                fact_count INTEGER NOT NULL DEFAULT 0,
-                generated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                source_note_ids TEXT NOT NULL DEFAULT '[]'
             );
 
             CREATE TABLE IF NOT EXISTS entity_mentions (
@@ -424,18 +416,15 @@ class SQLiteStore:
         self,
         name: str,
         peer_type: str = "user",
-        static_profile: dict | None = None,
         metadata: dict | None = None,
     ) -> Peer:
         """Create a new peer."""
         peer_id = generate_id()
-        profile_json = json.dumps(static_profile) if static_profile else None
         meta_json = json.dumps(metadata or {})
         async with self.transaction():
             await self._db.execute(
-                """INSERT INTO peers (id, name, peer_type, static_profile, metadata)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (peer_id, name, peer_type, profile_json, meta_json),
+                "INSERT INTO peers (id, name, peer_type, metadata) VALUES (?, ?, ?, ?)",
+                (peer_id, name, peer_type, meta_json),
             )
         return await self.get_peer(peer_id)
 
@@ -457,14 +446,10 @@ class SQLiteStore:
         sets = []
         values = []
         for key, value in kwargs.items():
-            if key in ("static_profile", "metadata") and isinstance(value, dict):
+            if key == "metadata" and isinstance(value, dict):
                 value = json.dumps(value)
             sets.append(f"{key} = ?")
             values.append(value)
-
-        if "static_profile" in kwargs:
-            sets.append("profile_updated_at = ?")
-            values.append(_utcnow())
 
         values.append(peer_id)
         sql = f"UPDATE peers SET {', '.join(sets)} WHERE id = ?"
@@ -622,6 +607,17 @@ class SQLiteStore:
             (message.session_id, role, role, message.id, limit),
         )
         return [Message.from_row(dict(r)) for r in await cursor.fetchall()]
+
+    async def get_reply(self, message: Message) -> Message | None:
+        """Get the assistant's answer to a message, if the next one in its session is one."""
+        cursor = await self._db.execute(
+            """SELECT * FROM messages
+               WHERE session_id = ? AND rowid > (SELECT rowid FROM messages WHERE id = ?)
+               ORDER BY rowid LIMIT 1""",
+            (message.session_id, message.id),
+        )
+        row = await cursor.fetchone()
+        return Message.from_row(dict(row)) if row and row["role"] == "assistant" else None
 
     async def get_next_user_messages(self, message: Message, limit: int) -> list[Message]:
         """Get what the user said next in the same session, oldest first."""
@@ -1341,42 +1337,6 @@ class SQLiteStore:
             results.append((Note.from_row(row_dict), score))
         return results
 
-    # ── Profiles ─────────────────────────────────────────────────
-
-    async def upsert_profile(
-        self,
-        peer_id: str,
-        sections: dict,
-        fact_count: int,
-        source_note_ids: list[str],
-    ) -> PeerProfile:
-        """Insert or replace a peer profile."""
-        now = _utcnow()
-        async with self.transaction():
-            await self._db.execute(
-                """INSERT OR REPLACE INTO peer_profiles
-                   (peer_id, sections, fact_count, generated_at, source_note_ids)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (
-                    peer_id,
-                    json.dumps(sections),
-                    fact_count,
-                    now,
-                    json.dumps(source_note_ids),
-                ),
-            )
-        return await self.get_profile(peer_id)
-
-    async def get_profile(self, peer_id: str) -> PeerProfile | None:
-        """Fetch the profile for a peer."""
-        cursor = await self._db.execute(
-            "SELECT * FROM peer_profiles WHERE peer_id = ?", (peer_id,)
-        )
-        row = await cursor.fetchone()
-        if row is None:
-            return None
-        return PeerProfile.from_row(dict(row))
-
     # ── Entity Mentions ────────────────────────────────────────────
 
     async def add_entity_mention(
@@ -1963,6 +1923,89 @@ class SQLiteStore:
                 logger.info("Retired %d inferences with their evidence", len(retired))
         return retired
 
+    # ── Statements and their evidence ────────────────────────────
+
+    async def get_statements(self, peer_id: str) -> list[Note]:
+        """Return the live statements that the Dreamer drew, newest evidence first."""
+        cursor = await self._db.execute(
+            """SELECT * FROM notes
+               WHERE peer_id = ? AND statement_kind IS NOT NULL AND is_invalidated = 0
+               ORDER BY created_at DESC, id DESC""",
+            (peer_id,),
+        )
+        return [Note.from_row(dict(r)) for r in await cursor.fetchall()]
+
+    async def get_corrected_statements(self, peer_id: str) -> list[tuple[Note, str]]:
+        """Return the statements that the user corrected, each with the time of that."""
+        cursor = await self._db.execute(
+            """SELECT old.*, new.created_at AS corrected_at
+               FROM notes AS old JOIN notes AS new ON new.correction_of = old.id
+               WHERE old.peer_id = ? AND old.statement_kind IS NOT NULL
+               ORDER BY new.created_at""",
+            (peer_id,),
+        )
+        found = []
+        for row in await cursor.fetchall():
+            data = dict(row)
+            corrected_at = data.pop("corrected_at")
+            found.append((Note.from_row(data), corrected_at))
+        return found
+
+    async def get_evidence(self, statement_ids: list[str]) -> dict[str, list[Evidence]]:
+        """Return the live notes behind each statement with their quotes, newest first."""
+        placeholders = ", ".join("?" for _ in statement_ids)
+        cursor = await self._db.execute(
+            f"""SELECT notes.*, links.source_note_id AS statement_id,
+                       links.metadata AS link_metadata
+                FROM links JOIN notes ON notes.id = links.target_note_id
+                WHERE links.link_type = 'derived_from' AND notes.is_invalidated = 0
+                  AND json_extract(links.metadata, '$.quote') IS NOT NULL
+                  AND links.source_note_id IN ({placeholders})
+                ORDER BY notes.created_at DESC, notes.id DESC""",
+            statement_ids,
+        )
+        found: dict[str, list[Evidence]] = {}
+        for row in await cursor.fetchall():
+            data = dict(row)
+            statement_id = data.pop("statement_id")
+            metadata = json.loads(data.pop("link_metadata"))
+            found.setdefault(statement_id, []).append(Evidence(
+                note=Note.from_row(data), quote=metadata["quote"],
+                disputed_by=metadata.get("disputed_by"),
+            ))
+        return found
+
+    async def get_opposing(self, note_ids: list[str]) -> dict[str, list[Note]]:
+        """Return, for each note, those that contradict it while both still hold."""
+        groups = await self.get_groups(note_ids)
+        roots = {i: g[0].canonical_note_id or g[0].id for i, g in groups.items() if g}
+        placeholders = ", ".join("?" for _ in roots)
+        cursor = await self._db.execute(
+            f"""SELECT source_note_id AS a, target_note_id AS b,
+                       COALESCE(one.canonical_note_id, one.id) AS root_a,
+                       COALESCE(two.canonical_note_id, two.id) AS root_b
+                FROM links
+                JOIN notes AS one ON one.id = source_note_id
+                JOIN notes AS two ON two.id = target_note_id
+                WHERE link_type = 'contradicts'
+                  AND one.is_invalidated = 0 AND two.is_invalidated = 0
+                  AND (COALESCE(one.canonical_note_id, one.id) IN ({placeholders})
+                       OR COALESCE(two.canonical_note_id, two.id) IN ({placeholders}))""",
+            [*roots.values(), *roots.values()],
+        )
+        rows = await cursor.fetchall()
+        replaced = await self.get_replacements([row[side] for row in rows for side in "ab"])
+        notes = await self.get_notes_by_ids([row[side] for row in rows for side in "ab"])
+        found: dict[str, list[Note]] = {}
+        for row in rows:
+            if any(row[side] in replaced and replaced[row[side]].is_whole for side in "ab"):
+                continue
+            for mine, other in (("root_a", "b"), ("root_b", "a")):
+                for note_id, root in roots.items():
+                    if root == row[mine]:
+                        found.setdefault(note_id, []).append(notes[row[other]])
+        return found
+
     async def create_feedback_event(
         self,
         peer_id: str,
@@ -2140,17 +2183,3 @@ class SQLiteStore:
         )
         row = await cursor.fetchone()
         return dict(row) if row is not None else None
-
-    async def get_permanent_notes(
-        self, peer_id: str, limit: int = 50
-    ) -> list[Note]:
-        """Get live permanent notes for a peer, sorted by importance DESC."""
-        cursor = await self._db.execute(
-            """SELECT * FROM notes
-               WHERE peer_id = ? AND durability = 'permanent' AND is_invalidated = 0
-               ORDER BY importance DESC, created_at DESC, id DESC
-               LIMIT ?""",
-            (peer_id, limit),
-        )
-        rows = await cursor.fetchall()
-        return [Note.from_row(dict(r)) for r in rows]

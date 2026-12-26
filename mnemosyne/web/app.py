@@ -23,6 +23,7 @@ from mnemosyne.config import (
     LLM_JOB_MODELS,
     LLM_JOB_SCORE,
     LLM_SETTINGS_FILE,
+    PROFILE_LIMIT_SECTIONS,
     TASK_DERIVE,
     WEB_DREAM_FILE,
     WEB_MAX_TEXT_CHARS,
@@ -36,7 +37,7 @@ from mnemosyne.config import (
 from mnemosyne.llm import CHOOSABLE_PROVIDERS, JobChoice, LLMSettings
 from mnemosyne.llm.catalog import check_model, list_models
 from mnemosyne.llm.settings import provider_for_job
-from mnemosyne.models import MessageResult, Note
+from mnemosyne.models import MessageResult, Note, RetrievalResult
 from mnemosyne.pipeline.deriver import DeriverAPIError, DeriverError
 from mnemosyne.pipeline.worker import Pause
 from mnemosyne.retrieval.render import describe
@@ -110,9 +111,18 @@ def _note_json(note: Note) -> dict:
     return note.model_dump(
         include={
             "id", "content", "clear_text", "correction_of", "keywords", "tags", "provenance", "durability",
-            "q_value", "is_invalidated", "created_at",
+            "q_value", "is_invalidated", "created_at", "statement_kind",
         }
     )
+
+
+def _statement_json(result: RetrievalResult) -> dict:
+    """Return a note with what it rests on and what speaks against it, if it is a statement."""
+    parts = describe(result)
+    return {
+        **_note_json(result.note),
+        "evidence": parts["evidence"], "said_otherwise": parts["said_otherwise"],
+    }
 
 
 def _message_json(result: MessageResult) -> dict:
@@ -293,7 +303,20 @@ def create_app(
         """List the newest memories, corrected ones included."""
         state = request.app.state
         found = await state.api.list_notes(state.peer_id, limit=WEB_NOTES_LIMIT)
-        return [_note_json(n) for n in found]
+        return [_statement_json(r) for r in await state.api.with_evidence(found)]
+
+    @router.get("/card")
+    async def card(request: Request) -> dict:
+        """Return the Peer Card: what an agent should always know, by section."""
+        state = request.app.state
+        found = await state.api.get_static_profile(state.peer_id)
+        return {
+            "limit_sections": PROFILE_LIMIT_SECTIONS,
+            "sections": {
+                name: [_statement_json(r) for r in results]
+                for name, results in found.sections.items()
+            },
+        }
 
     @router.post("/recall")
     async def recall(request: Request, body: RecallRequest) -> dict:
@@ -315,7 +338,8 @@ def create_app(
                     "scores": r.model_dump(exclude={
                         "note", "source", "said_on", "passage", "passage_corrected_on",
                         "passage_replaced_on", "context_role", "replaced_by", "replaced_on",
-                        "replaced_parts", "conflicts_with", "conflict_days",
+                        "replaced_parts", "conflicts_with", "conflict_days", "evidence",
+                        "said_otherwise",
                     }),
                     **describe(r),
                 }
@@ -332,10 +356,13 @@ def create_app(
         correction = (body.correction or "").strip()
         if body.kind == FEEDBACK_TYPE_CORRECTION and not correction:
             raise HTTPException(422, "A correction needs its new text")
+        statements = await state.api.count_statements(state.peer_id)
         result = await state.api.record_feedback(
             state.peer_id, state.session_id, [body.note_id], body.kind,
             correction_text=correction or None, query=body.query,
         )
+        if await state.api.count_statements(state.peer_id) < statements:
+            state.dreams.start_soon(lambda: state.settings.nightly)
         if isinstance(result, Note):
             return _note_json(result)
         return _note_json(await state.api.get_note(body.note_id))

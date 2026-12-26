@@ -10,7 +10,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from mnemosyne.api.memory_api import MemoryAPI
-from mnemosyne.config import WEB_DREAM_CHECK_SECONDS, WEB_DREAM_INTERVAL_HOURS
+from mnemosyne.config import (
+    WEB_DREAM_AFTER_CORRECTION_SECONDS,
+    WEB_DREAM_CHECK_SECONDS,
+    WEB_DREAM_INTERVAL_HOURS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +28,7 @@ class DreamRunner:
         self._peer_id = peer_id
         self._state_file = state_file
         self._task: asyncio.Task | None = None
+        self._soon: asyncio.Task | None = None  # waits to start a run
         self.last: dict | None = (
             json.loads(state_file.read_text()) if state_file.exists() else None
         )
@@ -39,6 +44,24 @@ class DreamRunner:
             return False
         self._task = asyncio.create_task(self._run())
         return True
+
+    def start_soon(self, enabled: Callable[[], bool]) -> None:
+        """Start a run a few minutes after the last call, if it is still wanted then.
+
+        A correction can take a limit off the Peer Card that part of its evidence still
+        shows. The next daily run could be a day away.
+        """
+        async def _wait() -> None:
+            """Let a burst of corrections and a run under way end first."""
+            await asyncio.sleep(WEB_DREAM_AFTER_CORRECTION_SECONDS)
+            if self.running:
+                await asyncio.wait([self._task])
+            if enabled() and self._api.can_dream:
+                self.start()
+
+        if self._soon is not None:
+            self._soon.cancel()
+        self._soon = asyncio.create_task(_wait())
 
     def is_due(self) -> bool:
         """Whether a day has passed since the last run, or there was none."""
@@ -56,6 +79,8 @@ class DreamRunner:
 
     async def stop(self) -> None:
         """Cancel a run. The next one takes up its notes again."""
+        if self._soon is not None:
+            self._soon.cancel()
         if self.running:
             self._task.cancel()
             with suppress(asyncio.CancelledError):

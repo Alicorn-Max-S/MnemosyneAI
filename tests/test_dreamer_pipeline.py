@@ -1,6 +1,6 @@
 """End-to-end integration tests for the Dreamer pipeline.
 
-Buffer notes → dedup → dream → verify links/patterns/profile/entities.
+Buffer notes → dedup → dream → verify links/statements/Peer Card/entities.
 """
 
 import json
@@ -15,6 +15,7 @@ from mnemosyne.graph import create_magma_graph
 from mnemosyne.intelligence.reranker import ColBERTReranker
 from mnemosyne.pipeline import create_worker, ingest_message
 from mnemosyne.pipeline.deriver import Deriver
+from mnemosyne.retrieval.peer_card import build_peer_card
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.zvec_store import ZvecStore
 
@@ -155,7 +156,7 @@ class TestDreamerPipeline:
         entity_names = [e["entity_name"] if isinstance(e, dict) else e[0] for e in entities]
         assert len(entity_names) > 0  # at least some entities found
 
-        # Set up mock Gemini to return link + pattern + contradiction + profile results
+        # Set up mock Gemini to return a link and a statement
         note_a = notes[0]
         note_b = notes[1]
         gemini_results = [
@@ -170,32 +171,29 @@ class TestDreamerPipeline:
                     }
                 ]
             },
-            # Pattern result
+            # Statement result. The notes are numbered oldest first.
             {
-                "patterns": [
+                "statements": [
                     {
-                        "content": "User has strong ties to Google",
-                        "keywords": ["google", "work"],
-                        "supporting_note_ids": [note_a.id],
+                        "kind": "fact",
+                        "content": "The user works at Google as a software engineer.",
+                        "about": "user",
+                        "when": "Matters when talking about work.",
+                        "section": "professional",
+                        "keywords": ["job"],
+                        "evidence": [{"n": 1, "quote": "I work at Google"}],
                     }
                 ]
-            },
-            # Profile result
-            {
-                "profile": {
-                    "identity": ["Software engineer", "Dog owner"],
-                    "professional": ["Works at Google"],
-                    "communication_style": ["Direct and technical"],
-                    "relationships": ["Manager: John Smith"],
-                }
             },
         ]
         # The notes are paired first, in a batch of its own.
         separate = {"relations": [{"pair": n, "relation": "separate"} for n in range(1, 16)]}
         batches = []
         mock_gemini.submit_batch.side_effect = lambda requests, name: batches.append(requests)
+        verdict = {"verdicts": [{"n": 1, "about": "user", "meant": True, "over": False,
+                                 "adds": None, "verdict": "supported"}]}
         mock_gemini.get_results = AsyncMock(side_effect=lambda job: (
-            gemini_results if len(batches) == 2 else [separate] * len(batches[0])
+            [[separate] * len(batches[0]), gemini_results, [verdict]][len(batches) - 1]
         ))
 
         # Run dreamer cycle
@@ -205,12 +203,14 @@ class TestDreamerPipeline:
         result = await orch.run_cycle(peer.id)
 
         # Verify dreamer completed
-        assert len(batches) == 2
-        assert result.profile_updated is True
+        assert len(batches) == 3
+        assert (result.links_created, result.statements_found) == (1, 1)
 
-        # Verify profile stored on peer
-        peer_after = await store.get_peer(peer.id)
-        assert peer_after.static_profile is not None
+        # The statement is on the Peer Card, with the user's words behind it
+        card = await build_peer_card(store, peer.id)
+        (line,) = card.sections["professional"]
+        assert line.note.content == "The user works at Google as a software engineer."
+        assert line.evidence[0].note.content == MESSAGES[0]
 
     async def test_colbert_tokens_stored_per_note(
         self, store, embedder, zvec, colbert_reranker, deriver
@@ -288,7 +288,7 @@ class TestDreamerPipeline:
         mock_gemini.get_results.side_effect = [
             [{"relations": [{"pair": 1, "relation": "same", "quote_a": "golden retriever",
                              "quote_b": "golden retriever"}]}],
-            [{"links": []}, {"patterns": []}, {"profile": {}}],
+            [{"links": []}, {"statements": []}],
         ]
 
         # The first cycle merges the two notes, because the model says they are the same

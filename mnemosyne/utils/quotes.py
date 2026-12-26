@@ -167,6 +167,33 @@ def says_it_changed(text: str) -> bool:
     return opens_like_a_correction(text) or _CHANGED.search(plain) is not None
 
 
+# Doubt, and words that are somebody else's: "I think", "my doctor says".
+_UNSURE = re.compile(r"""\b(?:
+    might | maybe | perhaps | probably | possibly | apparently | supposedly | allegedly
+    | unsure | not\ sure | not\ certain | i\ (?:think | guess | suspect | reckon) | according\ to
+    | i(?:'ve)?\ heard | (?:told | tells)\ (?:me | us) | (?:was | were | been)\ told
+    | (?<=\w\ )(?<!\bi\ )(?<!\bnever\ )(?<!\band\ )(?<!\bbut\ )(?:says | said | claims | claimed | insists | reckons | swears | thinks | believes)
+)\b""", re.IGNORECASE | re.VERBOSE)
+# The many ways to pass that on in the third person.
+_PASSES_ON_DOUBT = re.compile(r"""\b(?:
+    might | may | maybe | perhaps | probably | possibly | could | apparently | reportedly
+    | supposedly | allegedly | unsure | uncertain | not\ (?:sure | certain) | seems? | likely
+    | thinks? | thought | believes? | believed | guess(?:es)? | suspect(?:s|ed)? | reckons? | feels
+    | according\ to | heard | told | tells | says? | said | claims? | claimed | insists? | swears?
+    | consider(?:s|ing)? | suggest(?:s|ed)? | advised? | recommend(?:s|ed)? | warned
+)\b""", re.IGNORECASE | re.VERBOSE)
+
+
+def sounds_unsure(text: str) -> bool:
+    """Whether the user doubts what they say, or passes on what somebody else said."""
+    return _UNSURE.search(text.translate(STRAIGHT_QUOTES)) is not None
+
+
+def passes_on_doubt(statement: str) -> bool:
+    """Whether a statement about the user keeps such a doubt, or says whose word it is."""
+    return _PASSES_ON_DOUBT.search(statement.translate(STRAIGHT_QUOTES)) is not None
+
+
 def trim(text: str, start: int, end: int) -> Span:
     """Leave out the whitespace at both ends of a span."""
     while start < end and text[start].isspace():

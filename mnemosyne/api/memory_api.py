@@ -58,6 +58,7 @@ from mnemosyne.models import (
     NewNote,
     Note,
     Peer,
+    PeerCard,
     ReflectiveResult,
     RetrievalResult,
     Session,
@@ -77,8 +78,11 @@ from mnemosyne.refinement import (
     create_router,
 )
 from mnemosyne.retrieval import create_retriever
+from mnemosyne.retrieval.evidence import add_evidence
 from mnemosyne.retrieval.keywords import build_fts_query
 from mnemosyne.retrieval.messages import MessageSearch
+from mnemosyne.retrieval.peer_card import build_peer_card
+from mnemosyne.retrieval.render import unscored
 from mnemosyne.retrieval.scorer import compute_importance
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.notes import search_live_notes, when_vector_id
@@ -608,12 +612,21 @@ class MemoryAPI:
         entities = await self._sqlite.get_entities_for_peer(peer_id)
         return {"entities": entities, "communities": communities}
 
-    async def get_static_profile(self, peer_id: str) -> dict | None:
-        """Return the peer's static profile dict, or None if not generated."""
-        peer = await self._sqlite.get_peer(peer_id)
-        if peer is None:
-            return None
-        return peer.static_profile
+    async def get_static_profile(self, peer_id: str) -> PeerCard:
+        """Return the Peer Card: what an agent should always know about a peer.
+
+        Built from the live statements each time, without a model. render_peer_card()
+        turns it into text for one.
+        """
+        return await build_peer_card(self._sqlite, peer_id)
+
+    async def count_statements(self, peer_id: str) -> int:
+        """Count the live statements that the Dreamer drew about a peer."""
+        return len(await self._sqlite.get_statements(peer_id))
+
+    async def with_evidence(self, notes: list[Note]) -> list[RetrievalResult]:
+        """Wrap notes as results, the Dreamer's statements with what they rest on."""
+        return await add_evidence(self._sqlite, [unscored(n) for n in notes])
 
     # ── Feedback (Phase 6) ─────────────────────────────────────────
 

@@ -1,6 +1,7 @@
 """Tests for Gemini client, Dreamer prompts, and task builder."""
 
 import json
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -8,13 +9,15 @@ from google.genai import types
 
 from mnemosyne.config import (
         DREAMER_LINK_TEMPERATURE,
-    DREAMER_PATTERN_TEMPERATURE,
-    DREAMER_PROFILE_TEMPERATURE,
     DREAMER_RELATION_TEMPERATURE,
+    DREAMER_STATEMENT_TEMPERATURE,
+    DREAMER_VERIFY_TEMPERATURE,
     LINK_NOTES_PER_REQUEST,
     GEMINI_MODEL,
     PROFILE_SECTIONS,
     RELATION_PAIRS_PER_REQUEST,
+    SECTION_LIMITS_OF_OTHERS,
+    STATEMENT_MAX_CHARS,
 )
 from mnemosyne.dreamer.gemini_client import (
     GeminiBatchError,
@@ -23,18 +26,19 @@ from mnemosyne.dreamer.gemini_client import (
 )
 from mnemosyne.dreamer.prompts import (
     LINK_GENERATION_PROMPT,
-    PATTERN_DETECTION_PROMPT,
-    PROFILE_UPDATE_PROMPT,
     RELATION_PROMPT,
+    STATEMENT_PROMPT,
+    VERIFY_PROMPT,
 )
 from mnemosyne.dreamer.relations import Pair
+from mnemosyne.dreamer.statements import Group
 from mnemosyne.dreamer.task_builder import (
     build_link_requests,
-    build_pattern_requests,
-    build_profile_request,
     build_relation_requests,
+    build_statement_requests,
+    build_verify_requests,
 )
-from mnemosyne.models import Link, Note, Session
+from mnemosyne.models import Link, Note
 
 
 # ── Helpers ───────────────────────────────────────────────────────
@@ -63,15 +67,6 @@ def _make_link(source: str = "n1", target: str = "n2",
         target_note_id=target,
         link_type=link_type,
         created_at="2026-01-01T00:00:00.000Z",
-    )
-
-
-def _make_session(session_id: str = "sess_1", peer_id: str = "peer_1") -> Session:
-    """Create a minimal Session for testing."""
-    return Session(
-        id=session_id,
-        peer_id=peer_id,
-        started_at="2026-01-01T00:00:00.000Z",
     )
 
 
@@ -252,39 +247,22 @@ class TestPrompts:
         assert "causal" in LINK_GENERATION_PROMPT
         assert "temporal" in LINK_GENERATION_PROMPT
 
-    def test_pattern_prompt_is_nonempty(self):
-        assert isinstance(PATTERN_DETECTION_PROMPT, str)
-        assert len(PATTERN_DETECTION_PROMPT) > 50
-
-    def test_pattern_prompt_specifies_json_format(self):
-        assert "patterns" in PATTERN_DETECTION_PROMPT
-        assert "content" in PATTERN_DETECTION_PROMPT
-        assert "keywords" in PATTERN_DETECTION_PROMPT
-        assert "supporting_note_ids" in PATTERN_DETECTION_PROMPT
-
     def test_relation_prompt_names_every_answer(self):
         for word in ("same", "update", "conflict", "separate", "quote_a", "quote_b", "still"):
             assert f'"{word}"' in RELATION_PROMPT
 
+    def test_statement_prompts_name_what_code_reads(self):
+        for word in ("kind", "content", "about", "when", "section", "keywords", "evidence",
+                     "disputed_by", "replaces", "supported", "refused",
+                     *(s for s in PROFILE_SECTIONS if s != SECTION_LIMITS_OF_OTHERS)):
+            assert f'"{word}"' in STATEMENT_PROMPT
+        for word in ("about", "meant", "over", "adds", "verdict", "same_as", "keeps", "kind"):
+            assert f'"{word}"' in VERIFY_PROMPT
+        assert str(STATEMENT_MAX_CHARS) in STATEMENT_PROMPT
+
     def test_only_checked_code_creates_replacements_and_conflicts(self):
         assert "contradicts" not in LINK_GENERATION_PROMPT
         assert "supersedes" not in LINK_GENERATION_PROMPT
-
-    def test_profile_prompt_is_nonempty(self):
-        assert isinstance(PROFILE_UPDATE_PROMPT, str)
-        assert len(PROFILE_UPDATE_PROMPT) > 50
-
-    def test_profile_prompt_references_all_sections(self):
-        for section in PROFILE_SECTIONS:
-            assert section in PROFILE_UPDATE_PROMPT
-
-    def test_profile_prompt_mentions_max_facts(self):
-        assert "30" in PROFILE_UPDATE_PROMPT
-
-    def test_profile_prompt_excludes_expertise(self):
-        prompt_lower = PROFILE_UPDATE_PROMPT.lower()
-        assert "skill level" in prompt_lower or "expertise" in prompt_lower
-
 
 # ── Task Builder Tests ────────────────────────────────────────────
 
@@ -330,38 +308,6 @@ class TestBuildLinkRequests:
         assert requests == []
 
 
-class TestBuildPatternRequests:
-    def test_structure(self):
-        notes = [_make_note("n1", session_id="s1")]
-        sessions = [_make_session("s1")]
-        requests = build_pattern_requests(notes, sessions)
-
-        assert len(requests) == 1
-        _assert_request_structure(requests[0], DREAMER_PATTERN_TEMPERATURE)
-
-    def test_groups_by_session(self):
-        notes = [
-            _make_note("n1", session_id="s1"),
-            _make_note("n2", session_id="s1"),
-            _make_note("n3", session_id="s2"),
-        ]
-        sessions = [_make_session("s1"), _make_session("s2")]
-        requests = build_pattern_requests(notes, sessions)
-
-        user_text = requests[0]["contents"][0]["parts"][0]["text"]
-        payload = json.loads(user_text)
-        assert len(payload["sessions"]) == 2
-
-    def test_includes_session_metadata(self):
-        notes = [_make_note("n1", session_id="s1")]
-        sessions = [_make_session("s1")]
-        requests = build_pattern_requests(notes, sessions)
-
-        user_text = requests[0]["contents"][0]["parts"][0]["text"]
-        payload = json.loads(user_text)
-        assert payload["sessions"][0]["started_at"] == "2026-01-01T00:00:00.000Z"
-
-
 class TestBuildRelationRequests:
     @staticmethod
     def _pairs(count: int) -> list[Pair]:
@@ -389,47 +335,26 @@ class TestBuildRelationRequests:
         assert build_relation_requests([]) == []
 
 
-class TestBuildProfileRequest:
+class TestBuildStatementRequests:
     def test_structure(self):
-        notes = [_make_note("n1", importance=0.8)]
-        req = build_profile_request(notes, None)
+        note = _make_note("n1")
+        group = Group({1: note}, {"n1"}, [{"n": 1, "words": "é"}], {"S1": note})
+        plain, again = build_statement_requests(
+            [group, replace(group, refused=[{"content": "x", "why": "y"}])]
+        )
+        assert plain["config"].pop("thinking_config") == {"thinking_level": "minimal"}
+        _assert_request_structure(plain, DREAMER_STATEMENT_TEMPERATURE)
+        shown = json.loads(plain["contents"][0]["parts"][0]["text"])
+        assert shown.pop("today")
+        assert shown == {
+            "notes": [{"n": 1, "words": "é"}], "statements": [{"id": "S1", "content": "Some fact"}],
+        }
+        assert "refused" in json.loads(again["contents"][0]["parts"][0]["text"])
 
-        assert isinstance(req, dict)
-        _assert_request_structure(req, DREAMER_PROFILE_TEMPERATURE)
-
-    def test_is_single_dict(self):
-        notes = [_make_note("n1")]
-        req = build_profile_request(notes, None)
-
-        assert not isinstance(req, list)
-
-    def test_includes_current_profile(self):
-        notes = [_make_note("n1")]
-        profile = {"identity": ["Name: Alice"], "professional": []}
-        req = build_profile_request(notes, profile)
-
-        user_text = req["contents"][0]["parts"][0]["text"]
-        payload = json.loads(user_text)
-        assert "current_profile" in payload
-        assert payload["current_profile"] == profile
-
-    def test_without_current_profile(self):
-        notes = [_make_note("n1")]
-        req = build_profile_request(notes, None)
-
-        user_text = req["contents"][0]["parts"][0]["text"]
-        payload = json.loads(user_text)
-        assert "current_profile" not in payload
-
-    def test_notes_sorted_by_importance(self):
-        notes = [
-            _make_note("n1", importance=0.3),
-            _make_note("n2", importance=0.9),
-            _make_note("n3", importance=0.6),
-        ]
-        req = build_profile_request(notes, None)
-
-        user_text = req["contents"][0]["parts"][0]["text"]
-        payload = json.loads(user_text)
-        importances = [n["importance"] for n in payload["notes"]]
-        assert importances == sorted(importances, reverse=True)
+    def test_the_check_reasons_and_is_numbered_per_request(self):
+        requests = build_verify_requests([{"statement": str(i)} for i in range(11)])
+        assert "thinking_config" not in requests[0]["config"]
+        _assert_request_structure(requests[0], DREAMER_VERIFY_TEMPERATURE)
+        last = json.loads(requests[1]["contents"][0]["parts"][0]["text"])
+        assert last["statements"] == [{"n": 1, "statement": "10"}]
+        assert build_verify_requests([]) == []

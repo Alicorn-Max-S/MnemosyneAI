@@ -12,14 +12,16 @@ from mnemosyne.config import (
     RETRIEVAL_FTS_LIMIT,
     RETRIEVAL_POOL_LIMIT,
     RETRIEVAL_VECTOR_LIMIT,
+    STATEMENT_PATTERN,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.intelligence.tokens import store_note_tokens
-from mnemosyne.models import Note, RetrievalResult
+from mnemosyne.models import Evidence, Note, RetrievalResult
 from mnemosyne.refinement.antisycophancy import (
     apply_epsilon_exploration,
     enforce_topic_diversity,
 )
+from mnemosyne.retrieval.evidence import add_evidence, fold
 from mnemosyne.retrieval.fusion import mmr_dedup, prefer_newer, rrf_fuse
 from mnemosyne.retrieval.keywords import build_fts_query
 from mnemosyne.retrieval.render import add_sources
@@ -112,8 +114,20 @@ class Retriever:
     async def arrange(
         self, results: list[RetrievalResult], limit: int | None = None
     ) -> list[RetrievalResult]:
-        """Place replaced notes after what replaced them, and mark conflicts."""
-        return await arrange(self._db, results, limit)
+        """Place replaced notes after what replaced them, and mark conflicts.
+
+        A note that a statement here rests on is shown with the statement.
+        """
+        return await arrange(self._db, await fold(self._db, results), limit)
+
+    async def _evidence_for(self, notes: list[Note]) -> dict[str, list[Evidence]]:
+        """Return what each fact or rule among the notes rests on. Best-effort."""
+        ids = [n.id for n in notes if n.statement_kind not in (None, STATEMENT_PATTERN)]
+        try:
+            return await self._db.get_evidence(ids) if ids else {}
+        except Exception:
+            logger.warning("Reading the evidence of statements failed")
+            return {}
 
     async def retrieve(
         self,
@@ -249,6 +263,7 @@ class Retriever:
 
         # 9. Composite score
         now = datetime.now(timezone.utc)
+        behind = await self._evidence_for(list(notes_map.values()))
         results: list[RetrievalResult] = []
         base_scores: dict[str, float] = {}  # composite without the Q-value boost
         for nid, note in notes_map.items():
@@ -265,11 +280,16 @@ class Retriever:
             decay = compute_decay_strength(
                 importance, days_since_access, note.access_count, total_memories
             )
-            prov = compute_provenance_weight(
-                note.provenance, is_correction=note.correction_of is not None
+            # A fact or rule is as good as the best the user said for it.
+            sources = [e.note for e in behind.get(nid, ())]
+            prov = max(
+                compute_provenance_weight(
+                    n.provenance, is_correction=n.correction_of is not None
+                )
+                for n in sources or [note]
             )
             fatigue = compute_surfacing_fatigue(note.times_surfaced)
-            inf_disc = compute_inference_discount(note.note_type)
+            inf_disc = 1.0 if sources else compute_inference_discount(note.note_type)
             q_boost = q_boosts.get(nid, 0.0)
             topic_penalty = compute_agent_topic_penalty(nid, flagged_ids)
             composite = compute_composite_score(
@@ -321,6 +341,11 @@ class Retriever:
             for r in results
         ]
         results.sort(key=lambda r: r.score, reverse=True)
+        # A statement and the words behind it share a place, before any place is given up.
+        try:
+            results = await fold(self._db, results)
+        except Exception:
+            logger.warning("Joining statements with their evidence failed")
         results = results[:RETRIEVAL_POOL_LIMIT]
 
         # 12. Compare the results with each other: statements of the same thing
@@ -362,12 +387,14 @@ class Retriever:
 
         # 15. Date them, and read the words around each quote.
         try:
-            results = await add_sources(self._db, results)
+            results = await add_evidence(self._db, await add_sources(self._db, results))
         except Exception:
             logger.warning("Reading passages failed, returning the notes without them")
 
         # 16. Record access
-        returned_ids = [r.note.id for r in results]
+        returned_ids = [r.note.id for r in results] + list({
+            e.note.id for r in results for e in r.evidence if e.was_found
+        })
         if returned_ids:
             await self._db.record_access(returned_ids)
 

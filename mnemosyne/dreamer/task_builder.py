@@ -5,39 +5,45 @@ import logging
 
 from mnemosyne.config import (
     DREAMER_LINK_TEMPERATURE,
-    DREAMER_PATTERN_TEMPERATURE,
-    DREAMER_PROFILE_TEMPERATURE,
     DREAMER_RELATION_TEMPERATURE,
+    DREAMER_STATEMENT_TEMPERATURE,
+    DREAMER_VERIFY_TEMPERATURE,
     LINK_NOTES_PER_REQUEST,
     RELATION_PAIRS_PER_REQUEST,
     THINKING_MINIMAL,
+    VERIFY_CLAIMS_PER_REQUEST,
 )
 from mnemosyne.dreamer.prompts import (
     LINK_GENERATION_PROMPT,
-    PATTERN_DETECTION_PROMPT,
-    PROFILE_UPDATE_PROMPT,
     RELATION_PROMPT,
+    STATEMENT_PROMPT,
+    VERIFY_PROMPT,
 )
 from mnemosyne.dreamer.relations import Pair
-from mnemosyne.models import Link, Note, Session
+from mnemosyne.dreamer.statements import Group
+from mnemosyne.models import Link, Note
+from mnemosyne.utils.dates import today
 
 logger = logging.getLogger(__name__)
 
 
-def _build_request(user_text: str, system_prompt: str, temperature: float) -> dict:
+def _build_request(
+    user_text: str, system_prompt: str, temperature: float, reason: bool = True
+) -> dict:
     """Build a single Gemini batch request dict.
 
     Args:
         user_text: The user message content.
         system_prompt: The system instruction text.
         temperature: Generation temperature.
+        reason: Whether the model should think first. It costs several times as much.
 
     Returns:
         A request dict in the google-genai SDK's inline request format, where
         everything but the contents belongs under ``config``. ChatBatchClient
         accepts the same format.
     """
-    return {
+    request: dict = {
         "contents": [{"parts": [{"text": user_text}], "role": "user"}],
         "config": {
             "system_instruction": {"parts": [{"text": system_prompt}]},
@@ -45,6 +51,9 @@ def _build_request(user_text: str, system_prompt: str, temperature: float) -> di
             "response_mime_type": "application/json",
         },
     }
+    if not reason:
+        request["config"]["thinking_config"] = {"thinking_level": THINKING_MINIMAL}
+    return request
 
 
 def build_link_requests(notes: list[Note], existing_links: list[Link]) -> list[dict]:
@@ -85,48 +94,11 @@ def build_link_requests(notes: list[Note], existing_links: list[Link]) -> list[d
             "notes": batch,
             "existing_links_to_skip": relevant_existing,
         })
-        requests.append(_build_request(user_text, LINK_GENERATION_PROMPT, DREAMER_LINK_TEMPERATURE))
+        requests.append(_build_request(
+            user_text, LINK_GENERATION_PROMPT, DREAMER_LINK_TEMPERATURE, reason=False
+        ))
 
     logger.info("Built %d link generation requests from %d notes", len(requests), len(notes))
-    return requests
-
-
-def build_pattern_requests(notes: list[Note], sessions: list[Session]) -> list[dict]:
-    """Build batch requests for cross-session pattern detection.
-
-    Groups notes by session and includes session metadata for context.
-
-    Args:
-        notes: Notes to analyze for patterns.
-        sessions: Session objects providing metadata.
-
-    Returns:
-        List of request dicts for the batch API.
-    """
-    session_map = {s.id: s for s in sessions}
-
-    groups: dict[str | None, list[dict]] = {}
-    for note in notes:
-        sid = note.session_id
-        if sid not in groups:
-            groups[sid] = []
-        groups[sid].append({"id": note.id, "content": note.search_text})
-
-    session_data: list[dict] = []
-    for sid, note_list in groups.items():
-        session_info: dict = {"session_id": sid, "notes": note_list}
-        if sid and sid in session_map:
-            s = session_map[sid]
-            session_info["started_at"] = s.started_at
-            if s.summary:
-                session_info["summary"] = s.summary
-        session_data.append(session_info)
-
-    user_text = json.dumps({"sessions": session_data})
-    requests = [_build_request(user_text, PATTERN_DETECTION_PROMPT, DREAMER_PATTERN_TEMPERATURE)]
-
-    logger.info("Built %d pattern detection requests from %d notes across %d sessions",
-                len(requests), len(notes), len(session_data))
     return requests
 
 
@@ -148,39 +120,53 @@ def build_relation_requests(pairs: list[Pair]) -> list[dict]:
             {"pair": n, "a": pair.older_text, "b": pair.newer_text}
             for n, pair in enumerate(pairs[i:i + RELATION_PAIRS_PER_REQUEST], start=1)
         ]
-        request = _build_request(
+        requests.append(_build_request(
             json.dumps({"pairs": shown}, ensure_ascii=False),
-            RELATION_PROMPT, DREAMER_RELATION_TEMPERATURE,
-        )
-        request["config"]["thinking_config"] = {"thinking_level": THINKING_MINIMAL}
-        requests.append(request)
+            RELATION_PROMPT, DREAMER_RELATION_TEMPERATURE, reason=False,
+        ))
     logger.info("Built %d relation requests from %d pairs", len(requests), len(pairs))
     return requests
 
 
-def build_profile_request(
-    permanent_notes: list[Note],
-    current_profile: dict | None,
-) -> dict:
-    """Build a single batch request for profile generation/update.
+def build_statement_requests(groups: list[Group]) -> list[dict]:
+    """Build a request per group of notes that asks what they say about the user.
 
-    Args:
-        permanent_notes: All permanent notes for the peer, used as input.
-        current_profile: The current profile dict, or None if no profile exists.
-
-    Returns:
-        A single request dict for the batch API.
+    Reasoning is off: it found the same facts and took three times as long.
     """
-    sorted_notes = sorted(permanent_notes, key=lambda n: n.importance, reverse=True)
-    note_data = [
-        {"id": n.id, "content": n.search_text, "importance": n.importance}
-        for n in sorted_notes
-    ]
+    requests = []
+    for group in groups:
+        payload = {
+            "today": today().isoformat(),
+            "notes": group.shown,
+            "statements": [
+                {"id": label, "content": note.content} for label, note in group.statements.items()
+            ],
+        }
+        if group.refused:
+            payload["refused"] = group.refused
+        requests.append(_build_request(
+            json.dumps(payload, ensure_ascii=False),
+            STATEMENT_PROMPT, DREAMER_STATEMENT_TEMPERATURE, reason=False,
+        ))
+    logger.info("Built %d statement requests", len(requests))
+    return requests
 
-    payload: dict = {"notes": note_data}
-    if current_profile is not None:
-        payload["current_profile"] = current_profile
 
-    user_text = json.dumps(payload)
-    logger.info("Built profile request from %d permanent notes", len(permanent_notes))
-    return _build_request(user_text, PROFILE_UPDATE_PROMPT, DREAMER_PROFILE_TEMPERATURE)
+def build_verify_requests(items: list[dict]) -> list[dict]:
+    """Build requests that ask whether statements follow from their quotes.
+
+    Each holds VERIFY_CLAIMS_PER_REQUEST items, numbered from 1. This one does reason:
+    without it, second-hand and disputed claims passed as facts.
+    """
+    requests = []
+    for i in range(0, len(items), VERIFY_CLAIMS_PER_REQUEST):
+        shown = [
+            {"n": n, **item}
+            for n, item in enumerate(items[i:i + VERIFY_CLAIMS_PER_REQUEST], start=1)
+        ]
+        requests.append(_build_request(
+            json.dumps({"today": today().isoformat(), "statements": shown}, ensure_ascii=False),
+            VERIFY_PROMPT, DREAMER_VERIFY_TEMPERATURE,
+        ))
+    logger.info("Built %d verify requests for %d statements", len(requests), len(items))
+    return requests

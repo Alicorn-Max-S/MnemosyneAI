@@ -1,7 +1,6 @@
-"""Intelligence layer: ColBERT reranking, A-MEM semantic linking, and static profiles."""
+"""Intelligence layer: ColBERT reranking and A-MEM semantic linking."""
 
 from mnemosyne.intelligence.linker import Linker
-from mnemosyne.intelligence.profiler import Profiler
 from mnemosyne.intelligence.reranker import ColBERTReranker
 
 
@@ -15,12 +14,7 @@ def create_reranker() -> ColBERTReranker:
     return ColBERTReranker()
 
 
-def create_profiler(db, deriver) -> Profiler:
-    """Factory to create a Profiler wired to the given stores."""
-    return Profiler(db=db, deriver=deriver)
-
-
 __all__ = [
-    "ColBERTReranker", "Linker", "Profiler",
-    "create_linker", "create_profiler", "create_reranker",
+    "ColBERTReranker", "Linker",
+    "create_linker", "create_reranker",
 ]

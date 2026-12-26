@@ -14,8 +14,6 @@ class Peer(BaseModel):
     id: str
     name: str
     peer_type: str = "user"
-    static_profile: dict | None = None
-    profile_updated_at: str | None = None
     created_at: str
     metadata: dict = Field(default_factory=dict)
 
@@ -23,10 +21,6 @@ class Peer(BaseModel):
     def from_row(cls, row: dict) -> "Peer":
         """Construct from an aiosqlite Row dict."""
         data = dict(row)
-        if isinstance(data.get("static_profile"), str):
-            data["static_profile"] = json.loads(data["static_profile"])
-        elif data.get("static_profile") is None:
-            data["static_profile"] = None
         if isinstance(data.get("metadata"), str):
             data["metadata"] = json.loads(data["metadata"])
         return cls(**data)
@@ -113,6 +107,8 @@ class Note(BaseModel):
     event_end: str | None = None
     event_quote: str | None = None
     clear_text: str | None = None
+    statement_kind: str | None = None  # "fact", "rule" or "pattern" for the Dreamer's own
+    card_section: str | None = None    # its place on the Peer Card, if it has one
     created_at: str
     updated_at: str
     zvec_id: str | None = None
@@ -170,6 +166,8 @@ class NewNote(BaseModel):
     event_end: str | None = None
     event_quote: str | None = None
     clear_text: str | None = None
+    statement_kind: str | None = None
+    card_section: str | None = None
     zvec_id: str | None = None
 
 
@@ -227,26 +225,6 @@ class Replacement:
         return self.ended_by is not None
 
 
-class PeerProfile(BaseModel):
-    """A static profile (Peer Card) generated from permanent notes."""
-
-    peer_id: str
-    sections: dict[str, str]
-    fact_count: int
-    generated_at: str
-    source_note_ids: list[str] = Field(default_factory=list)
-
-    @classmethod
-    def from_row(cls, row: dict) -> "PeerProfile":
-        """Construct from an aiosqlite Row dict."""
-        data = dict(row)
-        if isinstance(data.get("sections"), str):
-            data["sections"] = json.loads(data["sections"])
-        if isinstance(data.get("source_note_ids"), str):
-            data["source_note_ids"] = json.loads(data["source_note_ids"])
-        return cls(**data)
-
-
 class TaskItem(BaseModel):
     """A task in the background processing queue."""
 
@@ -270,6 +248,18 @@ class TaskItem(BaseModel):
         if isinstance(data.get("payload"), str):
             data["payload"] = json.loads(data["payload"])
         return cls(**data)
+
+
+class Evidence(BaseModel):
+    """A note that a Dreamer statement rests on, with the words that show it."""
+
+    note: Note
+    quote: str                        # exact words from note.content
+    disputed_by: str | None = None    # the assistant's words against it
+    # Set by retrieval/evidence.py.
+    was_found: bool = False           # the search found the note itself, too
+    said_on: str | None = None
+    replaced_parts: list[dict[str, str]] = Field(default_factory=list)  # {"quote", "on"}
 
 
 class RetrievalResult(BaseModel):
@@ -299,6 +289,10 @@ class RetrievalResult(BaseModel):
     passage_corrected_on: str | None = None
     passage_replaced_on: str | None = None
     context_role: str | None = None  # who wrote the words in the note's context quote
+    # What a Dreamer statement rests on, first what the search found, then the newest.
+    evidence: list[Evidence] = Field(default_factory=list)
+    # What the user also said against that evidence: {"quote", "on"}.
+    said_otherwise: list[dict[str, str]] = Field(default_factory=list)
 
 
 class MessageResult(BaseModel):
@@ -331,6 +325,12 @@ class ReflectiveResult(BaseModel):
     messages: list[MessageResult] = Field(default_factory=list)
     not_found: bool = False  # the reflect step found no answer to any part of the question
     latency_ms: float = 0.0
+
+
+class PeerCard(BaseModel):
+    """What an agent should always know about a peer, by section."""
+
+    sections: dict[str, list[RetrievalResult]] = Field(default_factory=dict)
 
 
 class FeedbackEvent(BaseModel):

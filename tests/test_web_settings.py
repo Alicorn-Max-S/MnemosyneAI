@@ -141,7 +141,11 @@ def test_the_dreamer_runs_on_request_and_reasons(make_client, fake, tmp_path):  
         last = _wait_for_dream(client)
         assert "error" not in last and last["requests_sent"] > 0 and last["requests_failed"] == 0
         assert {r["model"] for r in fake.requests} == {DEEPSEEK}
-        assert {r["reasoning_effort"] for r in fake.requests} == {"high"}
+        # Only the check of what the Dreamer concluded needs to think.
+        assert {r["messages"][0]["content"][:9]: r["reasoning_effort"] for r in fake.requests} == {
+            "You analy": "none", "You turn ": "none", "You check": "high",
+        }
+        assert last["statements_found"] == 1
     with make_client() as client:
         settings = client.get("/api/settings").json()
         assert settings["dream"]["last"] == last and settings["nightly"] is False
@@ -178,3 +182,46 @@ def test_reasoning_levels_that_tinker_would_refuse_are_replaced():
 
 def test_settings_do_not_show_keys_when_printed():
     assert "secret" not in repr(LLMSettings(keys={"inworld": "secret"}))
+
+
+def _conclusion(client: TestClient) -> dict:
+    """Return the one statement among the stored memories."""
+    found, = [n for n in client.get("/api/notes").json()
+              if n["statement_kind"] and not n["is_invalidated"]]
+    return found
+
+
+def test_a_conclusion_shows_its_words_and_goes_with_them(make_client, fake, monkeypatch):  # noqa: F811
+    monkeypatch.setattr("mnemosyne.web.dreams.WEB_DREAM_AFTER_CORRECTION_SECONDS", 0.3)
+    with make_client() as client:
+        assert client.get("/api/card").json()["sections"] == {}
+        _set_key(client, "inworld", "inworld-good")
+        client.post("/api/settings/nightly", json={"on": True})
+        note, = _remember(client, "I can't eat shrimp")["notes"]
+        client.post("/api/dream")
+        _wait_for_dream(client)
+
+        shown = _conclusion(client)
+        assert [e["words"] for e in shown["evidence"]] == ["I can't eat shrimp"]
+        line, = client.get("/api/card").json()["sections"]["limits"]
+        assert line["content"] == shown["content"] and line["evidence"] == shown["evidence"]
+        out = client.post("/api/recall", json={"query": "shrimp"}).json()
+        result, = out["results"]  # the quote is not a second result
+        assert result["note"]["id"] == shown["id"]
+        assert result["evidence"][0]["note_id"] == note["id"]
+        assert out["messages"] == []  # nor a third, as a message
+
+        # Thumbs start nothing. A correction takes the line away now and looks again soon.
+        before = client.get("/api/settings").json()["dream"]["last"]
+        client.post("/api/feedback", json={"note_id": note["id"], "kind": "thumbs_up", "query": "x"})
+        time.sleep(0.5)
+        assert client.get("/api/settings").json()["dream"]["last"] == before
+        client.post("/api/feedback", json={
+            "note_id": note["id"], "kind": "correction", "correction": "I can't eat crab",
+        })
+        assert client.get("/api/card").json()["sections"] == {}
+        for _ in range(100):
+            if client.get("/api/settings").json()["dream"]["last"] != before:
+                break
+            time.sleep(0.1)
+        assert [e["words"] for e in _conclusion(client)["evidence"]] == ["I can't eat crab"]

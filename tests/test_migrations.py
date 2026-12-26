@@ -78,12 +78,16 @@ async def test_keeps_every_note_and_backs_up(old):
 async def test_upgraded_schema_equals_a_new_one(old, tmp_path):
     for path in (old, tmp_path / "new.db"):
         await (await _open(path)).close()
-    schema = "SELECT name, type FROM sqlite_master ORDER BY name"
-    assert _query(old, schema) == _query(tmp_path / "new.db", schema)
-    for (name, kind) in _query(old, schema):
+    # What the old Peer Card used stays in old databases. Nothing reads it any more.
+    left_over = {("peer_profiles", "table"), ("sqlite_autoindex_peer_profiles_1", "index")}
+    schema = "SELECT name, type FROM sqlite_master"
+    new = set(_query(tmp_path / "new.db", schema))
+    assert set(_query(old, schema)) - new == left_over and not new - set(_query(old, schema))
+    for name, kind in new:
         if kind == "table":
-            columns = f"SELECT name FROM pragma_table_info('{name}') ORDER BY name"
-            assert _query(old, columns) == _query(tmp_path / "new.db", columns)
+            columns = f"SELECT name FROM pragma_table_info('{name}')"
+            extra = {("static_profile",), ("profile_updated_at",)} if name == "peers" else set()
+            assert set(_query(old, columns)) == set(_query(tmp_path / "new.db", columns)) | extra
 
 
 async def test_search_finds_other_forms_of_a_word(old):
@@ -117,7 +121,6 @@ async def test_undoes_similarity_merges(old):
     assert [row[1:3] for row in await _state(store, "my % is a vet%")] == [(2, 1), (1, 1), (1, 0)]
     undreamed = {n.content for n in await store.get_canonical_notes(peer.id, undreamed_only=True)}
     assert "My brother is a vet" in undreamed
-    assert "My sister is a vet" not in undreamed  # the Dreamer has seen this one
     await store.close()
 
 
@@ -332,8 +335,9 @@ async def test_old_messages_are_searchable_at_once_and_queued_for_vectors(old):
     await store.close()
     queued = {t["message_id"] for t in _tasks(old, "index_message")}
     assert "said" in queued and "reply" not in queued
-    live = {i for (i,) in _query(old, """SELECT id FROM notes WHERE is_invalidated = 0
-                                         AND source_message_id IS NULL""")}
+    # Also for the old inference, which version 4 invalidated since. The task skips it.
+    live = {i for (i,) in _query(old, """SELECT id FROM notes WHERE source_message_id IS NULL
+                                         AND (is_invalidated = 0 OR note_type = 'inference')""")}
     assert {i for t in _tasks(old, "index_notes") for i in t["note_ids"]} == live
     assert _query(old, "SELECT DISTINCT priority FROM task_queue WHERE task_type LIKE 'index%'") == [
         (-1,)
@@ -363,3 +367,46 @@ async def test_old_and_new_notes_are_found_by_both_their_texts(old):
     await store.update_note("m-0", clear_text="I live in Bergen, Norway")
     assert await store.fts_search_ranked('"norway"', peer_id) == ["m-0"]
     await store.close()
+
+
+# ── Version 4 ───────────────────────────────────────────────────────
+
+
+_ADD_NOTE = """INSERT INTO notes (id, peer_id, content, note_type, provenance, correction_of,
+                                  is_invalidated, invalidated_by, dreamed_at)
+               SELECT '{}', id, '{}', '{}', '{}', {}, {}, {}, '2026-05-01' FROM peers
+               WHERE name = 'me'"""
+
+
+async def test_the_dreamer_starts_over_and_its_old_conclusions_go(old):
+    _execute(old, _ADD_NOTE.format("said", "I row", "observation", "organic", "NULL", 0, "NULL"))
+    _execute(old, _ADD_NOTE.format("guess", "The user rows", "inference", "inferred", "NULL", 0, "NULL"))
+    _execute(old, "UPDATE peers SET static_profile = '{\"identity\": [\"Kim\"]}'")
+    await _upgrade(old)
+    assert _query(old, "SELECT dreamed_at, is_invalidated FROM notes WHERE id = 'said'") == [(None, 0)]
+    assert _query(old, "SELECT COUNT(*) FROM notes WHERE note_type = 'inference' AND is_invalidated = 0") == [(0,)]
+    assert _query(old, "SELECT DISTINCT static_profile FROM peers") == [(None,)]
+    assert _query(old, "SELECT DISTINCT statement_kind, card_section FROM notes") == [(None, None)]
+
+
+async def test_what_the_user_typed_over_an_old_conclusion_is_kept(old):
+    """Version 1 stored a correction of an inference as an inference."""
+    _execute(old, _ADD_NOTE.format("guess", "The user rows", "inference", "inferred", "NULL", 1, "'fixed'"))
+    _execute(old, _ADD_NOTE.format("fixed", "I only rowed once", "inference", "user_confirmed", "'guess'", 0, "NULL"))
+    await _upgrade(old)
+    assert _query(old, """SELECT note_type, trust, is_invalidated, dreamed_at FROM notes
+                          WHERE id = 'fixed'""") == [("observation", "user", 0, None)]
+    assert _query(old, "SELECT is_invalidated, invalidated_by FROM notes WHERE id = 'guess'") == [
+        (1, "fixed")
+    ]
+
+
+async def test_conflicts_without_quotes_are_dropped(old):
+    ids = [i for (i,) in _query(old, "SELECT id FROM notes WHERE is_invalidated = 0 LIMIT 3")]
+    for n, quotes in enumerate(("{}", '{"old_quote": "a"}'), start=1):
+        _execute(old, f"""INSERT INTO links (id, source_note_id, target_note_id, link_type, metadata)
+                          VALUES ('l{n}', '{ids[0]}', '{ids[n]}', 'contradicts', '{quotes}')""")
+    others = _query(old, "SELECT id FROM links WHERE link_type != 'contradicts' ORDER BY id")
+    await _upgrade(old)
+    assert _query(old, "SELECT id FROM links WHERE link_type = 'contradicts'") == [("l2",)]
+    assert _query(old, "SELECT id FROM links WHERE link_type != 'contradicts' ORDER BY id") == others

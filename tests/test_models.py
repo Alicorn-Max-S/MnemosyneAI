@@ -7,7 +7,6 @@ class TestPeer:
     def test_create_with_defaults(self):
         p = Peer(id="abc", name="Alice", created_at="2024-01-01T00:00:00Z")
         assert p.peer_type == "user"
-        assert p.static_profile is None
         assert p.metadata == {}
 
     def test_from_row(self):
@@ -15,27 +14,13 @@ class TestPeer:
             "id": "abc",
             "name": "Alice",
             "peer_type": "agent",
-            "static_profile": '{"role": "helper"}',
+            "static_profile": '{"role": "helper"}',  # an old database still has these two
             "profile_updated_at": None,
             "created_at": "2024-01-01T00:00:00Z",
             "metadata": '{"key": "val"}',
         }
         p = Peer.from_row(row)
-        assert p.static_profile == {"role": "helper"}
         assert p.metadata == {"key": "val"}
-
-    def test_from_row_null_profile(self):
-        row = {
-            "id": "abc",
-            "name": "Bob",
-            "peer_type": "user",
-            "static_profile": None,
-            "profile_updated_at": None,
-            "created_at": "2024-01-01T00:00:00Z",
-            "metadata": "{}",
-        }
-        p = Peer.from_row(row)
-        assert p.static_profile is None
 
 
 class TestSession:

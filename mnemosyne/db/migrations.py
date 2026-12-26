@@ -421,7 +421,37 @@ async def _tie_notes_to_messages(db: aiosqlite.Connection) -> None:
     logger.info("Queued %d messages whose notes were rewritten", len(again))
 
 
+# ── Version 4 ───────────────────────────────────────────────────────
+
+async def _to_version_4(db: aiosqlite.Connection) -> None:
+    """Make room for checked statements, and let the Dreamer start over on every note."""
+    await execute_script(db, """
+        ALTER TABLE notes ADD COLUMN statement_kind TEXT;
+        ALTER TABLE notes ADD COLUMN card_section TEXT;
+
+        -- A correction of an inference used to become an inference itself, although
+        -- the user typed it. It goes first: what follows is for the Dreamer's own.
+        UPDATE notes SET note_type = 'observation', trust = 'user'
+        WHERE note_type = 'inference'
+          AND (correction_of IS NOT NULL OR provenance = 'user_confirmed');
+
+        -- These were saved without evidence, some with IDs of notes that never were.
+        UPDATE notes SET is_invalidated = 1
+        WHERE note_type = 'inference' AND provenance = 'inferred';
+
+        -- Made on a model's word alone. The Dreamer compares the notes again.
+        DELETE FROM links
+        WHERE link_type = 'contradicts'
+          AND json_extract(metadata, '$.old_quote') IS NULL;
+
+        UPDATE notes SET dreamed_at = NULL
+        WHERE is_invalidated = 0 AND note_type != 'inference';
+        UPDATE peers SET static_profile = NULL, profile_updated_at = NULL;
+    """)
+
+
 MIGRATIONS: dict[int, Callable[[aiosqlite.Connection], Awaitable[None]]] = {
     2: _to_version_2,
     3: _to_version_3,
+    4: _to_version_4,
 }

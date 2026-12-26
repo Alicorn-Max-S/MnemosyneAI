@@ -1,5 +1,6 @@
 """A Dreamer run goes on until nothing is left to do, and never pays twice for a failure."""
 
+import asyncio
 import json
 
 import httpx
@@ -121,3 +122,20 @@ def test_little_reasoning_is_a_level_the_model_has():
     model = "zai-org/GLM-5.3-Flash:peft:262144:serving"
     assert Deriver("k", name="tinker", model=model)._least_effort == "low"
     assert Deriver("k", name="nousresearch")._least_effort is None
+
+
+@pytest.mark.parametrize(("enabled", "runs"), [(True, 1), (False, 0)])
+async def test_a_burst_of_corrections_starts_one_run(tmp_path, monkeypatch, enabled, runs):
+    monkeypatch.setattr("mnemosyne.web.dreams.WEB_DREAM_AFTER_CORRECTION_SECONDS", 0.05)
+    api = _API(0)
+    runner = DreamRunner(api, "p", tmp_path / "last.json")
+    for _ in range(3):
+        runner.start_soon(lambda: enabled)
+        await asyncio.sleep(0.02)
+    assert api.cycles == 0
+    await asyncio.sleep(0.2)
+    assert api.cycles == runs
+    runner.start_soon(lambda: enabled)
+    await runner.stop()
+    await asyncio.sleep(0.1)
+    assert api.cycles == runs

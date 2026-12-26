@@ -155,10 +155,10 @@ class FeedbackProcessor:
             if old_note is None:
                 raise ValueError(f"Cannot correct unknown note {note_id!r}")
 
-            # The user's statement always wins.
+            # The user's statement always wins. It is their own words, also when it
+            # corrects something the Dreamer wrote.
             replacement, = await self._writer.store(peer_id, [NewNote(
                 content=correction_text,
-                note_type=old_note.note_type,
                 provenance=FEEDBACK_REPLACEMENT_PROVENANCE,
                 durability=old_note.durability,
                 emotional_weight=old_note.emotional_weight,

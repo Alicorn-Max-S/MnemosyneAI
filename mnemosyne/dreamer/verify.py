@@ -1,0 +1,345 @@
+"""Checks the evidence behind everything the Dreamer writes.
+
+A genuine quote does not prove a conclusion, and a model that judges conclusions lets
+many wrong ones through. So both are needed: code finds the quotes, here, and a second
+call judges what follows from them, which accept() reads.
+"""
+
+import logging
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+from mnemosyne.config import (
+    NOTE_TYPE_INFERENCE,
+    PATTERN_MIN_OCCASIONS,
+    PROFILE_SECTIONS,
+    SECTION_LIMITS,
+    SECTION_LIMITS_OF_OTHERS,
+    STATEMENT_FACT,
+    STATEMENT_MAX_CHARS,
+    STATEMENT_PATTERN,
+    STATEMENT_QUOTE_MIN_WORDS,
+    STATEMENT_RULE,
+    TRUST_USER,
+)
+from mnemosyne.db.sqlite_store import SQLiteStore
+from mnemosyne.models import Evidence, Note
+from mnemosyne.retrieval.render import add_sources, unscored
+from mnemosyne.utils.clear import numbers
+from mnemosyne.utils.dates import event_in_words
+from mnemosyne.utils.quotes import (
+    find_quote,
+    find_quotes,
+    passes_on_doubt,
+    sounds_unsure,
+    trim,
+    widen_quote,
+)
+from mnemosyne.utils.text import wording
+
+logger = logging.getLogger(__name__)
+
+STATEMENT_KINDS = (STATEMENT_FACT, STATEMENT_RULE, STATEMENT_PATTERN)
+VERDICT_SUPPORTED = "supported"
+
+
+@dataclass
+class Claim:
+    """What a model says about the user, until it is stored or refused."""
+
+    kind: str
+    content: str
+    about: str = "user"
+    when: str | None = None
+    section: str | None = None
+    keywords: list[str] = field(default_factory=list)
+    cited: list[tuple[str, str]] = field(default_factory=list)  # note ID, quote
+    disputed_by: str | None = None
+    replaces: Note | None = None  # an older statement that this one makes wider
+    adds_to: Note | None = None   # an existing statement that this only confirms
+    evidence: list[Evidence] = field(default_factory=list)  # what stood up to the checks
+    refused: str | None = None    # why it is not stored
+    # What the second call may name as the same: existing statements and earlier claims.
+    similar: "dict[str, Note | Claim]" = field(default_factory=dict)
+    stored: Note | None = None    # the statement it became, or was added to
+
+
+# ── The words of a note that may be cited ───────────────────────────
+
+
+def _words(text: str) -> int:
+    """Return the number of words of a text."""
+    return len(wording(text).split())
+
+
+def evidence_quote(content: str, quote: str, gone: list[str]) -> str | None:
+    """Return the exact words of a note that a quote may stand for, or None.
+
+    `gone` holds words of the note that a later one replaced. Of a quote that runs into
+    them the longest part outside is taken. Otherwise it is widened by the "not" or
+    "if" around it.
+    """
+    span = find_quote(content, quote)
+    if span is None:
+        return None
+    start, end = span
+    cuts = sorted(place for words in gone for place in find_quotes(content, words))
+    if any(left < end and start < right for left, right in cuts):
+        pieces, at = [], start
+        for left, right in cuts:
+            pieces.append((at, min(left, end)))
+            at = max(at, right)
+        pieces.append((at, end))
+        start, end = max(
+            (trim(content, a, b) for a, b in pieces if a < b),
+            key=lambda piece: piece[1] - piece[0], default=(start, start),
+        )
+    else:
+        wide = widen_quote(content, start, end)
+        if not any(left < wide[1] and wide[0] < right for left, right in cuts):
+            start, end = wide
+    kept = content[start:end]
+    if _words(kept) < min(STATEMENT_QUOTE_MIN_WORDS, max(_words(content), 1)):
+        return None
+    return kept
+
+
+def words_gone(note: Note, parts: list[str | None]) -> list[str] | None:
+    """Return the words of a note that no longer hold, or None if that is unclear.
+
+    The words can be from a merged copy that puts the same thing another way.
+    """
+    if any(part is None or find_quote(note.content, part) is None for part in parts):
+        return None
+    return [part for part in parts if part is not None]
+
+
+# ── Checks that need no model ───────────────────────────────────────
+
+_CLAUSES = re.compile(r"\w\W+(?:and|but|so|because|since)\b|\w[,;:.!?]\s", re.IGNORECASE)
+_DIGITS = re.compile(r"\d+(?:[.,]\d+)*")
+_FAMILY = r"""mother|mum|mom|father|dad|parents?|sisters?|brothers?|siblings?|aunt|uncle|cousins?
+    |niece|nephew|grandma|granny|gran|nana|grandmother|grandad|granddad|grandpa|grandfather
+    |sons?|daughters?|child|children|kids?|baby|toddler|twins?|step\w+|wife|husband|partner
+    |girlfriend|boyfriend|fianc[eé]e?|friends?|flatmates?|roommates?|housemates?|neighbou?rs?
+    |colleagues?|dogs?|cats?|pupp(?:y|ies)|kittens?|horse|rabbits?|hamster|parrot|pets?"""
+_OF_OTHERS = re.compile(
+    rf"\s*(?:one\ of\ )?the\ user's\ (?:[\w-]+\ ){{0,2}}(?:{_FAMILY})\b(?!')",
+    re.IGNORECASE | re.VERBOSE,
+)
+_OF_USER = re.compile(r"\s*(?:the|this) user\b(?!')", re.IGNORECASE)
+
+
+def _digits(text: str) -> set[str]:
+    """Return the numbers written in digits: "1,400" is "1400" and "04" is "4"."""
+    return {
+        re.sub(r"[.,](?=\d{3}(?:\D|$))", "", found).lstrip("0") or "0"
+        for found in _DIGITS.findall(text)
+    }
+
+
+def is_user(about: str) -> bool:
+    """Whether a model's word for who something is about means the user."""
+    return about.strip().lower() in ("user", "the user")
+
+
+def form_problem(claim: Claim) -> str | None:
+    """Say what is wrong with a statement whatever its evidence, or None."""
+    if claim.kind not in STATEMENT_KINDS:
+        return "an unknown kind"
+    if not claim.content or len(claim.content) > STATEMENT_MAX_CHARS:
+        return "empty or too long"
+    if is_user(claim.about) and claim.adds_to is None and "user" not in claim.content.lower():
+        return "it does not say that it is about the user"
+    return None
+
+
+class EvidenceChecker:
+    """Finds what a claim cites in the store, and drops what does not stand."""
+
+    def __init__(self, db: SQLiteStore) -> None:
+        """Initialize with the store."""
+        self._db = db
+
+    async def check(self, claim: Claim, peer_id: str, offered: Mapping[str, Note]) -> None:
+        """Fill in a claim's evidence, or say in `refused` why it cannot be stored.
+
+        `offered` holds the notes of the request by ID. Each is read again, because
+        it may have been corrected since.
+        """
+        claim.refused = form_problem(claim)
+        if claim.refused:
+            return
+        problems = []
+        evidence: dict[str, Evidence] = {}
+        claim.cited = [(_home_of(i, quote, offered), quote) for i, quote in claim.cited]
+        fresh = await self._db.get_notes_by_ids([i for i, _ in claim.cited if i in offered])
+        replaced = await self._db.get_replacements(list(fresh))
+        for note_id, quote in claim.cited:
+            note = fresh.get(note_id)
+            problem = _note_problem(note, peer_id)
+            if problem is None:
+                parts = [p.quote for p in replaced[note_id].parts] if note_id in replaced else []
+                whole = note_id in replaced and replaced[note_id].is_whole
+                gone = None if whole else words_gone(note, parts)
+                kept = None if gone is None else evidence_quote(note.content, quote, gone)
+                if gone is None:
+                    problem = "a note that was replaced"
+                elif kept is None:
+                    problem = "a quote that is not in the note, too short or replaced"
+            if problem is not None:
+                problems.append(problem)
+                continue
+            if note_id not in evidence or len(kept) > len(evidence[note_id].quote):
+                evidence[note_id] = Evidence(
+                    note=note, quote=kept,
+                    disputed_by=await self._disputed(note, claim.disputed_by),
+                )
+        claim.evidence = list(evidence.values())
+        if not claim.evidence:
+            claim.refused = f"no evidence left: {', '.join(dict.fromkeys(problems)) or 'none cited'}"
+            return
+        await self._widen(claim)
+        claim.refused = await self._problem(claim)
+
+    async def _widen(self, claim: Claim) -> None:
+        """Add what an older statement rests on to one that says more, or often."""
+        known = claim.replaces or (
+            claim.adds_to if claim.kind == STATEMENT_PATTERN else None
+        )
+        if known is not None:
+            have = {e.note.id for e in claim.evidence}
+            older = (await self._db.get_evidence([known.id])).get(known.id, [])
+            claim.evidence += [e for e in older if e.note.id not in have]
+
+    async def _disputed(self, note: Note, quote: str | None) -> str | None:
+        """Return the assistant's own words against a note, if it said them."""
+        if not quote or note.source_message_id is None:
+            return None
+        reply = await self._db.get_reply(await self._db.get_message(note.source_message_id))
+        span = find_quote(reply.content, quote) if reply else None
+        return reply.content[slice(*span)] if span else None
+
+    async def _problem(self, claim: Claim) -> str | None:
+        """Say why the evidence that is left cannot carry the statement, or None."""
+        if claim.kind == STATEMENT_PATTERN:
+            occasions = await self._db.count_occasions(
+                [e.note.canonical_note_id or e.note.id for e in claim.evidence]
+            )
+            if occasions < PATTERN_MIN_OCCASIONS:
+                return "a pattern from one occasion"
+        # With several clauses the doubt may be about another one: the second call decides.
+        if all(
+            sounds_unsure(e.quote) and not _CLAUSES.search(e.quote) for e in claim.evidence
+        ) and not passes_on_doubt(claim.content):
+            return "a doubt or somebody else's word became a certainty"
+        if await self._has_unknown_number(claim):
+            return "a number that is not in the evidence"
+        return None
+
+    async def _has_unknown_number(self, claim: Claim) -> bool:
+        """Whether a statement names a number that nothing around its quotes does.
+
+        "On Monday" may become its date. A number the user wrote in words cannot be
+        compared, which leaves it to the second call.
+        """
+        results = await add_sources(self._db, [unscored(e.note) for e in claim.evidence])
+        texts = [
+            text for r in results for text in (
+                r.note.content, r.note.clear_text, r.note.context_quote, r.passage, r.said_on,
+                r.note.event_start and event_in_words(r.note.event_start, r.note.event_end),
+                r.note.event_start, r.note.event_end,
+            ) if text
+        ]
+        known = set().union(*map(_digits, texts))
+        # "Next summer" is a year too, near the one in which it was said.
+        known |= {str(int(r.said_on[:4]) + n) for r in results for n in (-1, 0, 1)}
+        in_words = any(not any(c.isdigit() for c in n) for t in texts for n in numbers(t))
+        return not in_words and not _digits(claim.content) <= known
+
+
+def _home_of(note_id: str, quote: str, offered: Mapping[str, Note]) -> str:
+    """Return the note of the request that a quote is from.
+
+    The notes of one message stand in each other's passages, so a model often copies the
+    right words and names the note next to them. They are the user's exact words either
+    way. Words that no note of the request holds stay where they were cited, and fail.
+    """
+    cited = offered.get(note_id)
+    if (
+        cited is None or find_quote(cited.content, quote) is not None
+        or _words(quote) < STATEMENT_QUOTE_MIN_WORDS
+    ):
+        return note_id
+    found = [n for n in offered.values() if find_quote(n.content, quote) is not None]
+    found.sort(key=lambda n: n.source_message_id != cited.source_message_id)
+    return found[0].id if found else note_id
+
+
+def _note_problem(note: Note | None, peer_id: str) -> str | None:
+    """Say why a note cannot be evidence at all, or None."""
+    if note is None or note.peer_id != peer_id:
+        return "a note that was not in the request"
+    if note.is_invalidated:
+        return "a note that was corrected"
+    if note.note_type == NOTE_TYPE_INFERENCE:
+        return "a statement as evidence"
+    if note.trust != TRUST_USER:
+        return "a note that the user did not write"
+    return None
+
+
+# ── The second call ─────────────────────────────────────────────────
+
+
+def read_verdicts(reply: object) -> dict[int, dict] | None:
+    """Return a reply's verdicts by number, or None if it is no answer at all."""
+    entries = reply.get("verdicts") if isinstance(reply, dict) else None
+    if not isinstance(entries, list):
+        return None
+    found: dict[int, dict] = {}
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get("verdict"), str):
+            try:
+                found.setdefault(int(entry["n"]), entry)
+            except (KeyError, TypeError, ValueError):
+                logger.debug("Ignoring a verdict without a number")
+    return found or None
+
+
+def accept(claim: Claim, verdict: dict) -> str | None:
+    """Say why the second call does not let a claim through, or None.
+
+    A model can call something supported right after naming what is wrong with it. Every
+    part of its answer has to agree.
+    """
+    adds = verdict.get("adds")
+    if isinstance(adds, str) and adds.strip().lower() not in ("", "null", "none", "nothing"):
+        return f"it says more than the quotes: {adds.strip()}"
+    if verdict.get("meant") is not True:
+        return "it was not meant seriously"
+    if verdict.get("over") is not False:
+        return "it is over"
+    if verdict["verdict"] != VERDICT_SUPPORTED:
+        return "it does not follow from the quotes"
+    if not is_user(str(verdict.get("about"))) and _OF_USER.match(claim.content):
+        return "it is about somebody else"
+    return None
+
+
+def card_section(claim: Claim, verdict: dict) -> str | None:
+    """Return the place of an accepted claim on the Peer Card, or None.
+
+    A limit is the user's own only if both models say so, each without knowing what the
+    other said, and the statement does not begin with somebody else.
+    """
+    if claim.kind == STATEMENT_PATTERN or claim.section not in PROFILE_SECTIONS:
+        return None
+    is_own = (
+        is_user(claim.about) and is_user(str(verdict.get("about")))
+        and not _OF_OTHERS.match(claim.content)
+    )
+    if claim.section in (SECTION_LIMITS, SECTION_LIMITS_OF_OTHERS):
+        return SECTION_LIMITS if is_own else SECTION_LIMITS_OF_OTHERS
+    return claim.section if is_own else "relationships"

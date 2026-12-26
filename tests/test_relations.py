@@ -55,7 +55,7 @@ class _Model:
         if any(words in text for words in self.broken):
             return None
         if request["config"]["system_instruction"]["parts"][0]["text"] != RELATION_PROMPT:
-            return {"links": [], "patterns": [], "profile": {}}
+            return {"links": [], "statements": []}
         entries = []
         for pair in json.loads(text)["pairs"]:
             key = pair["a"]["words"], pair["b"]["words"]
@@ -450,7 +450,7 @@ async def test_unknown_pair_numbers_are_ignored(world):
     await world.note(MUNICH, 2)
     await DedupProcessor(world.store).run(world.peer_id)
     pairs = await world.finder.find_pairs(await world.store.get_canonical_notes(world.peer_id))
-    counts = await DreamerProcessor(world.store, world.writer).process_relations(
+    counts = await DreamerProcessor(world.store).process_relations(
         [{"relations": [{"pair": n, "relation": "update", "quote_a": BERLIN, "quote_b": MUNICH}
                         for n in (0, 2, 99)]}], pairs
     )

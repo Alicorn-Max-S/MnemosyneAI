@@ -153,45 +153,6 @@ class TestRetrievalColBERTFallback:
         assert results[0].composite_score > 0
 
 
-class TestProfileGenerationRoundTrip:
-    async def test_profile_generation_round_trip(self, store, deriver):
-        """Permanent notes → profile → text retrieval."""
-        from mnemosyne.intelligence.profiler import Profiler
-
-        peer = await store.create_peer("IntPeer4")
-
-        # Create enough permanent notes (>= PROFILE_MIN_NOTES=5)
-        for i in range(6):
-            await store.create_note(
-                peer_id=peer.id,
-                content=f"Permanent fact number {i} about the user",
-                durability="permanent",
-                importance=0.8,
-            )
-
-        profile_response = {
-            "identity": "User is a test person.",
-            "professional": "Works in testing.",
-            "communication_style": "Prefers concise responses.",
-            "relationships": "",
-        }
-        deriver._client.post = AsyncMock(
-            return_value=make_chat_response(profile_response)
-        )
-
-        profiler = Profiler(db=store, deriver=deriver)
-        profile = await profiler.generate(peer.id)
-
-        assert profile is not None
-        assert profile.peer_id == peer.id
-        assert profile.sections["identity"] == "User is a test person."
-
-        # Round-trip: fetch text
-        text = await profiler.get_profile_text(peer.id)
-        assert text is not None
-        assert "test person" in text
-
-
 class TestLinkExpansionInRetrieval:
     async def test_link_expansion_in_retrieval(self, store, embedder, zvec):
         """Linked notes appear in retrieval results with 'link' source."""

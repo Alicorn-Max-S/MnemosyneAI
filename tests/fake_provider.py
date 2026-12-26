@@ -37,7 +37,19 @@ def _answer(body: dict) -> dict:
         return {"notes": [{"quote": part} for part in text.split(" and ")]}
     if system.startswith("You score"):
         return {"labels": [{"n": n["n"], "durability": "permanent"} for n in json.loads(user)]}
-    return {"ok": True}
+    if system.startswith("You turn"):
+        return {"statements": [
+            {"kind": "fact", "content": f"The user said: {n['words']}", "about": "user",
+             "section": "limits", "evidence": [{"n": n["n"], "quote": n["words"]}]}
+            for n in json.loads(user)["notes"] if n["new"]
+        ]}
+    if system.startswith("You check"):
+        return {"verdicts": [
+            {"n": s["n"], "about": "user", "meant": True, "over": False, "adds": None,
+             "verdict": "supported"}
+            for s in json.loads(user)["statements"]
+        ]}
+    return {"ok": True, "links": []}
 
 
 @contextmanager

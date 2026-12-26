@@ -5,10 +5,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from mnemosyne.dreamer.processor import DreamerProcessor
+from mnemosyne.dreamer.statements import StatementMaker
+from mnemosyne.dreamer.verify import Claim
 from mnemosyne.graph import create_magma_graph
 from mnemosyne.intelligence import create_linker
-from mnemosyne.models import NewNote, Note, TaskItem
+from mnemosyne.models import Evidence, NewNote, Note, TaskItem
 from mnemosyne.pipeline.deriver import DeriverParseError, VerbatimDeriver
 from mnemosyne.pipeline.extraction import Excerpt, Extraction, Source
 from mnemosyne.pipeline.handlers import handle_derive, handle_index_notes
@@ -16,7 +17,7 @@ from mnemosyne.pipeline.intake import ingest_message
 from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.refinement import create_feedback_processor, create_qvalue_tracker
 from mnemosyne.vectors.notes import search_live_notes, when_vector_id
-from tests.fakes import FakeColBERT, FakeEmbedder, FakeZvec, extracted
+from tests.fakes import SUPPORTED, FakeColBERT, FakeEmbedder, FakeZvec, extracted
 
 
 class _System:
@@ -100,11 +101,12 @@ async def _by_correction(s: _System) -> Note:
 
 
 async def _by_dreamer(s: _System) -> Note:
-    pattern = {"content": "I met with Anna Smith", "supporting_note_ids": ["unknown"]}
-    assert await DreamerProcessor(s.store, s.writer).process_patterns(
-        [{"patterns": [pattern]}], s.peer_id
-    ) == 1
-    return next(n for n in await s.store.list_notes(s.peer_id) if n.note_type == "inference")
+    said = await s.store.create_note(s.peer_id, "Anna was there")
+    claim = Claim("fact", "I met with Anna Smith", evidence=[Evidence(note=said, quote="Anna")])
+    maker = StatementMaker(s.store, s.embedder, s.zvec, s.writer)
+    counts = await maker.process_statements(s.peer_id, [claim], [SUPPORTED])
+    assert counts.stored == 1
+    return await s.store.get_note(claim.stored.id)
 
 
 @pytest.mark.parametrize("path", [_by_derive, _by_add_note, _by_correction, _by_dreamer])
@@ -119,15 +121,6 @@ async def test_every_path_indexes_a_note_fully(system, path):
     links = await system.store.get_links(note.id)
     assert neighbor.id in {link.target_note_id for link in links if link.link_type == "semantic"}
     assert note.trust == ("agent" if path is _by_dreamer else "user")
-
-
-async def test_an_inference_is_stored_with_its_evidence(system):
-    evidence = await system.store.create_note(system.peer_id, "I run on Tuesdays")
-    await DreamerProcessor(system.store, system.writer).process_patterns([{"patterns": [
-        {"content": "Runs weekly", "supporting_note_ids": [evidence.id, "unknown"]},
-    ]}], system.peer_id)
-    links = await system.store.get_links(evidence.id)
-    assert [link.link_type for link in links] == ["derived_from"]
 
 
 async def test_indexing_again_changes_nothing(system):

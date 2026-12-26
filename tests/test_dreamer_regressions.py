@@ -65,7 +65,9 @@ class _FakeGemini:
                     "name": "batches/1",
                     "metadata": {
                         "state": outer.state,
-                        "output": {"inlinedResponses": {"inlinedResponses": outer.answers}},
+                        "output": {"inlinedResponses": {"inlinedResponses": (
+                            [_answer(_SUPPORTED)] if len(outer.submitted) > 1 else outer.answers
+                        )}},
                     },
                 })
 
@@ -121,13 +123,20 @@ async def _two_notes(store):
     return peer, a, b
 
 
+_STATEMENT = {
+    "kind": "fact", "content": "The user has cats that sleep all day.", "about": "user",
+    "when": "Matters when talking about pets.", "section": None, "keywords": ["cats"],
+    "evidence": [{"n": 1, "quote": "cats sleep all day"}],
+}
+_SUPPORTED = {"verdicts": [{"n": 1, "about": "user", "meant": True, "over": False,
+                            "adds": None, "verdict": "supported", "same_as": None}]}
+
+
 def _good_answers(a: str, b: str) -> list[dict]:
-    """Answers for a cycle of two unrelated notes: links, patterns, profile."""
+    """Answers for a cycle of two unrelated notes: links, statements."""
     return [
         _answer({"links": [{"source_id": a, "target_id": b, "link_type": "semantic"}]}),
-        _answer({"patterns": [{"content": "User likes calm evenings", "keywords": [],
-                               "supporting_note_ids": [a, b]}]}),
-        _answer({"profile": {"identity": ["Max"]}}),
+        _answer({"statements": [_STATEMENT]}),
     ]
 
 
@@ -138,9 +147,12 @@ class TestRealSDK:
 
         result = await _orchestrator(store, gemini).run_cycle(peer.id)
 
-        assert (result.links_created, result.patterns_found, result.profile_updated) == (1, 1, True)
+        assert (result.links_created, result.statements_found) == (1, 1)
         assert (result.requests_sent, result.requests_failed) == (3, 0)
-        (batch,) = server.submitted
+        batch, check = server.submitted
+        shown = json.loads(check["batch"]["inputConfig"]["requests"]["requests"][0]
+                           ["request"]["contents"][0]["parts"][0]["text"])
+        assert shown["statements"][0]["statement"] == _STATEMENT["content"]
         request = batch["batch"]["inputConfig"]["requests"]["requests"][0]["request"]
         assert request["systemInstruction"]["parts"][0]["text"]
         assert request["generationConfig"]["temperature"] == 0.3
@@ -158,9 +170,8 @@ class TestRealSDK:
 
         result = await _orchestrator(store, gemini).run_cycle(peer.id)
 
-        assert (result.links_created, result.patterns_found, result.profile_updated) == (0, 1, True)
+        assert (result.links_created, result.statements_found) == (0, 1)
         assert result.requests_failed == 1
-        assert (await store.get_peer(peer.id)).static_profile == {"identity": ["Max"]}
 
     async def test_polling_survives_passing_server_errors(self, server, gemini):
         server.failing_polls = DREAMER_POLL_MAX_ERRORS - 1
@@ -212,7 +223,7 @@ class TestCycles:
     @pytest.mark.parametrize("failure", ["raises", "no_results"])
     async def test_failed_batch_is_retried_next_cycle(self, store, failure):
         peer, a, b = await _two_notes(store)
-        backend = self._backend([None, None, None])
+        backend = self._backend([None, None])
         if failure == "raises":
             backend.submit_batch.side_effect = GeminiError("down")
         orchestrator = _orchestrator(store, backend)
@@ -222,7 +233,7 @@ class TestCycles:
         backend.submit_batch.side_effect = None
         backend.get_results.return_value = [
             {"links": [{"source_id": a.id, "target_id": b.id, "link_type": "causal"}]},
-            {"patterns": []}, None,
+            {"statements": []},
         ]
         assert (await orchestrator.run_cycle(peer.id)).links_created == 1
 
@@ -233,9 +244,9 @@ class TestCycles:
     async def test_new_note_is_checked_against_earlier_ones(self, store):
         """Conflicts must be found between notes from different cycles."""
         peer = await store.create_peer("Max")
-        backend = self._backend([{"links": []}, {"patterns": []}, None])
+        backend = self._backend([{"links": []}, {"statements": []}])
         orchestrator = _orchestrator(store, backend)
-        writer = orchestrator._processor._writer
+        writer = orchestrator._statements._writer
         await writer.save(peer.id, [NewNote(content="I always eat red meat daily")])
         await orchestrator.run_cycle(peer.id)
 
@@ -244,7 +255,7 @@ class TestCycles:
         backend.get_results.side_effect = [
             [{"relations": [{"pair": 1, "relation": "conflict", "quote_a": "always eat red meat",
                              "quote_b": "never eat red meat"}]}],
-            [{"links": []}, {"patterns": []}, None],
+            [{"links": []}, {"statements": []}],
         ]
         result = await orchestrator.run_cycle(peer.id)
         assert result.contradictions_found == 1
@@ -254,11 +265,15 @@ class TestCycles:
         good = {"source_id": a.id, "target_id": b.id, "link_type": "causal"}
         backend = self._backend([
             {"links": ["x", None, good]},
-            {"patterns": [7, {"content": 3}, {"content": "User is calm", "keywords": None}]},
-            {"profile": "text"},
+            {"statements": [7, {"content": 3}, _STATEMENT | {"keywords": None, "evidence": [
+                5, {"n": "x", "quote": "cats"}, {"quote": 3}, *_STATEMENT["evidence"],
+            ]}], "supported": [None, {"id": "S9"}, 4]},
         ])
+        backend.get_results.side_effect = [
+            backend.get_results.return_value, [{"verdicts": [None, {"n": "x"}, *_SUPPORTED["verdicts"]]}],
+        ]
         result = await _orchestrator(store, backend).run_cycle(peer.id)
-        assert (result.links_created, result.patterns_found) == (1, 1)
+        assert (result.links_created, result.statements_found) == (1, 1)
 
 
 async def test_the_real_sdk_takes_a_relation_request(server, gemini):

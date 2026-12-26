@@ -10,7 +10,6 @@ from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.dreamer.gemini_client import GeminiBatchError, GeminiTimeoutError
 from mnemosyne.dreamer.orchestrator import CycleResult, DreamerOrchestrator
 from mnemosyne.dreamer.processor import DreamerProcessor
-from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.zvec_store import ZvecStore
 
@@ -52,7 +51,7 @@ class TestProcessLinks:
         n1 = await store.create_note(peer.id, "Fact one")
         n2 = await store.create_note(peer.id, "Fact two")
 
-        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
+        processor = DreamerProcessor(store)
         results = [
             {
                 "links": [
@@ -82,7 +81,7 @@ class TestProcessLinks:
         # Create the link first
         await store.create_link(n1.id, n2.id, "semantic", strength=0.5)
 
-        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
+        processor = DreamerProcessor(store)
         results = [
             {
                 "links": [
@@ -104,7 +103,7 @@ class TestProcessLinks:
         n1 = await store.create_note(peer.id, "Fact one")
         n2 = await store.create_note(peer.id, "Fact two")
 
-        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
+        processor = DreamerProcessor(store)
         results = [
             {
                 "links": [
@@ -122,7 +121,7 @@ class TestProcessLinks:
         assert count == 0
 
     async def test_skips_missing_fields(self, store, embedder, zvec):
-        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
+        processor = DreamerProcessor(store)
         results = [{"links": [{"source_id": "x"}]}]
         count = await processor.process_links(results)
         assert count == 0
@@ -132,7 +131,7 @@ class TestProcessLinks:
         n1 = await store.create_note(peer.id, "Fact one")
         n2 = await store.create_note(peer.id, "Fact two")
 
-        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
+        processor = DreamerProcessor(store)
         results = [
             {
                 "links": [
@@ -152,112 +151,14 @@ class TestProcessLinks:
         assert links[0].strength == 1.0
 
 
-class TestProcessPatterns:
-    async def test_creates_inference_notes(self, store, embedder, zvec):
-        peer = await store.create_peer("Alice")
-        source = await store.create_note(peer.id, "Original observation")
-
-        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
-        results = [
-            {
-                "patterns": [
-                    {
-                        "content": "User shows a recurring pattern of X",
-                        "keywords": ["pattern", "recurring"],
-                        "supporting_note_ids": [source.id],
-                    }
-                ]
-            }
-        ]
-
-        count = await processor.process_patterns(results, peer.id)
-
-        assert count == 1
-        notes = await store.list_notes(peer.id, note_type="inference")
-        assert len(notes) == 1
-        assert notes[0].provenance == "inferred"
-        assert notes[0].durability == "contextual"
-        assert notes[0].confidence == 0.6
-        assert notes[0].is_buffered is False
-
-    async def test_creates_derived_from_links(self, store, embedder, zvec):
-        peer = await store.create_peer("Alice")
-        source = await store.create_note(peer.id, "Original observation")
-
-        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
-        results = [
-            {
-                "patterns": [
-                    {
-                        "content": "Derived pattern",
-                        "keywords": [],
-                        "supporting_note_ids": [source.id],
-                    }
-                ]
-            }
-        ]
-
-        await processor.process_patterns(results, peer.id)
-
-        inference_notes = await store.list_notes(peer.id, note_type="inference")
-        links = await store.get_links(inference_notes[0].id)
-        derived = [l for l in links if l.link_type == "derived_from"]
-        assert len(derived) == 1
-
-    async def test_skips_empty_content(self, store, embedder, zvec):
-        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
-        results = [{"patterns": [{"content": "", "keywords": []}]}]
-        count = await processor.process_patterns(results, "peer_1")
-        assert count == 0
-
-
 async def test_a_model_cannot_create_a_replacement_or_conflict_as_a_link(store, embedder, zvec):
     peer = await store.create_peer("Alice")
     a, b = [await store.create_note(peer.id, f"Fact {n}") for n in "ab"]
-    processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
+    processor = DreamerProcessor(store)
     assert await processor.process_links([{"links": [
         {"source_id": a.id, "target_id": b.id, "link_type": kind}
         for kind in ("contradicts", "supersedes", "derived_from")
     ]}]) == 0
-
-
-class TestProcessProfile:
-    async def test_updates_peer_profile(self, store, embedder, zvec):
-        peer = await store.create_peer("Alice")
-
-        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
-        profile_data = {
-            "profile": {
-                "identity": ["Name: Alice"],
-                "professional": ["Software engineer"],
-                "communication_style": ["Direct"],
-                "relationships": ["Works with Bob"],
-            }
-        }
-
-        await processor.process_profile(profile_data, peer.id)
-
-        updated = await store.get_peer(peer.id)
-        assert updated.static_profile is not None
-        assert "identity" in updated.static_profile
-        assert updated.profile_updated_at is not None
-
-    async def test_handles_direct_profile_dict(self, store, embedder, zvec):
-        peer = await store.create_peer("Alice")
-
-        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
-        # No nested "profile" key — sections at top level
-        profile_data = {
-            "identity": ["Name: Alice"],
-            "professional": [],
-            "communication_style": [],
-            "relationships": [],
-        }
-
-        await processor.process_profile(profile_data, peer.id)
-
-        updated = await store.get_peer(peer.id)
-        assert updated.static_profile is not None
 
 
 # ── DreamerOrchestrator ───────────────────────────────────────────
@@ -274,9 +175,8 @@ class TestDreamerOrchestrator:
 
         assert result.notes_deduped == 0
         assert result.links_created == 0
-        assert result.patterns_found == 0
+        assert result.statements_found == 0
         assert result.contradictions_found == 0
-        assert result.profile_updated is False
         mock_gemini.submit_batch.assert_not_called()
 
     async def test_full_cycle(
@@ -298,10 +198,7 @@ class TestDreamerOrchestrator:
         )
 
         # Mock Gemini to return results for each request type
-        # The orchestrator sends: link_requests + pattern_requests +
-        #   contradiction_requests + [profile_request]
-        # For a simple case with 3 notes:
-        #   1 link request, 1 pattern request, 0-1 contradiction requests, 1 profile
+        # The orchestrator sends link requests and then statement requests, one each here.
         mock_gemini.get_results.return_value = [
             # Link result
             {
@@ -314,25 +211,7 @@ class TestDreamerOrchestrator:
                     }
                 ]
             },
-            # Pattern result
-            {
-                "patterns": [
-                    {
-                        "content": "User enjoys nature and outdoor activities",
-                        "keywords": ["outdoors", "nature"],
-                        "supporting_note_ids": [n1.id, n2.id],
-                    }
-                ]
-            },
-            # Profile result (may include contradiction results before this)
-            {
-                "profile": {
-                    "identity": ["Name: Alice"],
-                    "professional": [],
-                    "communication_style": [],
-                    "relationships": [],
-                }
-            },
+            {"statements": []},
         ]
 
         orch = DreamerOrchestrator(store, embedder, zvec, mock_gemini, mock_deriver)
@@ -341,10 +220,7 @@ class TestDreamerOrchestrator:
         # Gemini batch was submitted
         mock_gemini.submit_batch.assert_called_once()
 
-        # CycleResult should have non-zero values
-        assert isinstance(result, CycleResult)
-        # At minimum, links or patterns should have been processed
-        # (exact counts depend on result routing which depends on request counts)
+        assert (result.links_created, result.notes_dreamed) == (1, 3)
 
     async def test_batch_failure_returns_partial(
         self, store, embedder, zvec, mock_gemini, mock_deriver
@@ -364,9 +240,8 @@ class TestDreamerOrchestrator:
         assert isinstance(result, CycleResult)
         # Gemini counts should be zero
         assert result.links_created == 0
-        assert result.patterns_found == 0
+        assert result.statements_found == 0
         assert result.contradictions_found == 0
-        assert result.profile_updated is False
 
     async def test_timeout_returns_partial(
         self, store, embedder, zvec, mock_gemini, mock_deriver
@@ -383,41 +258,6 @@ class TestDreamerOrchestrator:
 
         assert isinstance(result, CycleResult)
         assert result.links_created == 0
-        assert result.profile_updated is False
-
-    async def test_profile_updated_flag(
-        self, store, embedder, zvec, mock_gemini, mock_deriver
-    ):
-        peer = await store.create_peer("Alice")
-        await store.create_note(
-            peer.id,
-            "Alice is a software engineer",
-            durability="permanent",
-            importance=0.9,
-        )
-
-        # Single request set: 1 link + 1 pattern + 0 contradiction + 1 profile
-        mock_gemini.get_results.return_value = [
-            {"links": []},      # link result
-            {"patterns": []},   # pattern result
-            # no contradiction results
-            {                   # profile result
-                "profile": {
-                    "identity": ["Software engineer named Alice"],
-                    "professional": ["Works in tech"],
-                    "communication_style": ["Direct"],
-                    "relationships": [],
-                }
-            },
-        ]
-
-        orch = DreamerOrchestrator(store, embedder, zvec, mock_gemini, mock_deriver)
-        result = await orch.run_cycle(peer.id)
-
-        assert result.profile_updated is True
-        updated_peer = await store.get_peer(peer.id)
-        assert updated_peer.static_profile is not None
-        assert updated_peer.profile_updated_at is not None
 
     async def test_dedup_runs_before_batch(
         self, store, embedder, zvec, mock_gemini, mock_deriver
@@ -432,9 +272,7 @@ class TestDreamerOrchestrator:
 
         mock_gemini.get_results.return_value = [
             {"links": []},
-            {"patterns": []},
-            {"profile": {"identity": [], "professional": [],
-                         "communication_style": [], "relationships": []}},
+            {"statements": []},
         ]
 
         orch = DreamerOrchestrator(store, embedder, zvec, mock_gemini, mock_deriver)

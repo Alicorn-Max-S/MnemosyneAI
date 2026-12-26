@@ -5,13 +5,73 @@ which is enough geometry to exercise ranking, dedup, and correction end to end.
 """
 
 import hashlib
+import json
 import re
 
 import numpy as np
 
 from mnemosyne.config import COLBERT_TOKEN_DIM, EMBEDDING_DIM
+from mnemosyne.dreamer.prompts import RELATION_PROMPT, STATEMENT_PROMPT, VERIFY_PROMPT
 from mnemosyne.intelligence.reranker import ColBERTReranker
 from mnemosyne.pipeline.extraction import Extraction, Reply, Source, build
+
+
+# What the second call says of a statement that follows from its quotes.
+SUPPORTED = {
+    "about": "user", "meant": True, "over": False, "adds": None, "verdict": "supported",
+    "same_as": None, "keeps": None,
+}
+
+
+class FakeDreamer:
+    """A Dreamer backend whose answers are written in the test.
+
+    `writes` gets the notes by their words, and returns statements. `judges` gets a
+    statement as the second call sees it, and returns what differs from SUPPORTED, or
+    None for no answer. Relations are "separate" unless `relates` says otherwise.
+    """
+
+    def __init__(self, writes=None, judges=None, relates=None) -> None:
+        self.writes = writes or (lambda numbers, payload: [])
+        self.judges = judges or (lambda item: {})
+        self.relates = relates or (lambda a, b: "separate")
+        self.batches: list[list[dict]] = []
+        self.written: list[dict] = []  # payloads of statement requests
+        self.judged: list[dict] = []   # statements seen by the second call
+
+    async def submit_batch(self, requests: list[dict], name: str) -> str:
+        """Take a batch."""
+        self.batches.append(requests)
+        return name
+
+    async def poll_until_done(self, name: str) -> object:
+        """There is nothing to wait for."""
+        return object()
+
+    async def get_results(self, job: object) -> list[dict | None]:
+        """Answer the last batch."""
+        return [self._reply(request) for request in self.batches[-1]]
+
+    def _reply(self, request: dict) -> dict | None:
+        prompt = request["config"]["system_instruction"]["parts"][0]["text"]
+        payload = json.loads(request["contents"][0]["parts"][0]["text"])
+        if prompt == STATEMENT_PROMPT:
+            self.written.append(payload)
+            reply = self.writes({n["words"]: n["n"] for n in payload["notes"]}, payload)
+            return {"statements": reply} if isinstance(reply, list) else reply
+        if prompt == VERIFY_PROMPT:
+            self.judged += payload["statements"]
+            verdicts = [(s["n"], self.judges(s)) for s in payload["statements"]]
+            return {"verdicts": [
+                {"n": n, **SUPPORTED, **verdict} for n, verdict in verdicts if verdict is not None
+            ]}
+        if prompt == RELATION_PROMPT:
+            return {"relations": [
+                {"pair": p["pair"], "relation": self.relates(p["a"]["words"], p["b"]["words"]),
+                 "quote_a": p["a"]["words"], "quote_b": p["b"]["words"]}
+                for p in payload["pairs"]
+            ]}
+        return {"links": []}
 
 
 def _words(text: str) -> list[str]:

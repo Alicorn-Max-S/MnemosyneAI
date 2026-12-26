@@ -1,6 +1,6 @@
 """How a note is shown: to a model as one dated line, to the user as a card."""
 
-from mnemosyne.config import NOTE_TYPE_INFERENCE, TRUST_EXTERNAL
+from mnemosyne.config import EVIDENCE_SHOWN, NOTE_TYPE_INFERENCE, TRUST_EXTERNAL
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import Message, MessageResult, Note, RetrievalResult
 from mnemosyne.utils.dates import local_time
@@ -94,17 +94,13 @@ def describe(result: RetrievalResult) -> dict[str, object]:
     note = result.note
     # Also next to a clear version: only the passage shows if a wrong word was filled in.
     said_more = result.passage and wording(result.passage) != wording(note.content)
-    event = None
-    if note.event_start and note.event_quote:
-        until = f" to {note.event_end}" if note.event_end else ""
-        event = f"{note.event_quote} = {note.event_start}{until}"
     is_pasted = note.context_message_id is not None and (
         note.context_message_id == note.source_message_id
     )
     is_own = result.context_role == "user"
     return {
         "said_on": result.said_on or _day(note, None),
-        "event": event,
+        "event": _event(note),
         "meaning": note.clear_text,
         "passage": result.passage if said_more else None,
         "passage_corrected_on": result.passage_corrected_on if said_more else None,
@@ -115,12 +111,46 @@ def describe(result: RetrievalResult) -> dict[str, object]:
         "answering": None if is_pasted or is_own else note.context_quote,
         "about": note.context_quote if is_own and not is_pasted else None,
         "about_pasted": note.context_quote if is_pasted else None,
+        "evidence": [
+            {
+                "note_id": e.note.id, "words": e.note.content, "meaning": e.note.clear_text,
+                "said_on": e.said_on, "event": _event(e.note), "disputed_by": e.disputed_by,
+                "replaced_parts": e.replaced_parts,
+            }
+            for e in result.evidence
+        ],
+        "said_otherwise": result.said_otherwise,
     }
+
+
+def _event(note: Note) -> str | None:
+    """Return the real date of something a note mentions, next to its words for it."""
+    if not note.event_start or not note.event_quote:
+        return None
+    until = f" to {note.event_end}" if note.event_end else ""
+    return f"{note.event_quote} = {note.event_start}{until}"
+
+
+def note_fields(result: RetrievalResult) -> dict[str, str]:
+    """Return a note as the Dreamer's prompts describe it."""
+    parts = describe(result)
+    fields = {
+        "on": parts["said_on"],
+        "words": result.note.content,
+        "meaning": parts["meaning"],
+        "when": parts["event"],
+        "answering": parts["answering"],
+        "about": parts["about"] or parts["about_pasted"],
+        "passage": parts["passage"],
+    }
+    return {name: value for name, value in fields.items() if value}
 
 
 def render_note(result: RetrievalResult) -> str:
     """Return a note for a model, dated, with the user's words in quotation marks."""
     note, parts = result.note, describe(result)
+    if parts["evidence"]:
+        return _render_statement(note, parts)
     if note.note_type == NOTE_TYPE_INFERENCE:
         return f"{note.content} (concluded on {parts['said_on']})" + _marks(parts)
     line = f'{parts["said_on"]}, {note.trust}: "{note.content}"'
@@ -140,6 +170,25 @@ def render_note(result: RetrievalResult) -> str:
         line += f" (part of the passage was corrected on {parts['passage_corrected_on']})"
     if parts["passage_replaced_on"]:
         line += f" (part of the passage was replaced on {parts['passage_replaced_on']})"
+    return line + _marks(parts)
+
+
+def _render_statement(note: Note, parts: dict[str, object]) -> str:
+    """Return a statement with the user's words it rests on, and those against it."""
+    line = note.content
+    for evidence in parts["evidence"][:EVIDENCE_SHOWN]:
+        line += f' (from {evidence["said_on"]}: "{evidence["words"]}"'
+        if evidence["meaning"]:
+            line += f", meaning: {evidence['meaning']}"
+        if evidence["event"]:
+            line += f", {evidence['event']}"
+        for part in evidence["replaced_parts"]:
+            line += f', of which "{part["quote"]}" was replaced on {part["on"]}'
+        if evidence["disputed_by"]:
+            line += f', which the assistant disputed: "{evidence["disputed_by"]}"'
+        line += ")"
+    for other in parts["said_otherwise"]:
+        line += f' But on {other["on"]} the user said: "{other["quote"]}"'
     return line + _marks(parts)
 
 

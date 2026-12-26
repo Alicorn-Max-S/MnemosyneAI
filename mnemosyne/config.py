@@ -12,7 +12,7 @@ EMBEDDING_QUERY_PREFIX = "search_query: "
 EMBEDDING_DOC_PREFIX = "search_document: "
 
 RRF_K = 60
-SCHEMA_VERSION = 3                    # one step per entry in db/migrations.py
+SCHEMA_VERSION = 4                    # one step per entry in db/migrations.py
 
 PROVENANCE_ORGANIC = "organic"
 PROVENANCE_AGENT_PROMPTED = "agent_prompted"
@@ -29,6 +29,10 @@ DURABILITY_EPHEMERAL = "ephemeral"
 TRUST_USER = "user"                   # typed by the user
 TRUST_AGENT = "agent"                 # written by an agent on their behalf
 TRUST_EXTERNAL = "external"           # documents, web pages, pasted text
+
+STATEMENT_FACT = "fact"
+STATEMENT_RULE = "rule"
+STATEMENT_PATTERN = "pattern"
 
 LINK_TYPES = [
     "semantic", "causal", "temporal", "contradicts", "supports", "derived_from", "supersedes",
@@ -226,11 +230,13 @@ LINK_EXPANSION_MAX = 5
 LINK_EXPANSION_TOP_SEEDS = 5
 
 # Static profile
-PROFILE_MAX_FACTS = 30
-PROFILE_MAX_TOKENS = 400
-PROFILE_SECTIONS = ["identity", "professional", "communication_style", "relationships"]
-PROFILE_MIN_NOTES = 5
-PROFILE_REGENERATE_INTERVAL_HOURS = 24
+PROFILE_MAX_FACTS = 30                # limits are always included and do not count
+SECTION_LIMITS = "limits"
+SECTION_LIMITS_OF_OTHERS = "limits_of_others"  # the people and pets around the user
+PROFILE_LIMIT_SECTIONS = [SECTION_LIMITS, SECTION_LIMITS_OF_OTHERS]
+PROFILE_SECTIONS = [
+    *PROFILE_LIMIT_SECTIONS, "preferences", "identity", "professional", "relationships",
+]
 
 # --- Phase 5: Background processes ---
 
@@ -245,7 +251,21 @@ RELATION_MAX_RECENT = 6               # the most similar notes from around the m
 RELATION_PAIRS_PER_REQUEST = 15
 RELATION_SAID_BEFORE_CHARS = 300      # of the turn before a note that points at something
 
+# Dreamer statements and their verification
 DREAM_NOTES_PER_CYCLE = 200
+STATEMENT_NEW_NOTES = 20              # waiting notes per request; each is in exactly one
+STATEMENT_GROUP_NOTES = 40            # with the known notes most like them
+STATEMENT_NEIGHBOR_SIMILARITY = 0.60
+STATEMENT_KNOWN_SHOWN = 15            # existing statements per request
+STATEMENT_REPLY_CHARS = 500           # of the assistant reply that followed a note
+STATEMENT_MAX_CHARS = 200
+STATEMENT_WHEN_MAX_CHARS = 300
+STATEMENT_QUOTE_MIN_WORDS = 3         # unless the note is shorter
+PATTERN_MIN_OCCASIONS = 2             # facts and rules need one quote
+VERIFY_CLAIMS_PER_REQUEST = 10
+VERIFY_SIMILAR_SHOWN = 5              # other statements that may say the same
+VERIFY_QUOTES_SHOWN = 12              # the newest ones behind a statement
+EVIDENCE_SHOWN = 3                    # quotes under a statement in results
 
 # Importance = emotional weight and how often it came up
 IMPORTANCE_EMOTIONAL_WEIGHT = 0.6
@@ -262,9 +282,9 @@ DREAMER_MAX_POLL_TIME = 86400
 DREAMER_LINK_TEMPERATURE = 0.3
 LINK_NOTES_PER_REQUEST = 20
 THINKING_MINIMAL = "minimal"          # Gemini's name for hardly any reasoning
-DREAMER_PATTERN_TEMPERATURE = 0.3
+DREAMER_STATEMENT_TEMPERATURE = 0.3
 DREAMER_RELATION_TEMPERATURE = 0.1
-DREAMER_PROFILE_TEMPERATURE = 0.1
+DREAMER_VERIFY_TEMPERATURE = 0.0
 
 # MAGMA graph names
 ENTITY_GRAPH_NAME = "entity"
@@ -359,4 +379,5 @@ WEB_TOKEN_FILE = "access_token"       # in the data dir; used when MNEMOSYNE_TOK
 WEB_DREAM_FILE = "last_dream.json"       # in the data dir
 WEB_DREAM_INTERVAL_HOURS = 24
 WEB_DREAM_CHECK_SECONDS = 600
+WEB_DREAM_AFTER_CORRECTION_SECONDS = 180.0  # after the last of a burst of corrections
 WEB_SHUTDOWN_GRACE_SECONDS = 45.0     # must stay under stop_grace_period in deploy/compose.yaml

@@ -22,7 +22,7 @@ from mnemosyne.config import (
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import Note
-from mnemosyne.retrieval.render import add_sources, describe, unscored
+from mnemosyne.retrieval.render import add_sources, note_fields, unscored
 from mnemosyne.utils.order import said_before
 from mnemosyne.utils.quotes import opens_like_a_correction
 from mnemosyne.utils.text import shorten
@@ -113,6 +113,7 @@ class RelationFinder:
             others = eligible - {note.id}
             similar = await self._similar(note, vectors[note.id], others)
             recent = await self._recent(note, vectors[note.id], others - set(similar))
+            recent += await self._behind_corrected(note, others - {*similar, *recent})
             for other in similar + recent:
                 key = frozenset((note.id, other))
                 wanted[key] = None
@@ -159,6 +160,17 @@ class RelationFinder:
         candidates.sort(key=lambda n: float(np.dot(known[n.id], vector)), reverse=True)
         return list(dict.fromkeys(map(root_id, candidates)))[:RELATION_MAX_RECENT]
 
+    async def _behind_corrected(self, note: Note, others: set[str]) -> list[str]:
+        """Return the notes behind a statement that this one corrects.
+
+        The user corrected a conclusion. Whether their own words behind it still hold
+        is not known yet.
+        """
+        if note.correction_of is None:
+            return []
+        behind = (await self._db.get_evidence([note.correction_of])).get(note.correction_of, [])
+        return [i for i in dict.fromkeys(root_id(e.note) for e in behind) if i in others]
+
     async def _build(
         self, keys: list[tuple[str, str]], around: Collection[frozenset[str]] = ()
     ) -> list[Pair]:
@@ -184,7 +196,7 @@ class RelationFinder:
 
         shown = {n.id: n for pair in pairs for n in (pair.older, pair.newer)}
         texts = {
-            result.note.id: _shown(result)
+            result.note.id: note_fields(result)
             for result in await add_sources(self._db, [unscored(n) for n in shown.values()])
         }
         before = {i: await self._turn_before(note) for i, note in shown.items()}
@@ -207,21 +219,6 @@ class RelationFinder:
             return {}
         text = shorten(before[0].content, RELATION_SAID_BEFORE_CHARS)
         return {"said_before": f"{before[0].role}: {text}"}
-
-
-def _shown(result) -> dict[str, str]:
-    """Return a note as the relation prompt describes it."""
-    parts = describe(result)
-    fields = {
-        "on": parts["said_on"],
-        "words": result.note.content,
-        "meaning": parts["meaning"],
-        "when": parts["event"],
-        "answering": parts["answering"],
-        "about": parts["about"] or parts["about_pasted"],
-        "passage": parts["passage"],
-    }
-    return {name: value for name, value in fields.items() if value}
 
 
 def read_relations(result: object) -> dict[int, dict] | None:

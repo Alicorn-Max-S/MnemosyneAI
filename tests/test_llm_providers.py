@@ -9,7 +9,7 @@ import pytest
 
 from mnemosyne.api.memory_api import MemoryAPI
 from mnemosyne.dreamer import ChatBatchClient, GeminiClient, create_dreamer_backend
-from mnemosyne.dreamer.task_builder import build_profile_request
+from mnemosyne.dreamer.task_builder import build_verify_requests
 from mnemosyne.llm import LLMConfigError, get_provider, provider_from_env
 from mnemosyne.pipeline.deriver import Deriver
 from mnemosyne.pipeline.extraction import Source
@@ -176,7 +176,7 @@ class TestDreamerBackend:
             })
 
         deriver._client.post = post
-        request = build_profile_request([], None)
+        request, = build_verify_requests([{"statement": "x"}])
         requests = [{**request, "contents": [{"role": "user", "parts": [{"text": str(i)}]}]}
                     for i in range(6)]
         client = ChatBatchClient(deriver, max_concurrency=2)

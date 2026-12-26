@@ -17,7 +17,7 @@ class TestSchema:
             "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
         )
         tables = {row[0] for row in await cursor.fetchall()}
-        expected = {"config", "peers", "sessions", "messages", "notes", "links", "task_queue", "notes_fts", "peer_profiles", "entity_mentions", "colbert_tokens"}
+        expected = {"config", "peers", "sessions", "messages", "notes", "links", "task_queue", "notes_fts", "entity_mentions", "colbert_tokens"}
         assert expected.issubset(tables)
 
     async def test_indexes_created(self, store):
@@ -33,7 +33,7 @@ class TestSchema:
             "SELECT value FROM config WHERE key = 'schema_version'"
         )
         row = await cursor.fetchone()
-        assert row[0] == "3"
+        assert row[0] == "4"
 
 
 # ── Peers ───────────────────────────────────────────────────────────
@@ -56,10 +56,9 @@ class TestPeers:
 
     async def test_update(self, store):
         peer = await store.create_peer("Bob")
-        updated = await store.update_peer(peer.id, name="Robert", static_profile={"bio": "dev"})
+        updated = await store.update_peer(peer.id, name="Robert", metadata={"bio": "dev"})
         assert updated.name == "Robert"
-        assert updated.static_profile == {"bio": "dev"}
-        assert updated.profile_updated_at is not None
+        assert updated.metadata == {"bio": "dev"}
 
     async def test_list(self, store):
         await store.create_peer("Alice")
@@ -749,13 +748,12 @@ class TestInvalidateNote:
     async def test_no_search_count_or_listing_returns_it(self, store):
         peer = await store.create_peer("Alice")
         seed = await store.create_note(peer.id, "seed", is_buffered=False)
-        wrong = await store.create_note(peer.id, "wrong quantum", durability="permanent")
+        wrong = await store.create_note(peer.id, "wrong quantum")
         await store.create_link(seed.id, wrong.id, "semantic")
         await store.invalidate_note(wrong.id)
 
         assert await store.fts_search("quantum", peer.id) == []
         assert await store.fts_search_ranked("quantum", peer.id) == []
-        assert await store.get_permanent_notes(peer.id) == []
         assert await store.get_linked_notes([seed.id]) == []
         assert await store.get_qvalues(peer.id) == {seed.id: 0.0}
         assert [n.id for n in await store.get_notes_by_qvalue(peer.id)] == [seed.id]

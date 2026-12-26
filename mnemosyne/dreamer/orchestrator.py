@@ -1,4 +1,4 @@
-"""Coordinates a Dreamer cycle: dedup → relations → links and patterns → graph."""
+"""Coordinates a Dreamer cycle: dedup → relations → links and statements → checks → graph."""
 
 import logging
 from collections.abc import Collection
@@ -7,7 +7,9 @@ from dataclasses import dataclass, field
 from mnemosyne.config import (
     DREAM_NOTES_PER_CYCLE,
     LINK_NOTES_PER_REQUEST,
+    PROFILE_LIMIT_SECTIONS,
     RELATION_PAIRS_PER_REQUEST,
+    VERIFY_CLAIMS_PER_REQUEST,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.dreamer.chat_client import ChatBatchClient, Refusal
@@ -15,12 +17,19 @@ from mnemosyne.dreamer.dedup import DedupProcessor
 from mnemosyne.dreamer.gemini_client import GeminiClient, GeminiError
 from mnemosyne.dreamer.processor import DreamerProcessor
 from mnemosyne.dreamer.relations import RelationFinder, read_relations
+from mnemosyne.dreamer.statements import (
+    USER_CORRECTED,
+    Group,
+    StatementMaker,
+    read_statements,
+)
 from mnemosyne.dreamer.task_builder import (
     build_link_requests,
-    build_pattern_requests,
-    build_profile_request,
     build_relation_requests,
+    build_statement_requests,
+    build_verify_requests,
 )
+from mnemosyne.dreamer.verify import Claim, read_verdicts
 from mnemosyne.graph.magma import MAGMAGraph
 from mnemosyne.models import Note
 from mnemosyne.pipeline.note_writer import NoteWriter
@@ -37,9 +46,9 @@ class CycleResult:
     notes_deduped: int = 0
     superseded: int = 0
     links_created: int = 0
-    patterns_found: int = 0
+    statements_found: int = 0
+    statements_rejected: int = 0
     contradictions_found: int = 0
-    profile_updated: bool = False
     # Notes that are done, and those left for this or a later cycle.
     notes_dreamed: int = 0
     notes_waiting: int = 0
@@ -74,7 +83,7 @@ class DreamerOrchestrator:
             zvec: Vector store for similarity search.
             gemini_client: Batch backend, the Gemini Batch API or a chat provider.
             deriver: Deriver API reference (reserved for future use).
-            note_writer: Stores inferences. Built from the stores if not given.
+            note_writer: Stores statements. Built from the stores if not given.
         """
         self._db = db
         self._embedder = embedder
@@ -82,8 +91,9 @@ class DreamerOrchestrator:
         self._gemini = gemini_client
         self._deriver = deriver
         self._dedup = DedupProcessor(db)
-        self._processor = DreamerProcessor(
-            db, note_writer or NoteWriter(db, embedder, zvec)
+        self._processor = DreamerProcessor(db)
+        self._statements = StatementMaker(
+            db, embedder, zvec, note_writer or NoteWriter(db, embedder, zvec)
         )
         self._relations = RelationFinder(db, embedder, zvec)
         self._graph = MAGMAGraph(db)
@@ -93,8 +103,9 @@ class DreamerOrchestrator:
 
         Each step is a batch of its own, because the next needs its results. What a
         step has done stays done when a later one fails. A note is done when every
-        request about its relations and links that contained it was answered. The
-        others wait for another cycle. Never raises for a failed batch.
+        request about its relations, links and statements was answered and whatever was
+        concluded from it has been judged. The others wait for another cycle. Never
+        raises for a failed batch.
 
         Args:
             peer_id: Whose notes to process.
@@ -187,10 +198,10 @@ class DreamerOrchestrator:
     async def _conclude(
         self, peer_id: str, notes: list[Note], result: CycleResult
     ) -> set[str]:
-        """Link the notes that still hold, and look for patterns and the profile in them.
+        """Link the notes that still hold, and draw statements from them.
 
-        Returns the notes whose links failed. Patterns and the profile see all notes
-        at once, so a failure there does not count: everything would be paid twice.
+        Returns the notes of which a request about links or statements failed, or whose
+        statements could not be checked.
         """
         fresh = await self._db.get_notes_by_ids([n.id for n in notes])
         current = await self._current([
@@ -200,40 +211,82 @@ class DreamerOrchestrator:
         ])
         if not current:
             return set()
+        cycle = {n.id for n in current}
         existing_links = [
             link for note in current for link in await self._db.get_links(note.id)
         ]
         link_requests = build_link_requests(current, existing_links)
-        pattern_requests = build_pattern_requests(
-            current, await self._db.list_sessions(peer_id)
-        )
-        peer = await self._db.get_peer(peer_id)
-        profile_request = build_profile_request(
-            await self._current(await self._db.get_permanent_notes(peer_id)),
-            peer.static_profile if peer else None,
-        )
+        groups = await self._statements.groups(peer_id, current, cycle)
         replies = await self._send(
-            link_requests + pattern_requests + [profile_request],
-            f"dreamer-{peer_id}", result,
+            link_requests + build_statement_requests(groups), f"dreamer-{peer_id}", result
         )
-        n_link = len(link_requests)
-        links, patterns = replies[:n_link], replies[n_link:-1]
-
+        links, drawn = replies[:len(link_requests)], replies[len(link_requests):]
         result.links_created = await self._processor.process_links(
             [r for r in links if r is not None]
         )
-        result.patterns_found = await self._processor.process_patterns(
-            [r for r in patterns if r is not None], peer_id
-        )
-        if replies[-1] is not None:
-            await self._processor.process_profile(replies[-1], peer_id)
-            result.profile_updated = True
         size = LINK_NOTES_PER_REQUEST
-        return {
+        failed = {
             note.id for i, reply in enumerate(links)
             if reply is None or not isinstance(reply.get("links"), list)
             for note in current[i * size:(i + 1) * size]
         }
+        if result.stopped is not None:
+            return failed
+
+        refused = await self._judge(peer_id, groups, drawn, result, failed)
+        # A limit is worth a second try: the model is told what was wrong with it.
+        again = [
+            c for c in refused
+            if c.section in PROFILE_LIMIT_SECTIONS and c.adds_to is None
+            and c.refused != USER_CORRECTED
+        ]
+        wanted = {note_id for c in again for note_id, _ in c.cited} & cycle
+        if not wanted or result.stopped is not None:
+            return failed
+        groups = await self._statements.groups(
+            peer_id, [n for n in current if n.id in wanted], cycle, refused=again
+        )
+        if groups:
+            drawn = await self._send(
+                build_statement_requests(groups), f"limits-{peer_id}", result
+            )
+            if result.stopped is None:
+                await self._judge(peer_id, groups, drawn, result, failed)
+        return failed
+
+    async def _judge(
+        self, peer_id: str, groups: list[Group], replies: list[dict | None],
+        result: CycleResult, failed: set[str],
+    ) -> list[Claim]:
+        """Check what the replies claim, store what stands, and return what was refused.
+
+        Notes whose claims nobody could judge are added to `failed`.
+        """
+        for group, reply in zip(groups, replies):
+            if read_statements(reply, group) is None:
+                failed |= group.new
+        claims = await self._statements.check(peer_id, groups, replies)
+        refused = [c for c in claims if c.refused is not None]
+        result.statements_rejected += len(refused)
+        claims = [c for c in claims if c.refused is None]
+        if not claims:
+            return refused
+        answers = await self._send(
+            build_verify_requests(await self._statements.questions(peer_id, claims)),
+            f"verify-{peer_id}", result,
+        )
+        size = VERIFY_CLAIMS_PER_REQUEST
+        read = [read_verdicts(answer) or {} for answer in answers]
+        counts = await self._statements.process_statements(
+            peer_id, claims, [read[i // size].get(i % size + 1) for i in range(len(claims))]
+        )
+        result.statements_found += counts.stored
+        result.statements_rejected += counts.refused
+        failed |= counts.unanswered
+        return refused + [
+            c for c in claims
+            if c.refused is not None and not {e.note.id for e in c.evidence} & counts.unanswered
+        ]
 
     async def _current(self, notes: list[Note]) -> list[Note]:
         """Leave out the notes of which nothing holds any more."""
