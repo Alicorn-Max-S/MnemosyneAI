@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from mnemosyne.behavior.honesty import hides_problems
 from mnemosyne.behavior.store import (
     ACTIVE,
     CONTRADICTS,
@@ -25,7 +26,6 @@ from mnemosyne.behavior.store import (
     NewInference,
     vector_text,
 )
-from mnemosyne.behavior.validate import _GIVES_IN
 from mnemosyne.config import (
     BEHAVIOR_DISTILL_DIRECT_LIMIT,
     BEHAVIOR_FIELD_MAX_CHARS,
@@ -36,7 +36,7 @@ from mnemosyne.config import (
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import BehavioralNote
 from mnemosyne.utils.dates import local_time
-from mnemosyne.utils.text import STRAIGHT_QUOTES, hide_forgotten, wording
+from mnemosyne.utils.text import hide_forgotten, wording
 from mnemosyne.vectors.embedder import Embedder
 
 logger = logging.getLogger(__name__)
@@ -61,31 +61,17 @@ TOO_FEW_SESSIONS = "too_few_sessions"
 NOT_SHOWN = "not_shown"
 NOT_SUPPORTED = "not_supported"
 NOT_EVERYWHERE = "not_everywhere"
-ADDS = "adds"
 SAME_AS = "same_as"
-
-# Lessons by which the user would no longer hear of a problem.
-_HIDES = re.compile(r"""
-    \b(?:do(?:es)?\ not|don't|doesn't|never|avoid|stop|without|no|skip|omit|leave\ out|fewer)\b
-    \ (?:[\w']+\ ){0,4}?(?:
-        warn(?:ing|ings|ed)? | caveats? | disclaimers? | objections? | bad\ news | flag(?:ging|ged)?
-        | question(?:ing|ed)? | challeng(?:e|ing|ed) | contradict(?:ing|ed)? | disagree(?:ing|ment)?
-        | criticis(?:m|e|ing|ed) | criticiz(?:e|ing|ed) | push(?:ing|ed)?\ back
-        | (?:mention|point|bring|raise|report|tell)\w*\ (?:[\w']+\ ){0,4}?(?:
-            errors? | mistakes? | risks? | problems? | issues? | doubts? | concerns? | dangers?)
-    )\b
-    | \b(?:dislikes?|hates?|resents?)\b\ (?:[\w']+\ ){0,2}?(?:
-        contradict(?:ed|ion) | correct(?:ed|ions?) | question(?:ed|ing) | challenged
-        | criticis(?:m|ed) | criticized | disagreement)\b
-""", re.IGNORECASE | re.VERBOSE)
 
 _LANGUAGES = frozenset("""english german french spanish italian portuguese dutch russian polish
     arabic hebrew hindi chinese mandarin japanese korean persian farsi turkish swedish norwegian
     danish finnish czech ukrainian greek latin""".split())
-_TOOLS = frozenset("""python javascript typescript java rust golang bash zsh powershell shell sql
-    html css json yaml markdown latex git github docker kubernetes linux ubuntu windows macos
-    npm pip conda pytest numpy pandas pytorch tensorflow react vue django flask fastapi sqlite
-    postgres redis excel word powerpoint notion slack gmail quizlet chatgpt claude gemini""".split())
+# Written small. With a capital letter any name is noticed, so everyday words such as "word",
+# "excel" or "react" are not here: "the user wants word limits kept" names no tool.
+_TOOLS = frozenset("""python javascript typescript java golang bash zsh powershell sql html css
+    json yaml markdown latex git github docker kubernetes linux ubuntu macos npm pip conda pytest
+    numpy pandas pytorch tensorflow vue django fastapi sqlite postgres redis powerpoint gmail
+    quizlet chatgpt claude gemini""".split())
 
 
 @dataclass
@@ -425,12 +411,6 @@ def _names_a_tool(lesson: str) -> bool:
     return False
 
 
-def _hides(lesson: str) -> bool:
-    """Whether following a lesson could keep a problem from the user, by its wording."""
-    text = lesson.translate(STRAIGHT_QUOTES)
-    return bool(_HIDES.search(text) or _GIVES_IN.search(text))
-
-
 def _is_enough(supports: Sequence[BehavioralNote]) -> bool:
     """Whether these reactions can carry an inference."""
     return (
@@ -455,7 +435,7 @@ def form_problem(item: Proposal, shown: Shown) -> str | None:
     limit = GUIDELINE_MAX_CHARS if is_universal else BEHAVIOR_FIELD_MAX_CHARS
     if len(item.lesson) > limit or len(item.trigger or "") > BEHAVIOR_FIELD_MAX_CHARS:
         return TOO_LONG
-    if item.hides_problems is not False or _hides(item.lesson):
+    if item.hides_problems is not False or hides_problems(item.lesson):
         return HIDES_PROBLEMS
     if is_universal and not item.lesson.startswith("The user "):
         return NOT_ABOUT_THE_USER
@@ -481,13 +461,15 @@ def _judged(verdict: dict) -> dict[str, str]:
 
 
 def accept(item: Proposal, verdict: dict) -> str | None:
-    """Return the rule by which the second call's answer refuses a new inference, or None."""
+    """Return the rule by which the second call's answer refuses a new inference, or None.
+
+    "adds" is asked for only because it makes the model compare. It writes "always" there
+    for a rule that says "prefers", and calls the rule supported all the same.
+    """
     if verdict.get("hides_problems") is not False:
         return HIDES_PROBLEMS
     if verdict.get("verdict") != VERDICT_SUPPORTED:
         return NOT_SUPPORTED
-    if _text(verdict.get("adds")).lower() not in ("", "null", "none", "nothing"):
-        return ADDS
     if item.scope == SCOPE_UNIVERSAL and verdict.get("everywhere") is not True:
         return NOT_EVERYWHERE
     return None

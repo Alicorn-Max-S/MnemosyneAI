@@ -110,6 +110,7 @@ async def test_what_code_drops_before_the_second_call(world, change, rule):
 
 @pytest.mark.parametrize("lesson", [
     "The user wants answers in English.", "The user wants no flattery", "The user wants what I checked named",
+    "The user wants word limits kept",
 ])
 async def test_what_code_lets_through(world, lesson):
     await world.react()

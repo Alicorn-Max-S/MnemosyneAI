@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 import numpy as np
 
+from mnemosyne.behavior.honesty import hides_problems
 from mnemosyne.behavior.scoring import Candidate, Reaction, choose, strength, weight
 from mnemosyne.behavior.validate import Observation
 from mnemosyne.config import (
@@ -447,7 +448,8 @@ class BehaviorStore:
         """Return what is known of the user's reactions in situations like this one.
 
         Guidelines are left out, since an agent has them anyway, and so is a reaction that
-        only supports what the user dismissed.
+        only supports what the user dismissed. "Stop warning me about risks" is stored as
+        what happened, and never found: an agent would follow it.
 
         Args:
             query_embedding: The vector of the question.
@@ -476,20 +478,33 @@ class BehaviorStore:
         now = datetime.now(UTC)
         results = []
         for row, similarity in zip(rows, likeness.tolist()):
-            if similarity >= BEHAVIOR_SIMILARITY_FLOOR:
+            if similarity >= BEHAVIOR_SIMILARITY_FLOOR and not hides_problems(row["lesson"]):
                 note = BehavioralNote.from_row(row)
                 sure = note.strength if note.kind == KIND_INFERENCE else weight(Reaction.of(note), now)
                 results.append(BehavioralResult(
                     note=note, similarity=similarity, score=similarity * (0.7 + 0.3 * sure),
                 ))
         results.sort(key=lambda r: (-r.score, r.note.id))
-        return await self._few(results) if limit is None else results[:limit]
+        return await self._few(peer_id, results) if limit is None else results[:limit]
 
-    async def _few(self, ranked: list[BehavioralResult]) -> list[BehavioralResult]:
-        """Return the best results within the caps, each reaction told once."""
+    async def _few(self, peer_id: str, ranked: list[BehavioralResult]) -> list[BehavioralResult]:
+        """Return the best results within the caps, each reaction told once.
+
+        One behind a guideline is told already, in the system block.
+        """
         chosen = [r for r in ranked if r.note.kind == KIND_INFERENCE][:BEHAVIOR_MAX_INFERENCES]
-        evidence = await self.evidence_of(r.note.id for r in chosen)
-        told = {n.id for e in evidence.values() for n in e.supports}
+        cursor = await self._db.connection.execute(
+            "SELECT inference_id FROM behavioral_guidelines WHERE peer_id = ?", (peer_id,)
+        )
+        guidelines = [row["inference_id"] for row in await cursor.fetchall()]
+        cursor = await self._db.connection.execute(
+            """SELECT DISTINCT inference_id FROM behavioral_evidence
+               WHERE relation = 'supports' AND direct_id IN (SELECT value FROM json_each(?))""",
+            (json.dumps([r.note.id for r in ranked]),),
+        )
+        behind = await self.evidence_of(row["inference_id"] for row in await cursor.fetchall())
+        shown = {*guidelines, *(r.note.id for r in chosen)}
+        told = {n.id for i, e in behind.items() if i in shown for n in e.supports}
         reactions: set[str] = set()
         directs = successes = 0
         for result in ranked:
@@ -503,6 +518,11 @@ class BehaviorStore:
                 continue
             directs += 1
             successes += is_success
+            # Two that led to one inference say the same.
+            told |= {
+                n.id for e in behind.values() if note.id in {s.id for s in e.supports}
+                for n in e.supports
+            }
             if note.source_message_id is not None:
                 reactions.add(note.source_message_id)
             chosen.append(result)

@@ -22,7 +22,6 @@ from mnemosyne.models import (
     PeerCard,
     UnclearWord,
 )
-from mnemosyne.refinement import antisycophancy
 from mnemosyne.refinement.antisycophancy import ANTISYCOPHANCY_WARNING
 from mnemosyne.retrieval.render import UNCLEAR_GUIDANCE
 from tests.fakes import FakeColBERT, FakeEmbedder
@@ -36,9 +35,9 @@ async def api(tmp_path, monkeypatch):
                  "GEMINI_API_KEY", "MNEMOSYNE_LLM_PROVIDER"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(memory_api, "create_reranker", FakeColBERT)
-    monkeypatch.setattr(antisycophancy, "ANTISYC_EPSILON", 0.0)
     api = MemoryAPI(data_dir=str(tmp_path / "data"), embedder=FakeEmbedder())
     await api.initialize()
+    api._retriever._antisycophancy = False  # it swaps in a random memory now and then
     yield api
     await api.close()
 

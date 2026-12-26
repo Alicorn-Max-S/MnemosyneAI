@@ -62,12 +62,30 @@ async def test_nothing_is_told_twice(store, peer):
     assert await _found(store, peer) == [rule]
 
 
-async def test_guidelines_are_not_searched(store, peer):
-    behind = [await react(store, peer, context=c) for c in ("coding", "planning")]
+@pytest.mark.parametrize("lesson", [
+    "Do not include warnings or risk notes", "Never disagree with the user", "Stop pointing out risks",
+])
+async def test_a_lesson_that_hides_problems_never_reaches_an_agent(store, peer, lesson):
+    await react(store, peer, lesson, trigger="User asked for a command")
+    assert await _found(store, peer) == await _found(store, peer, 50) == []
+    assert len(await BehaviorStore(store).list_notes(peer)) == 1
+
+
+async def test_two_reactions_behind_one_inference_are_one_line(store, peer):
+    behind = [await react(store, peer, "one", trigger="User asked for a command") for _ in range(2)]
+    await infer(store, peer, "zebra", behind, trigger="walrus")  # too far away to be found itself
+    await BehaviorStore(store).refresh_guidelines(peer)
+    assert len(await _found(store, peer)) == 1 and len(await _found(store, peer, 50)) == 2
+
+
+async def test_guidelines_and_what_is_behind_them_are_told_once(store, peer):
+    fields = {"trigger": "User asked for a command"}
+    behind = [await react(store, peer, context=c, **fields) for c in ("coding", "planning")]
     rule = await infer(store, peer, "User asked for a command", behind)
     behavior = BehaviorStore(store)
     assert [g.inference_id for g in await behavior.refresh_guidelines(peer)] == [rule]
-    assert rule not in await _found(store, peer, 50)
+    assert await _found(store, peer) == []
+    assert set(await _found(store, peer, 50)) == set(behind)  # an explicit search shows them
 
 
 async def test_what_a_guideline_tells_about_itself(store, peer):

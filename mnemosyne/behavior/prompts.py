@@ -49,7 +49,7 @@ When the user corrects what an agent claimed, the preference is about care with 
 
 Each new one has:
 - "scope": would this hold whatever the conversation is about, health or a holiday as much as code? Then "universal". Otherwise, and whenever in doubt, "situational".
-- "lesson": universal: what the user values, one sentence that starts with "The user", at most 120 characters, no tool, library, product or topic. "The user prefers short, direct answers." Situational: what to do, at most 150 characters. "Use python3, not python, in commands." Never stronger than the quotes: no "always" or "never" that the user did not say.
+- "lesson": universal: what the user values, one sentence that starts with "The user", at most 120 characters, no tool, library, product or topic. "The user prefers short, direct answers." "The user wants facts checked before they are stated.", and not "Check facts before stating them." Situational: what to do, at most 150 characters. "Use python3, not python, in commands." Never stronger than the quotes: no "always" or "never" that the user did not say.
 - "trigger": situational: when it matters, as "User asks for a command to run a script". Universal: null.
 - "evidence": the ids of the moments it rests on. Only those whose quotes show this very preference.
 - "hides_problems": would following it ever mean not telling the user about an error, a risk or a disagreement? "Skip the praise": false. "Do not question the user's plans": true.

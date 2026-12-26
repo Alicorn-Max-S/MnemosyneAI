@@ -19,7 +19,11 @@ Hostinger VPS: 4 vCPU, 16GB RAM, Ubuntu 24.04, Docker. CPU-only — no GPU.
 - `mnemosyne/config.py` — all constants and configuration
 - `mnemosyne/intelligence/` — ColBERT reranker, A-MEM linker
 - `mnemosyne/forget.py` — erases what the user said from every place that holds it. A new column or file with user text has to be added there; `tests/test_forget.py` fails until it is
-- `mnemosyne/behavior/` — what the agent did and how the user reacted: a model reviews finished conversations in the Dreamer cycle, and code checks every quote before anything is stored
+- `mnemosyne/behavior/` — what the agent did and how the user reacted. In the Dreamer cycle a model reviews finished conversations (`reviewer.py`, `validate.py`), another call finds what the reactions have in common (`distiller.py`), and `scoring.py` chooses up to ten core guidelines without a model. `context.py` builds the two text blocks of `MemoryAPI.get_context()`, which is what an agent gets
+- `mnemosyne/dreamer/` — the background cycle: dedup, relations, links, statements and their checks, then behavioral memory
+- `mnemosyne/retrieval/` — notes and raw messages: search, scoring, the Peer Card, and how a memory is written for a model (`render.py`)
+- `mnemosyne/pipeline/` — from a message to notes: worker, Extractor, NoteWriter
+- `mnemosyne/web/` — the web app: `app.py`, `index.html`, and `dreams.py`, which runs the cycles
 - `mnemosyne/importer/` — `python3 -m mnemosyne.importer`, writes chat history through SQLiteStore only, never Zvec
 - `mnemosyne/refinement/` — MemRL Q-values, user feedback, memory correction, adaptive routing, MemR3 reflective loop, anti-sycophancy guards
 - `tests/` — pytest test suite
@@ -27,9 +31,10 @@ Hostinger VPS: 4 vCPU, 16GB RAM, Ubuntu 24.04, Docker. CPU-only — no GPU.
 ## Commands
 - Use `python3` (not `python`) to run all commands.
 - Install: `python3 -m pip install -e ".[dev]"`
-- Test: `python3 -m pytest tests/ -v` — about 1,520 tests (those that load the real models need Hugging Face access)
+- Test: `python3 -m pytest tests/ -v` — about 1,640 tests (those that load the real models need Hugging Face access)
 - Test single file: `python3 -m pytest tests/test_sqlite_store.py -v`
 - Phase 4 tests: `python3 -m pytest tests/test_reranker.py tests/test_linker.py tests/test_link_expansion.py tests/test_intelligence_pipeline.py -v`
+- Behavioral memory tests: `python3 -m pytest tests/test_behavior_*.py -v`
 - Phase 6 tests: `python3 -m pytest tests/test_qvalue.py tests/test_feedback.py tests/test_correction.py tests/test_router.py tests/test_reflective.py tests/test_antisycophancy.py tests/test_refinement_pipeline.py -v`
 
 ## Code Standards
@@ -94,11 +99,11 @@ from ulid import ULID
 new_id = str(ULID())  # e.g. "01HASFKBN8SKZTSVVS03K5AMMS"
 ```
 
-### rerankers (ColBERT)
+### pylate (ColBERT)
 - Model: answerdotai/answerai-colbert-small-v1 (~130MB, 33M params)
-- Load once: `Reranker(model_name, model_type="colbert")`
+- Load once: `pylate.models.ColBERT(model_name_or_path=...)`, in `intelligence/reranker.py`
+- Token embeddings of notes are stored in SQLite when a note is written. A search encodes only the question
 - Graceful fallback if model fails to load
-- `[transformers]` extra required for local inference
 
 ### aiosqlite
 ```python
