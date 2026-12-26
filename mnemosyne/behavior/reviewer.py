@@ -9,6 +9,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 
+from mnemosyne.behavior.recheck import recheck, shown_text, to_check
 from mnemosyne.behavior.signals import (
     NextSession,
     Signal,
@@ -29,16 +30,14 @@ from mnemosyne.behavior.validate import (
     validate,
 )
 from mnemosyne.config import (
-    BEHAVIOR_ASSISTANT_CHARS,
     BEHAVIOR_REVIEW_CHUNK_CHARS,
     BEHAVIOR_REVIEW_OVERLAP,
-    BEHAVIOR_USER_CHARS,
     SIGNAL_EMBED_CHARS,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import Message
 from mnemosyne.utils.dates import local_time
-from mnemosyne.utils.text import hide_forgotten, shorten
+from mnemosyne.utils.text import hide_forgotten
 from mnemosyne.vectors.embedder import Embedder
 
 logger = logging.getLogger(__name__)
@@ -86,7 +85,7 @@ class _Chunk:
                 entry["seen"] = True
             if fired := [f"{s.kind}: {s.detail}" for s in self.shown.signals if s.message_number == n]:
                 entry["signals"] = fired
-            entries.append(entry | {"text": _shown_text(message)})
+            entries.append(entry | {"text": shown_text(message)})
         first = messages[0]
         day = local_time(first.created_at, first.metadata.get("timezone")).date().isoformat()
         return {"date": day, "messages": entries}
@@ -104,28 +103,43 @@ class SessionReviewer:
         """Return the conversations that wait for a review, the latest first."""
         return await self._store.sessions_to_review(peer_id)
 
-    async def review(self, session_ids: Sequence[str], send: Send) -> ReviewResult:
+    async def review(self, session_ids: Sequence[str], send: Send, check: Send) -> ReviewResult:
         """Review conversations, and store what was seen in them.
 
         A conversation is reviewed once every part of it got a usable answer, also when
-        there was nothing to see. The others are listed as failed.
+        there was nothing to see, and its notes were looked at a second time. The others
+        are listed as failed.
+
+        Args:
+            session_ids: Which conversations.
+            send: Asks what was seen in conversations.
+            check: Asks whether notes read the user right. See recheck.py.
 
         Raises:
-            GeminiError: Whatever `send` raises when a batch fails as a whole.
+            GeminiError: Whatever `send` or `check` raises when a batch fails as a whole.
         """
         result = ReviewResult()
         reviews = [r for i in session_ids if (r := await self._store.begin_review(i)) is not None]
         chunks = [_split(review, await self._signals(review)) for review in reviews]
         payloads = [c.payload for parts in chunks for c in parts]
         replies = iter(await send(payloads) if payloads else [])
+        seen: list[tuple[Review, list[Checked]]] = []
         for review, parts in zip(reviews, chunks):
             answers = [next(replies) for _ in parts]
             if any(read_observations(answer) is None for answer in answers):
                 result.failed_session_ids.append(review.session.id)
                 continue
+            seen.append((review, [validate(a, c.shown) for a, c in zip(answers, parts)]))
+        found = [[o for part in checked for o in part.observations] for _, checked in seen]
+        payloads = [to_check(r.messages, notes) for (r, _), notes in zip(seen, found) if notes]
+        verdicts = iter(await check(payloads) if payloads else [])
+        for (review, checked), notes in zip(seen, found):
+            judged = recheck(next(verdicts), review.messages, notes) if notes else ([], [])
+            if judged is None:
+                result.failed_session_ids.append(review.session.id)
+                continue
             try:
-                checked = [validate(answer, c.shown) for answer, c in zip(answers, parts)]
-                await self._store_one(review, checked, result)
+                await self._store_one(review, checked, *judged, result)
             except Exception:
                 logger.warning("Could not store a review", exc_info=True)
                 result.failed_session_ids.append(review.session.id)
@@ -137,10 +151,11 @@ class SessionReviewer:
         return result
 
     async def _store_one(
-        self, review: Review, checked: list[Checked], result: ReviewResult
+        self, review: Review, checked: list[Checked], notes: list[Observation],
+        dropped: list[Dropped], result: ReviewResult,
     ) -> None:
         """Store what holds of one conversation, and count the rest."""
-        found, left_out = keep_best([o for c in checked for o in c.observations])
+        found, left_out = keep_best(notes)
         vectors = await self._embed([vector_text(o.trigger, o.lesson) for o in found])
         if not await self._store.save_review(review, found, vectors):
             return  # it is gone, or no longer to be reviewed
@@ -150,6 +165,7 @@ class SessionReviewer:
         result.standing_cleared += sum(c.standing_cleared for c in checked)
         session_id = review.session.id
         result.dropped += [(session_id, item) for c in checked for item in c.dropped]
+        result.dropped += [(session_id, item) for item in dropped]
         result.dropped += [(session_id, Dropped(OVER_THE_LIMIT, None))] * left_out
 
     async def _signals(self, review: Review) -> list[Signal]:
@@ -177,12 +193,6 @@ def _embedded_text(message: Message) -> str:
     return hide_forgotten(message.content[:SIGNAL_EMBED_CHARS])
 
 
-def _shown_text(message: Message) -> str:
-    """Return a message as the model sees it, head and tail if it is long."""
-    limit = BEHAVIOR_USER_CHARS if message.role == "user" else BEHAVIOR_ASSISTANT_CHARS
-    return shorten(hide_forgotten(message.content), limit)
-
-
 def _split(review: Review, signals: list[Signal]) -> list[_Chunk]:
     """Divide what is new into parts, each with a few messages before it as context.
 
@@ -194,7 +204,7 @@ def _split(review: Review, signals: list[Signal]) -> list[_Chunk]:
     parts: list[list[int]] = []
     size = 0
     for n in new:
-        length = len(_shown_text(numbered[n]))
+        length = len(shown_text(numbered[n]))
         if not parts or size + length > BEHAVIOR_REVIEW_CHUNK_CHARS:
             parts.append([])
             size = 0

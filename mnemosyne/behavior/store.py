@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 KIND_DIRECT = "direct"
 KIND_INFERENCE = "inference"
+ELSEWHERE = " (in something that is not part of the conversation)"
 SCOPE_UNIVERSAL = "universal"
 SCOPE_SITUATIONAL = "situational"
 ACTIVE = "active"
@@ -204,7 +205,8 @@ class BehaviorStore:
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         generate_id(), session.peer_id, KIND_DIRECT, item.valence, item.context,
-                        item.trigger, item.behavior, item.reaction, item.behavior_quote,
+                        item.trigger, item.behavior + (ELSEWHERE if item.is_elsewhere else ""),
+                        item.reaction, item.behavior_quote,
                         item.reaction_quote, item.lesson, item.confirmation,
                         item.is_standing_instruction, json.dumps(item.signals), session.id,
                         item.behavior_message.id,
