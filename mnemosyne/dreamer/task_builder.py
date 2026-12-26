@@ -144,7 +144,7 @@ def build_relation_requests(pairs: list[Pair]) -> list[dict]:
 
 
 def build_statement_requests(groups: list[Group]) -> list[dict]:
-    """Build a request per group of notes that asks what several of them share.
+    """Build a request per group of notes that asks what they say about the user.
 
     Reasoning is off: it found the same facts and took three times as long.
     """
