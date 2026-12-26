@@ -205,6 +205,24 @@ async def test_same_is_refused_when_code_sees_a_difference(world, first, second,
     assert (result.notes_deduped, result.superseded) == (0, 0)
 
 
+@pytest.mark.parametrize(("first", "second", "clear", "merged"), [
+    # Said one after the other about the same company. A merge hid the worry.
+    ("did mean Acme Auctions", "My aunt is rightly worried about giving them her passport",
+     "My aunt is rightly worried about giving Acme Auctions her passport", 0),
+    ("I row", "I row every day before work with my sister in Leeds", None, 0),
+    ("I don't eat meat", "I'm a vegetarian", None, 0),  # true, and no harm done
+    ("I can't stand coriander", "coriander is disgusting to me", None, 1),
+    ("I love hiking in the mountains", "Mountain hikes are my favourite thing", None, 1),
+    ("I drive a Volvo", "it's a Volvo", "my car is a Volvo", 1),
+])
+async def test_same_needs_words_that_show_it(world, first, second, clear, merged):
+    await world.say(first, 1)
+    await world.say(second, 2, clear_text=clear)
+    world.model.answers = {(first, second): "same"}
+    result = await world.dreamer.run_cycle(world.peer_id)
+    assert (first, second) in world.model.asked and result.notes_deduped == merged
+
+
 async def test_two_notes_said_to_differ_are_not_merged_through_a_third(world):
     texts = "I like red wine", "I like red wine much", "I like red wine less"
     for day, text in enumerate(texts, start=1):

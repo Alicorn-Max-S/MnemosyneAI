@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from mnemosyne.config import (
     OFFERED_LINK_TYPES,
     RELATION_PAIRS_PER_REQUEST,
+    RELATION_SAME_MIN_SHARED,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.dreamer.dedup import merge
@@ -22,7 +23,8 @@ from mnemosyne.dreamer.relations import (
     read_relations,
     root_id,
 )
-from mnemosyne.utils.clear import numbers
+from mnemosyne.models import Note
+from mnemosyne.utils.clear import content_words, numbers
 from mnemosyne.utils.quotes import find_quote, opens_like_a_correction, says_it_changed
 from mnemosyne.utils.text import wording
 from mnemosyne.utils.unclear import words_in
@@ -55,6 +57,16 @@ class _Verdict:
     relation: str
     quote_a: str | None = None
     quote_b: str | None = None
+
+
+def _shares_words(first: Note, second: Note) -> bool:
+    """Whether the words of two notes show that neither says more than the other.
+
+    A merge hides a note, so a model's word is not enough. A repeat in quite other words
+    ("I'm a vegetarian") stays a note of its own, which does little harm.
+    """
+    a, b = content_words(first.search_text), content_words(second.search_text)
+    return len(a & b) >= RELATION_SAME_MIN_SHARED * max(len(a), len(b), 1)
 
 
 def _check(pair: Pair, entry: dict) -> _Verdict:
@@ -104,7 +116,10 @@ def _check(pair: Pair, entry: dict) -> _Verdict:
             numbers(older.search_text) == numbers(newer.search_text)
             and (older.event_start, older.event_end) == (newer.event_start, newer.event_end)
             and older.trust == newer.trust
+            and _shares_words(older, newer)
         )
+        if not is_repeat:
+            logger.info("Dropped a merge: the notes do not visibly say the same")
         return _Verdict(pair, relation, *quotes) if is_repeat else separate
     if wording(quotes[0]) == wording(quotes[1]):  # the same words change nothing
         return separate

@@ -39,7 +39,8 @@ async def api(tmp_path, monkeypatch):
                  "GEMINI_API_KEY", "MNEMOSYNE_LLM_PROVIDER"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(memory_api, "create_reranker", FakeColBERT)
-    monkeypatch.setattr("mnemosyne.refinement.antisycophancy.ANTISYC_EPSILON", 0.0)
+    # No memory is swapped for a random one.
+    monkeypatch.setattr("mnemosyne.refinement.antisycophancy.random.random", lambda: 1.0)
     api = MemoryAPI(str(tmp_path / "data"), embedder=FakeEmbedder())
     await api.initialize()
     api._deriver = _Model()

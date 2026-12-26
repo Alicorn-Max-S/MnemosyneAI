@@ -93,7 +93,8 @@ def _stand_ins(monkeypatch):
         return reranker
 
     monkeypatch.setattr(memory_api, "create_reranker", _reranker)
-    monkeypatch.setattr("mnemosyne.refinement.antisycophancy.ANTISYC_EPSILON", 0.0)
+    # No memory is swapped for a random one.
+    monkeypatch.setattr("mnemosyne.refinement.antisycophancy.random.random", lambda: 1.0)
 
 
 @pytest.fixture

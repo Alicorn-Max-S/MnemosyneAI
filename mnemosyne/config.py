@@ -267,6 +267,7 @@ RELATION_MAX_NEIGHBORS = 5
 RELATION_PRECEDING_MESSAGES = 3       # a short correction rarely resembles what it corrects
 RELATION_MAX_RECENT = 6               # the most similar notes from around the message, no floor
 RELATION_PAIRS_PER_REQUEST = 15
+RELATION_SAME_MIN_SHARED = 0.5        # of the telling words of the note with more of them
 RELATION_SAID_BEFORE_CHARS = 300      # of the turn before a note that points at something
 
 # Dreamer statements and their verification
