@@ -216,7 +216,7 @@ class DreamerOrchestrator:
         Waits while many conversations still do: an import is then distilled in a few steps
         instead of one per cycle, with reactions from different contexts side by side. One
         whose review failed does not count, or it would hold this up for good. The guidelines
-        are chosen in every cycle, since the evidence for them ages.
+        are chosen in every cycle: evidence may have been forgotten, and support gone stale.
         """
         waiting: list[str] = []
         try:
