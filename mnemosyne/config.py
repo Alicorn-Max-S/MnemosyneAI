@@ -148,7 +148,6 @@ BEHAVIOR_REVIEW_OVERLAP = 6           # messages repeated between chunks, and be
 BEHAVIOR_ASSISTANT_CHARS = 1_500      # assistant turns keep head and tail
 BEHAVIOR_USER_CHARS = 6_000           # so do user turns: one pasted log can be longer than all else
 BEHAVIOR_REVIEW_TEMPERATURE = 0.1
-BEHAVIOR_REVIEW_REASONS = True
 BEHAVIOR_MAX_PER_SESSION = 8
 BEHAVIOR_FIELD_MAX_CHARS = 200
 BEHAVIOR_QUOTE_MAX_CHARS = 500        # as the model gives it, before it is widened

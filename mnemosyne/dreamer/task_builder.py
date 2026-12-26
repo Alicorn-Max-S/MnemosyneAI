@@ -5,7 +5,6 @@ import logging
 
 from mnemosyne.behavior.prompts import REVIEW_PROMPT
 from mnemosyne.config import (
-    BEHAVIOR_REVIEW_REASONS,
     BEHAVIOR_REVIEW_TEMPERATURE,
     DREAMER_LINK_TEMPERATURE,
     DREAMER_MAX_OUTPUT_TOKENS,
@@ -181,13 +180,14 @@ def build_review_requests(conversations: list[dict]) -> list[dict]:
     """Build a request per conversation, or part of one, that asks how the user took it.
 
     What is believed about the user already has no place here: the model would find it
-    again.
+    again. Reasoning is off: on 20 conversations it found no more that was right, and cost
+    three times as much.
     """
     logger.info("Built %d review requests", len(conversations))
     return [
         _build_request(
             json.dumps(conversation, ensure_ascii=False),
-            REVIEW_PROMPT, BEHAVIOR_REVIEW_TEMPERATURE, reason=BEHAVIOR_REVIEW_REASONS,
+            REVIEW_PROMPT, BEHAVIOR_REVIEW_TEMPERATURE, reason=False,
         )
         for conversation in conversations
     ]
