@@ -32,7 +32,7 @@ async def store_note_tokens(
     if reranker is None or not notes:
         return False
     try:
-        parts = [(note.id, note.content) for note in notes] + [
+        parts = [(note.id, note.search_text) for note in notes] + [
             (note.id, note.context_description)
             for note in notes if (note.context_description or "").strip()
         ]

@@ -50,7 +50,7 @@ class DedupProcessor:
             clusters: dict[str, list[Note]] = defaultdict(list)
             for note in buffered + await self._db.get_canonical_notes(peer_id):
                 # Without a single word left to compare, a note is only itself.
-                clusters[wording(note.content) or note.id].append(note)
+                clusters[wording(note.search_text) or note.id].append(note)
 
             result = DedupResult(len(buffered), clusters_found=0, notes_merged=0)
             for notes in clusters.values():

@@ -353,3 +353,13 @@ async def test_a_backup_cut_off_by_a_crash_is_deleted_too(old):
     os.utime(leftover, (too_old, too_old))
     await _upgrade(old)
     assert not leftover.exists()
+
+
+async def test_old_and_new_notes_are_found_by_both_their_texts(old):
+    _add_message(old, "m", "I live in Bergen", "I live in Bergen")
+    store = await _open(old)
+    peer_id = (await store.get_note("m-0")).peer_id
+    assert await store.fts_search_ranked('"bergen"', peer_id) == ["m-0"]
+    await store.update_note("m-0", clear_text="I live in Bergen, Norway")
+    assert await store.fts_search_ranked('"norway"', peer_id) == ["m-0"]
+    await store.close()

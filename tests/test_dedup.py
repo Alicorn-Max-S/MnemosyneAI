@@ -3,6 +3,7 @@
 import pytest
 
 from mnemosyne.dreamer.dedup import DedupProcessor, DedupResult
+from mnemosyne.models import NewNote
 from mnemosyne.retrieval.scorer import compute_importance
 from mnemosyne.utils.text import wording
 from mnemosyne.utils.unionfind import UnionFind as _UnionFind
@@ -94,6 +95,16 @@ class TestDedupProcessor:
             await store.create_note(peer.id, content)
         assert (await DedupProcessor(store).run(peer.id)).notes_merged == 0
         assert len(await store.get_canonical_notes(peer.id)) == 2
+
+    async def test_the_same_words_about_different_things_stay_separate(self, store):
+        peer = await store.create_peer("me")
+        roof, again, phone = await store.create_notes(peer.id, [
+            NewNote(content="I'm saving for a new one", clear_text=f"I'm saving for a new {thing}")
+            for thing in ("roof", "roof", "phone")
+        ])
+        assert (await DedupProcessor(store).run(peer.id)).notes_merged == 1
+        assert (await store.get_note(again.id)).canonical_note_id == roof.id
+        assert (await store.get_note(phone.id)).canonical_note_id is None
 
     async def test_the_earliest_note_is_canonical_and_sums_evidence(self, store):
         peer = await store.create_peer("Alice")

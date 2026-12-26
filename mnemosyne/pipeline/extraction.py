@@ -15,6 +15,7 @@ from mnemosyne.config import (
     SHORT_REPLY_MAX_WORDS,
 )
 from mnemosyne.pipeline.message_index import chunk_spans
+from mnemosyne.utils.clear import clear_problem
 from mnemosyne.utils.dates import event_problem
 from mnemosyne.utils.quotes import (
     Span,
@@ -79,6 +80,8 @@ class Excerpt:
     context_message_id: str | None = None
     context_quote: str | None = None
     is_confirmation: bool = False
+    clear: str | None = None  # the quote with what it points at filled in
+    quoted: tuple[tuple[Span, str | None], ...] = ()  # what the model named, and made clear
 
 
 @dataclass
@@ -90,6 +93,7 @@ class Extraction:
     fell_back: bool = False  # the whole message was stored as well
     dropped_events: list[str] = field(default_factory=list)  # the reasons
     dropped_as_pasted: int = 0
+    dropped_clear: list[str] = field(default_factory=list)  # the reasons
 
 
 @dataclass
@@ -279,8 +283,43 @@ def _merge(text: str, excerpts: list[Excerpt]) -> list[Excerpt]:
             context_message_id=context.context_message_id,
             context_quote=context.context_quote,
             is_confirmation=any(e.is_confirmation for e in group),
+            quoted=tuple(part for e in group for part in e.quoted),
         ))
     return merged
+
+
+def _propose_clear(text: str, excerpt: Excerpt) -> str | None:
+    """Return the clear version the model gave for a note, or None if it gave none.
+
+    A note made of several quotes gets their clear versions one after the other.
+    Another model could take this step over: whatever it returns is checked next.
+    """
+    parts: dict[str, str | None] = {}
+    for (start, end), clear in sorted(excerpt.quoted, key=lambda q: (q[0][0], -q[0][1])):
+        words = f" {wording(text[start:end])} "
+        if not any(words in f" {wording(other)} " for other in parts):
+            parts[text[start:end]] = clear
+    if not any(parts.values()):
+        return None
+    return ". ".join((c or quote).strip().rstrip(".") for quote, c in parts.items())
+
+
+def _check_clear(
+    source: Source, excerpt: Excerpt, clear: str | None, dropped: list[str]
+) -> str | None:
+    """Return a proposed clear version, or None if it adds nothing or says more."""
+    text = source.text
+    said = text[excerpt.start:excerpt.end]
+    if clear is None or wording(clear) == wording(said):
+        return None
+    earlier = [turn.content for turn in source.turns]
+    problem = clear_problem(
+        clear, said, [*earlier, text], before=[*earlier, text[:excerpt.end]]
+    )
+    if problem is not None:
+        dropped.append(problem)
+        return None
+    return clear
 
 
 def _without(spans: list[Span], pasted: list[Span]) -> list[Span]:
@@ -330,9 +369,15 @@ def build(source: Source, reply: Reply, failed: bool) -> Extraction:
                 passage=_keep_out(text, passage_around(text, *span), span, pasted),
                 event=_read_event(text, span, note.get("event"), result.dropped_events),
                 is_confirmation=note.get("is_confirmation") is True,
+                quoted=((place, _text(note, "clear").strip() or None),),
                 **_read_context(source, note.get("context"), pasted),
             ))
-    result.excerpts = _merge(text, excerpts)
+    result.excerpts = [
+        replace(e, clear=_check_clear(
+            source, e, _propose_clear(text, e), result.dropped_clear
+        ))
+        for e in _merge(text, excerpts)
+    ]
 
     if failed and not missing:
         known = {wording(text[e.start:e.end]) for e in result.excerpts}

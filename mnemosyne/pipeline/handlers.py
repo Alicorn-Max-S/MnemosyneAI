@@ -89,6 +89,7 @@ def _new_note(source: Source, excerpt: Excerpt, labels: dict) -> NewNote:
         passage_end=excerpt.passage[1],
         context_message_id=excerpt.context_message_id,
         context_quote=excerpt.context_quote,
+        clear_text=excerpt.clear,
         importance=compute_importance(fields["emotional_weight"]),
         **fields,
     )

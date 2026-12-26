@@ -109,9 +109,19 @@ class Note(BaseModel):
     event_start: str | None = None
     event_end: str | None = None
     event_quote: str | None = None
+    clear_text: str | None = None
     created_at: str
     updated_at: str
     zvec_id: str | None = None
+
+    @property
+    def search_text(self) -> str:
+        """What a note is found and compared by: its clear version, if it has one.
+
+        `content` stays the evidence. "I'm saving for a new one" means something
+        else each time it is said.
+        """
+        return self.clear_text or self.content
 
     @classmethod
     def from_row(cls, row: dict) -> "Note":
@@ -156,6 +166,7 @@ class NewNote(BaseModel):
     event_start: str | None = None
     event_end: str | None = None
     event_quote: str | None = None
+    clear_text: str | None = None
     zvec_id: str | None = None
 
 
@@ -243,6 +254,7 @@ class RetrievalResult(BaseModel):
     said_on: str | None = None
     passage: str | None = None
     passage_corrected_on: str | None = None
+    context_role: str | None = None  # who wrote the words in the note's context quote
 
 
 class MessageResult(BaseModel):

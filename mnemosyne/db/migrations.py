@@ -276,9 +276,22 @@ async def _to_version_3(db: aiosqlite.Connection) -> None:
         ALTER TABLE notes ADD COLUMN event_start TEXT;
         ALTER TABLE notes ADD COLUMN event_end TEXT;
         ALTER TABLE notes ADD COLUMN event_quote TEXT;
+        ALTER TABLE notes ADD COLUMN clear_text TEXT;
         ALTER TABLE messages ADD COLUMN trust TEXT NOT NULL DEFAULT 'user';
         UPDATE messages SET trust = 'agent' WHERE role != 'user';
         UPDATE notes SET trust = 'agent' WHERE note_type = 'inference';
+
+        -- One more column to search. The triggers are made anew with the schema.
+        DROP TRIGGER IF EXISTS notes_ai;
+        DROP TRIGGER IF EXISTS notes_ad;
+        DROP TRIGGER IF EXISTS notes_au;
+        DROP TABLE notes_fts;
+        CREATE VIRTUAL TABLE notes_fts USING fts5(
+            content, clear_text, context_description, keywords, tags,
+            content='notes', content_rowid='rowid',
+            tokenize='porter unicode61'
+        );
+        INSERT INTO notes_fts(notes_fts) VALUES ('rebuild');
 
         CREATE VIEW user_messages AS
             SELECT rowid, content FROM messages WHERE role = 'user';

@@ -125,7 +125,7 @@ def test_of_a_sentence_without_end_only_the_part_around_is_taken():
 
 
 def test_openings_shared_with_message_search():
-    for text in ("jk", "Anyway, kidding, I love it", "well, actually no", "oh wait, no, Tuesday"):
+    for text in ("jk", "Anyway, kidding, I love it", "well, actually no", "oh wait, no, Tuesday", "No sorry, May"):
         assert opens_like_a_correction(text), text
     for text in ("Well done", "so no one told me", "but I like it", "Sorry about that"):
         assert not opens_like_a_correction(text), text

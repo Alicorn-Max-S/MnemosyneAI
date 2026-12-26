@@ -1,0 +1,221 @@
+"""Checks a clear version of a quote: "I'm saving for a new roof" for "a new one".
+
+A model fills in what the user's words point at. Code cannot tell whether it chose
+the right thing, but it can tell when the model did more than fill in. Then the
+clear version is dropped. The quote is the evidence either way.
+"""
+
+import re
+
+from mnemosyne.utils.quotes import MARKERS, after_retraction
+from mnemosyne.utils.text import STRAIGHT_QUOTES
+
+_WORD = re.compile(r"[\w$€£%]+(?:['.,:/-][\w%]+)*")
+
+# Small words that may be added, and that may go: they carry nothing by themselves.
+# None of them doubts or sets a condition. Some negate, which has its own check.
+_GRAMMAR = frozenset("""
+    i i'm i've i'd i'll im ive me my mine myself we we're we've we'd we'll us our ours
+    the a an of to in on at for from by with about as and or than that which who whose
+    is are was were be been being am has have had having do does did doing done
+    there there's it it's its this these those will
+    his her their not no
+    don't doesn't didn't isn't aren't wasn't weren't haven't hasn't hadn't can't won't
+""".split())
+# Words that point at something, or only answer. Replacing them is the whole purpose.
+_POINTERS = frozenset("""
+    it it's its he he's hes him his she she's shes her hers they they're theyre they've them their theirs
+    this that that's these those one ones there here then so both same such thing things
+    yes yeah yep yup yea correct right exactly sure definitely absolutely indeed ok okay
+    please oh well anyway lol haha sorry and but also too you your you're
+""".split())
+_ORDINAL = re.compile(
+    r"\b(?:the )?(?:first|second|third|last|other|former|latter)(?: (?:one|option))?\b"
+)
+# What a pasted text can be called, and how one picks from what was offered.
+_PASTED = frozenset({"article", "text", "message", "post", "email"})
+_CHOOSING = frozenset({"want", "like", "prefer", "would"})
+_CHOICE = re.compile(_ORDINAL.pattern + r"|\b(?:one|ones|both|either|please)\b")
+_NUMBERS = frozenset("""
+    two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen
+    sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty
+    ninety hundred thousand million half once twice dozen
+""".split())
+_NEGATIONS = frozenset("""
+    not no nor never nobody none nothing nowhere neither without cannot nope nah
+""".split())
+# A polite wish and no condition.
+_WISH = re.compile(r"\bwould like\b")
+# Said while changing one's mind, and pointless once the mind is made up.
+_TURNS = frozenset({"actually", "wait", "oops", "kidding", "joking", "jk"})
+
+
+def _words(text: str) -> set[str]:
+    """Return the words of a text, with and without a possessive ending."""
+    found = _WORD.findall(text.translate(STRAIGHT_QUOTES).casefold())
+    return set(found) | {word.removesuffix("'s") for word in found}
+
+
+def _base(word: str) -> str:
+    """Return a word without a regular ending: "seeing" and "sees" are "see"."""
+    for ending in ("ing", "ies", "ed", "es", "s", "e", "y"):
+        if word.endswith(ending) and len(word) - len(ending) >= 3:
+            return word.removesuffix(ending)
+    return word
+
+
+def _numbers(text: str) -> set[str]:
+    """Return the numbers of a text, in digits and in words."""
+    return {w for w in _words(text) if w in _NUMBERS or any(c.isdigit() for c in w)}
+
+
+def _markers(text: str) -> tuple[int, set[str]]:
+    """Return how often a text negates, and its other words that change a meaning."""
+    found = [
+        " ".join(match[0].split()).replace("'", "")
+        for match in MARKERS.finditer(_WISH.sub(
+            "like", text.translate(STRAIGHT_QUOTES).casefold()
+        ))
+    ]
+    negations = [w for w in found if w in _NEGATIONS or w.endswith("nt") and w != "want"]
+    return len(negations), set(found) - set(negations) - _TURNS
+
+
+# ── Who "he" or "she" is ────────────────────────────────────────────
+
+_WOMEN = """mother mum mom mama sister aunt auntie daughter wife girlfriend niece grandma
+    granny gran nana grandmother stepmother stepmom stepsister stepdaughter godmother
+    girl woman lady fiancée bride mrs ms miss""".split()
+_MEN = """father dad papa brother uncle son husband boyfriend nephew grandad granddad grandpa
+    grandfather stepfather stepdad stepbrother stepson godfather boy man guy fiancé groom
+    mr""".split()
+_ANYONE = """boss manager colleague coworker teacher doctor dentist therapist nurse lawyer
+    neighbour neighbor landlord landlady friend flatmate roommate housemate cousin partner
+    ex kid child baby parent sibling trainer coach tenant client student intern twin""".split()
+_PERSON = re.compile(
+    r"\b(?P<role>(?i:%s))\b\.?(?:'s)?(?:,? (?!(?:Mr|Mrs|Ms|Miss|Dr)\b)(?P<name>[A-Z][\w-]+))?" % "|".join(
+        sorted(_WOMEN + _MEN + _ANYONE, key=len, reverse=True)
+    )
+)
+# A capitalized word is taken for a name, unless a place or a date is likely.
+_NAME = re.compile(
+    r"(?<!\bin )(?<!\bat )(?<!\bto )(?<!\bon )(?<!\bnear )(?<!\bfrom )(?<!\bfor )"
+    r"\b[A-Z][a-zà-ÿ]\w*"
+)
+_NO_NAMES = frozenset("""
+    monday tuesday wednesday thursday friday saturday sunday january february march april
+    may june july august september october november december he she they his her their we
+    you my our your this that these those there here if when while because so then what who
+    where why how yes yeah please thanks today yesterday tomorrow every some
+""".split()) | _GRAMMAR | _POINTERS | _NEGATIONS | _TURNS
+_PRONOUNS = {
+    "woman": re.compile(r"\b(?:she|shes|her|hers|herself)\b"),
+    "man": re.compile(r"\b(?:he|hes|him|his|himself)\b"),
+}
+
+
+# "a kayak and a tent", "sam, tom and lily", "the Leeds job or the Hull job": a pronoun
+# after that can be any of them.
+_THE = r"(?:an?|the|my|our|his|her|their)"
+_ITEM = rf"(?:{_THE} (?:[\w'-]+ ){{0,2}})?[\w'-]+"
+_JOINED = re.compile(rf"(?P<some>(?:{_ITEM}, )*{_ITEM}),? (?:and|or) (?P<last>{_ITEM})")
+# Things named for the first time, each in its own sentence or not.
+_NEW_THING = re.compile(r"\ban? ((?:[\w'-]+ )?[\w'-]+)")
+_IT = re.compile(r"\b(?:it|it's|its|that|this)\b")
+
+
+def _people(text: str) -> dict[str, str | None]:
+    """Return who a text names, each with "woman" or "man" where a word like "aunt" says so."""
+    found: dict[str, str | None] = {}
+    for match in _PERSON.finditer(text):
+        role = match["role"].casefold()
+        gender = "woman" if role in _WOMEN else "man" if role in _MEN else None
+        name = (match["name"] or "").casefold()
+        found[name if name and name not in _NO_NAMES else role] = gender
+    for name in _NAME.findall(text):
+        name = name.casefold()
+        if name not in _NO_NAMES and name not in _WOMEN + _MEN + _ANYONE:
+            found.setdefault(name, None)
+    return found
+
+
+def _is_guess(clear: str, quote: str, sources: list[str]) -> bool:
+    """Whether a pronoun was replaced although someone or something else could be meant."""
+    said_before = " . ".join(sources).translate(STRAIGHT_QUOTES)
+    people = _people(said_before)
+    plain = [text.translate(STRAIGHT_QUOTES).casefold() for text in (quote, clear)]
+    named = _words(clear)
+    open_pronoun = len(_IT.findall(plain[1])) < len(_IT.findall(plain[0]))
+    for gender, pronouns in _PRONOUNS.items():
+        said, left = (len(pronouns.findall(text)) for text in plain)
+        if left >= said:
+            continue
+        certain = [person for person, known in people.items() if known == gender]
+        possible = [person for person, known in people.items() if known in (gender, None)]
+        is_settled = len(certain) == 1 and certain[0] in named
+        if len(certain) > 1 or len(possible) > 1 and not is_settled:
+            return True
+        open_pronoun = open_pronoun or not is_settled
+    if not open_pronoun:
+        return False
+    before = said_before.casefold()
+    rivals = [
+        [*joined["some"].split(", "), joined["last"]] for joined in _JOINED.finditer(before)
+    ]
+    if len(_IT.findall(plain[1])) < len(_IT.findall(plain[0])):
+        rivals.append(_NEW_THING.findall(before))
+    added = named - _words(quote) - _GRAMMAR
+    for names in rivals:
+        words = [_words(name) - _GRAMMAR - _POINTERS for name in names]
+        shared = set.intersection(*words) if words else set()
+        chosen = [bool((w - shared) & added) for w in words if w - shared]
+        if any(chosen) and not all(chosen):
+            return True
+    return False
+
+
+def clear_problem(
+    clear: str, quote: str, sources: list[str], before: list[str] | None = None
+) -> str | None:
+    """Say why a clear version may say something else than the quote, or None.
+
+    `sources` are the texts its words may come from, and `before` what was said up
+    to the end of the quote, where the people it speaks of have been named. Of a
+    quote that takes something back, only what the user settled on has to be kept.
+    """
+    settled = after_retraction(quote)
+    if quote.rstrip().endswith("?") != clear.rstrip().endswith("?"):
+        return "a question became a statement, or the other way round"
+
+    # Another form of a word that is there is no new word. The user's own words have
+    # to keep theirs, which is checked last.
+    added = _PASTED
+    if _CHOICE.search(quote.casefold()):
+        added = added | _CHOOSING
+    known = set(map(_base, _GRAMMAR.union(added, _words(quote), *map(_words, sources))))
+    if {w for w in _words(clear) if not {_base(w), _base(w.removesuffix("'s"))} & known}:
+        return "a new word"
+
+    kept = _numbers(settled)
+    if not kept <= _numbers(clear):
+        return "a number is missing"
+    if (_numbers(quote) - kept) & _numbers(clear):
+        return "a number that was taken back"
+
+    negated, changed = _markers(clear)
+    least, must_keep = _markers(settled)
+    most, may_keep = _markers(quote)
+    if not _words(settled):  # the answer was just "no"
+        least = most
+    if not least <= negated <= most:
+        return "a negation was added or lost"
+    if not must_keep <= changed <= may_keep:
+        return "a condition or doubt was added or lost"
+
+    pointless = _GRAMMAR | _POINTERS | _TURNS | _NEGATIONS
+    said = _words(_ORDINAL.sub(" ", settled.translate(STRAIGHT_QUOTES).casefold()))
+    if {w for w in said - pointless if w.removesuffix("'s") not in _words(clear)}:
+        return "a word is missing"
+    if _is_guess(clear, quote, sources if before is None else before):
+        return "someone or something else could be meant"
+    return None

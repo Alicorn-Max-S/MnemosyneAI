@@ -35,6 +35,9 @@ def _result(note: Note | None = None, **fields) -> RetrievalResult:
     ({"context_quote": "Gym or pool?"}, {}, '2026-06-10, user: "I hate the gym" (answering: "Gym or pool?")'),
     ({"context_quote": "Cold Showers", "context_message_id": "m", "source_message_id": "m"}, {},
      '2026-06-10, user: "I hate the gym" (about text the user pasted: "Cold Showers")'),
+    ({"clear_text": "I hate the gym on 5th"}, {"passage": "I hate the gym. The one on 5th."},
+     '2026-06-10, user: "I hate the gym" (meaning: I hate the gym on 5th)'
+     ' (passage: "I hate the gym. The one on 5th.")'),
     ({"note_type": "inference"}, {}, "I hate the gym (concluded on 2026-06-10)"),
 ])
 def test_a_line_per_note(fields, extra, line):
@@ -58,6 +61,25 @@ async def test_passage_and_day_come_from_the_message(system: _System):  # noqa: 
     assert render_note(shown).endswith(f"(part of the passage was corrected on {new.created_at[:10]})")
     (plain,) = await add_sources(system.store, [_result(new)])
     assert plain.passage is None
+
+
+async def test_words_about_the_users_own_turn_answer_nothing(system: _System):  # noqa: F811
+    earlier = await system.say("Our landlord Greta is selling the building")
+    asked = await system.store.add_message(
+        system.session_id, system.peer_id, "assistant", "Do you know the buyer?"
+    )
+    text = "she wants us out. no idea"
+    message_id = (await system.say(text)).payload["message_id"]
+    for turn_id, quote, shown in (
+        (earlier.payload["message_id"], "Our landlord Greta", "(about what the user said before: "),
+        (asked.id, "Do you know the buyer?", "(answering: "),
+    ):
+        note, = await system.writer.save(system.peer_id, [NewNote(
+            content=text, source_start=0, source_end=len(text),
+            context_message_id=turn_id, context_quote=quote,
+        )], source_message_id=message_id)
+        (result,) = await add_sources(system.store, [_result(note)])
+        assert render_note(result).endswith(f'{shown}"{quote}")')
 
 
 def test_the_reflect_prompt_is_dated_and_shows_the_words_as_said():

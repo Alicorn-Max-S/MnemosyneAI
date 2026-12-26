@@ -248,6 +248,7 @@ class SQLiteStore:
                 event_start TEXT,
                 event_end TEXT,
                 event_quote TEXT,
+                clear_text TEXT,
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 zvec_id TEXT
@@ -332,26 +333,26 @@ class SQLiteStore:
         """Create FTS5 virtual table and sync triggers."""
         await execute_script(self._db, """
             CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
-                content, context_description, keywords, tags,
+                content, clear_text, context_description, keywords, tags,
                 content='notes', content_rowid='rowid',
                 tokenize='porter unicode61'
             );
 
             CREATE TRIGGER IF NOT EXISTS notes_ai AFTER INSERT ON notes BEGIN
-                INSERT INTO notes_fts(rowid, content, context_description, keywords, tags)
-                VALUES (new.rowid, new.content, new.context_description, new.keywords, new.tags);
+                INSERT INTO notes_fts(rowid, content, clear_text, context_description, keywords, tags)
+                VALUES (new.rowid, new.content, new.clear_text, new.context_description, new.keywords, new.tags);
             END;
 
             CREATE TRIGGER IF NOT EXISTS notes_ad AFTER DELETE ON notes BEGIN
-                INSERT INTO notes_fts(notes_fts, rowid, content, context_description, keywords, tags)
-                VALUES ('delete', old.rowid, old.content, old.context_description, old.keywords, old.tags);
+                INSERT INTO notes_fts(notes_fts, rowid, content, clear_text, context_description, keywords, tags)
+                VALUES ('delete', old.rowid, old.content, old.clear_text, old.context_description, old.keywords, old.tags);
             END;
 
             CREATE TRIGGER IF NOT EXISTS notes_au AFTER UPDATE ON notes BEGIN
-                INSERT INTO notes_fts(notes_fts, rowid, content, context_description, keywords, tags)
-                VALUES ('delete', old.rowid, old.content, old.context_description, old.keywords, old.tags);
-                INSERT INTO notes_fts(rowid, content, context_description, keywords, tags)
-                VALUES (new.rowid, new.content, new.context_description, new.keywords, new.tags);
+                INSERT INTO notes_fts(notes_fts, rowid, content, clear_text, context_description, keywords, tags)
+                VALUES ('delete', old.rowid, old.content, old.clear_text, old.context_description, old.keywords, old.tags);
+                INSERT INTO notes_fts(rowid, content, clear_text, context_description, keywords, tags)
+                VALUES (new.rowid, new.content, new.clear_text, new.context_description, new.keywords, new.tags);
             END;
 
             -- Only what the user wrote is searched. The view keeps it that way when

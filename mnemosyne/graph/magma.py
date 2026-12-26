@@ -152,7 +152,7 @@ class MAGMAGraph:
 
         for entity_name, entity_type in entities:
             try:
-                context = note.content[:200] if note.content else None
+                context = note.search_text[:200] if note.search_text else None
                 await self._db.add_entity_mention(
                     note_id=note.id,
                     peer_id=note.peer_id,

@@ -92,7 +92,7 @@ def find_quote(text: str, quote: str) -> Span | None:
 
 # Negation, condition, hedge, attribution and change of mind. A word too many only
 # makes a note longer, and one too few can turn it around.
-_MARKERS = re.compile(r"""\b(?:
+MARKERS = re.compile(r"""\b(?:
     not | no | nor | never | nobody | none | nothing | nowhere | neither | without | cannot
     | \w+n't | dont | doesnt | didnt | cant | wont | isnt | arent | wasnt | werent | havent
     | hasnt | hadnt | wouldnt | couldnt | shouldnt | aint | hardly | barely | almost | nearly
@@ -132,7 +132,7 @@ _ENGLISH_MIN_SHARE = 0.2
 
 
 def _looks_english(text: str) -> bool:
-    """Whether a sentence is clearly English, so that _MARKERS can judge it."""
+    """Whether a sentence is clearly English, so that MARKERS can judge it."""
     words = re.findall(r"\w+(?:'\w+)?", text.translate(STRAIGHT_QUOTES).casefold())
     strong = sum(word in _ENGLISH for word in words)
     weak = sum(word in _ENGLISH_WEAK for word in words)
@@ -184,6 +184,15 @@ def _list_start(text: str, sentences: list[Span], first: int) -> int:
     return n
 
 
+def after_retraction(text: str) -> str:
+    """Return what is left of a text after its last "no, wait", or all of it."""
+    for start, end in reversed(split_sentences(text)):
+        opening = _TAKES_BACK.match(text[start:end].translate(STRAIGHT_QUOTES).lower())
+        if opening is not None:
+            return text[start + opening.end():]
+    return text
+
+
 def is_correction(text: str, start: int, end: int) -> bool:
     """Whether a sentence that a span touches opens like a correction."""
     sentences = split_sentences(text)
@@ -197,7 +206,7 @@ def widen_quote(text: str, start: int, end: int) -> Span:
     An item of a list gets everything from the list's heading on, and
     a sentence that takes something back gets the one before it. Otherwise it
     becomes the whole sentence when the rest of it can change the meaning, when
-    it is a question, and when it is not in English, because _MARKERS is. The next
+    it is a question, and when it is not in English, because MARKERS is. The next
     sentences are added for as long as they take something back. Of a sentence that
     never ends, only the part around the quote is taken.
     """
@@ -214,7 +223,7 @@ def widen_quote(text: str, start: int, end: int) -> Span:
     ):
         head -= 1
     needs_before, left = head < first, sentences[head][0]
-    is_wide = needs_before or is_question or _MARKERS.search(rest) or not _looks_english(text[left:right])
+    is_wide = needs_before or is_question or MARKERS.search(rest) or not _looks_english(text[left:right])
     while last + 1 < len(sentences) and takes_back(text[slice(*sentences[last + 1])]):
         last += 1
         is_wide = True

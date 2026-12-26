@@ -22,7 +22,7 @@ def note_vectors(
     vectors = {note_id: stored[note_id] for note_id in ids if note_id in stored}
     missing = [note for note in notes if note.id not in vectors]
     if missing:
-        embedded = embedder.embed_documents([note.content for note in missing])
+        embedded = embedder.embed_documents([note.search_text for note in missing])
         vectors.update((note.id, vector) for note, vector in zip(missing, embedded))
     return vectors
 

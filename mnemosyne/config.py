@@ -128,7 +128,7 @@ FOLLOW_UP_WINDOW = 3                  # user messages after a found one that may
 # "well" or "anyway" if there is one. A bare "no" is too common ("no one came",
 # "no problem"), so it needs a comma or a word that restates.
 RETRACTION_OPENINGS = (
-    "no,", "no.", "no -", "no it's", "no its", "no i", "no that", "no wait", "nope",
+    "no,", "no.", "no -", "no it's", "no its", "no i", "no that", "no wait", "no sorry", "nope",
     "actually", "i meant", "correction", "oops", "scratch that", "strike that",
     "that's wrong", "that's not right", "that's incorrect", "i take that back",
     "never mind", "nevermind", "nvm", "kidding", "just kidding", "joking",

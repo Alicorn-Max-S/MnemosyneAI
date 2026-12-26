@@ -16,9 +16,9 @@ def _day(note: Note, message: Message | None) -> str:
 async def add_sources(db: SQLiteStore, results: list[RetrievalResult]) -> list[RetrievalResult]:
     """Give results their date and passage, read from the stored messages."""
     notes = [r.note for r in results]
-    messages = await db.get_messages_by_ids(
-        list({n.source_message_id for n in notes if n.source_message_id})
-    )
+    messages = await db.get_messages_by_ids(list(
+        ({n.source_message_id for n in notes} | {n.context_message_id for n in notes}) - {None}
+    ))
     corrected: dict[str, list[Note]] = {}
     if any(n.passage_start is not None for n in notes):
         for old in await db.get_corrected_notes(notes[0].peer_id):
@@ -31,7 +31,10 @@ async def add_sources(db: SQLiteStore, results: list[RetrievalResult]) -> list[R
     complete: list[RetrievalResult] = []
     for result in results:
         note, message = result.note, messages.get(result.note.source_message_id)
-        fields: dict[str, str | None] = {"said_on": _day(note, message)}
+        context = messages.get(note.context_message_id)
+        fields: dict[str, str | None] = {
+            "said_on": _day(note, message), "context_role": context and context.role,
+        }
         if message is not None and note.passage_start is not None:
             fields["passage"] = message.content[note.passage_start:note.passage_end]
             fields["passage_corrected_on"] = max((
@@ -50,6 +53,7 @@ def describe(result: RetrievalResult) -> dict[str, str | None]:
     The "when it matters" line is not among it: a model wrote that, for search.
     """
     note = result.note
+    # Also next to a clear version: only the passage shows if a wrong word was filled in.
     said_more = result.passage and wording(result.passage) != wording(note.content)
     event = None
     if note.event_start and note.event_quote:
@@ -58,12 +62,15 @@ def describe(result: RetrievalResult) -> dict[str, str | None]:
     is_pasted = note.context_message_id is not None and (
         note.context_message_id == note.source_message_id
     )
+    is_own = result.context_role == "user"
     return {
         "said_on": result.said_on or _day(note, None),
         "event": event,
+        "meaning": note.clear_text,
         "passage": result.passage if said_more else None,
         "passage_corrected_on": result.passage_corrected_on if said_more else None,
-        "context": None if is_pasted else note.context_quote,
+        "answering": None if is_pasted or is_own else note.context_quote,
+        "about": note.context_quote if is_own and not is_pasted else None,
         "about_pasted": note.context_quote if is_pasted else None,
     }
 
@@ -74,10 +81,14 @@ def render_note(result: RetrievalResult) -> str:
     if note.note_type == NOTE_TYPE_INFERENCE:
         return f"{note.content} (concluded on {parts['said_on']})"
     line = f'{parts["said_on"]}, {note.trust}: "{note.content}"'
+    if parts["meaning"]:
+        line += f" (meaning: {parts['meaning']})"
     if parts["event"]:
         line += f" ({parts['event']})"
-    if parts["context"]:
-        line += f' (answering: "{parts["context"]}")'
+    if parts["answering"]:
+        line += f' (answering: "{parts["answering"]}")'
+    if parts["about"]:
+        line += f' (about what the user said before: "{parts["about"]}")'
     if parts["about_pasted"]:
         line += f' (about text the user pasted: "{parts["about_pasted"]}")'
     if parts["passage"]:

@@ -66,7 +66,7 @@ def build_link_requests(notes: list[Note], existing_links: list[Link]) -> list[d
     }
 
     note_dicts = [
-        {"id": n.id, "content": n.content, "keywords": n.keywords}
+        {"id": n.id, "content": n.search_text, "keywords": n.keywords}
         for n in notes
     ]
 
@@ -109,7 +109,7 @@ def build_pattern_requests(notes: list[Note], sessions: list[Session]) -> list[d
         sid = note.session_id
         if sid not in groups:
             groups[sid] = []
-        groups[sid].append({"id": note.id, "content": note.content})
+        groups[sid].append({"id": note.id, "content": note.search_text})
 
     session_data: list[dict] = []
     for sid, note_list in groups.items():
@@ -147,8 +147,8 @@ def build_contradiction_requests(
         batch = candidate_pairs[i : i + _CONTRADICTION_BATCH_SIZE]
         pairs_data = [
             {
-                "note_a": {"id": a.id, "content": a.content},
-                "note_b": {"id": b.id, "content": b.content},
+                "note_a": {"id": a.id, "content": a.search_text},
+                "note_b": {"id": b.id, "content": b.search_text},
             }
             for a, b in batch
         ]
@@ -176,7 +176,7 @@ def build_profile_request(
     """
     sorted_notes = sorted(permanent_notes, key=lambda n: n.importance, reverse=True)
     note_data = [
-        {"id": n.id, "content": n.content, "importance": n.importance}
+        {"id": n.id, "content": n.search_text, "importance": n.importance}
         for n in sorted_notes
     ]
 

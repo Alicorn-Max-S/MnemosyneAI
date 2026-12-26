@@ -130,7 +130,7 @@ class DreamerOrchestrator:
             for note in pending:
                 if note.id not in newly_deduped:
                     continue  # its entities were added in an earlier cycle
-                entities = self._graph.extract_entities(note.content)
+                entities = self._graph.extract_entities(note.search_text)
                 if entities:
                     await self._graph.add_note_entities(note, entities)
             logger.info("MAGMA graph updated for peer %s", peer_id)
@@ -254,7 +254,7 @@ class DreamerOrchestrator:
         if len(pool) < 2:
             return []
 
-        contents = [n.content for n in pool]
+        contents = [n.search_text for n in pool]
         embeddings = await asyncio.to_thread(
             self._embedder.embed_documents, contents
         )

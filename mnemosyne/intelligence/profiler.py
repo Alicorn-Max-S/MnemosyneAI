@@ -70,7 +70,7 @@ class Profiler:
             note_lines = []
             for note in notes:
                 note_lines.append(
-                    f"- [importance={note.importance:.2f}] {note.content}"
+                    f"- [importance={note.importance:.2f}] {note.search_text}"
                 )
             user_content = "\n".join(note_lines)
 

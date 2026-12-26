@@ -20,7 +20,8 @@ class _Chat:
     def __init__(self, store, peer_id: str, session_id: str) -> None:
         self.store, self.peer_id, self.session_id = store, peer_id, session_id
         self.deriver = Deriver(api_key="k", base_url="https://test.example.com/v1")
-        self.worker = create_worker(store, self.deriver, FakeEmbedder(), FakeZvec())
+        self.worker_zvec = FakeZvec()
+        self.worker = create_worker(store, self.deriver, FakeEmbedder(), self.worker_zvec)
 
     async def answer(self, text: str) -> str:
         """The assistant says something."""
@@ -296,3 +297,47 @@ async def test_quoted_lines_and_code_are_pasted_whatever_the_model_says(chat):
         text, _notes("I love rain", "I like logs", "I like tea", "I like ham"), _labels(2)
     )
     assert [n.content for n in notes] == ["I like tea", "I like ham"]
+
+
+# ── The clear version beside the quote ──────────────────────────────
+
+
+async def test_a_clear_version_is_kept_beside_the_quote_and_searched(chat):
+    text = "The roof leaks. I'm saving for a new one. I like tea."
+    _, notes = await chat.say(text, {"notes": [
+        {"n": 1, "quote": "The roof leaks", "clear": None},
+        {"n": 2, "quote": "I'm saving for a new one", "clear": "I'm saving for a new roof"},
+        {"n": 3, "quote": "I like tea", "clear": "The user adores fine tea"},
+    ]}, _labels(3))
+    assert [(n.content, n.clear_text) for n in notes] == [
+        ("The roof leaks", None), ("I'm saving for a new one", "I'm saving for a new roof"),
+        ("I like tea", None),
+    ]
+    found = await chat.store.fts_search_ranked('"saving" AND "roof"', chat.peer_id)
+    assert found == [notes[1].id]
+    zvec, embedder = chat.worker_zvec, FakeEmbedder()
+    assert zvec.fetch([notes[1].id])[notes[1].id] == pytest.approx(
+        embedder.embed_document("I'm saving for a new roof")
+    )
+    assert "I'm saving for a new roof" in chat.deriver._client.post.call_args.kwargs[
+        "json"]["messages"][-1]["content"]
+
+
+async def test_the_clear_version_has_to_fit_what_is_stored(chat):
+    """The note became the whole sentence, so "my sister lives" would claim more."""
+    text = "My sister Kay called. I don't think she lives in Oslo now"
+    _, notes = await chat.say(text, {"notes": [
+        {"n": 1, "quote": "she lives in Oslo now", "clear": "my sister Kay lives in Oslo now"},
+    ]}, _labels(1))
+    assert [(n.content, n.clear_text) for n in notes] == [
+        ("I don't think she lives in Oslo now", None)
+    ]
+
+
+async def test_quotes_made_one_note_are_made_clear_together(chat):
+    text = "Kay is here. She isn't well, she coughs"
+    _, notes = await chat.say(text, {"notes": [
+        {"n": 1, "quote": "She isn't well", "clear": "Kay isn't well"},
+        {"n": 2, "quote": "she coughs", "clear": "Kay coughs"},
+    ]}, _labels(1))
+    assert [n.clear_text for n in notes] == ["Kay isn't well. Kay coughs"]

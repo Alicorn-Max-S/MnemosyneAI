@@ -139,7 +139,7 @@ class NoteWriter:
 
     async def _store_vectors(self, notes: list[Note]) -> dict[str, list[float]]:
         """Store the vectors that Zvec lacks. Returns the text vectors, or {} on failure."""
-        texts = {note.id: note.content for note in notes}
+        texts = {note.id: note.search_text for note in notes}
         texts |= {
             when_vector_id(note.id): note.context_description
             for note in notes if (note.context_description or "").strip()
@@ -177,7 +177,7 @@ class NoteWriter:
         try:
             done = await self._db.get_note_ids_with_entities([note.id for note in notes])
             for note in notes:
-                entities = self._graph.extract_entities(note.content)
+                entities = self._graph.extract_entities(note.search_text)
                 if entities and note.id not in done:
                     async with self._db.transaction():
                         await self._graph.add_note_entities(note, entities)

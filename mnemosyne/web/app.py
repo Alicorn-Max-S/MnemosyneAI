@@ -109,7 +109,7 @@ def _note_json(note: Note) -> dict:
     """Return the note fields the page shows."""
     return note.model_dump(
         include={
-            "id", "content", "keywords", "tags", "provenance", "durability",
+            "id", "content", "clear_text", "keywords", "tags", "provenance", "durability",
             "q_value", "is_invalidated", "created_at",
         }
     )
@@ -320,6 +320,7 @@ def create_app(
                     "source": r.source,
                     "scores": r.model_dump(exclude={
                         "note", "source", "said_on", "passage", "passage_corrected_on",
+                        "context_role",
                     }),
                     **describe(r),
                 }

@@ -99,7 +99,7 @@ class CorrectionHandler:
         message_vec, note_vecs = await asyncio.gather(
             asyncio.to_thread(self._embedder.embed_query, user_message),
             asyncio.to_thread(
-                self._embedder.embed_documents, [n.content for n in candidates]
+                self._embedder.embed_documents, [n.search_text for n in candidates]
             ),
         )
 

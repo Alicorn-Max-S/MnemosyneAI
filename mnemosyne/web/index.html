@@ -203,16 +203,17 @@ function noteCard(note, hit) {
   const bits = [when, note.provenance.replaceAll("_", " "), note.durability];
   if (hit) bits.push("found by " + hit.source);
   if (note.is_invalidated) bits.push("corrected");
-  const around = [];
+  const around = note.clear_text ? ["Your words: “" + note.content + "”"] : [];
   if (hit) {
-    if (hit.context) around.push("Answering: “" + hit.context + "”");
+    if (hit.answering) around.push("Answering: “" + hit.answering + "”");
+    if (hit.about) around.push("About what you said before: “" + hit.about + "”");
     if (hit.about_pasted) around.push("About text you pasted: “" + hit.about_pasted + "”");
     if (hit.passage) around.push("In full: “" + hit.passage + "”");
     if (hit.passage_corrected_on) around.push("Part of that was corrected on " + hit.passage_corrected_on + ".");
     if (hit.event) around.push("When: " + hit.event);
   }
   const card = el("article", { className: "note" + (note.is_invalidated ? " old" : "") },
-    el("p", { textContent: note.content }),
+    el("p", { textContent: note.clear_text || note.content }),
     ...around.map(text => el("div", { className: "meta around", textContent: text })),
     el("div", { className: "meta", textContent: bits.join(" · ") }));
   if (!hit) return card;
@@ -243,7 +244,7 @@ function noteCard(note, hit) {
   const not = el("button", { textContent: "Not useful", onclick: () => send({ kind: "thumbs_down", query: hit.query }, learned) });
   const fix = el("button", { textContent: "Correct it" });
   fix.onclick = () => {
-    const box = el("textarea", { value: note.content, maxLength: 4000, ariaLabel: "Corrected memory" });
+    const box = el("textarea", { value: note.clear_text || note.content, maxLength: 4000, ariaLabel: "Corrected memory" });
     const save = el("button", { className: "main", textContent: "Save correction" });
     save.onclick = async () => {
       if (!box.value.trim()) return;
