@@ -259,7 +259,6 @@ def decides(statement: str, word: UnclearWord) -> bool:
 
 # ── Filling an answer in ────────────────────────────────────────────
 
-_NAMES_THING = re.compile(r"(?:the|an?|my|our|his|her|their|this|that|\d+)\s|[A-ZÀ-Þ]", re.IGNORECASE)
 _REPLACEABLE = frozenset("it he she him them".split())
 _POSSESSIVE = frozenset("its his their hers theirs".split())
 _VERB = re.compile(

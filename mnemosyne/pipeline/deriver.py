@@ -536,7 +536,6 @@ class Deriver:
             _numbered(_entries(raw, "notes", "quote")), _numbered(_pasted(raw)), read_points(raw),
         )
 
-
         def _failed() -> tuple[list[int], list[int]]:
             """Return the numbers of the quotes and blocks not in the message."""
             quotes = [

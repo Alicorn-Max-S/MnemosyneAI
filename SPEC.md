@@ -24,7 +24,7 @@ mnemosyne/
 ├── mnemosyne/
 │   ├── config.py               # All constants, thresholds, API config
 │   ├── models.py               # Pydantic models
-│   ├── utils/                  # ids, jsonparse, unionfind, text (wording), quotes (find_quote, widen_quote, passage_around), clear (checks a clear version), dates, order (which was said first)
+│   ├── utils/                  # ids, jsonparse, unionfind, text (wording), quotes (find_quote, widen_quote, passage_around), clear (checks a clear version), unclear (words with several meanings), dates, order (which was said first)
 │   ├── db/
 │   │   ├── sqlite_store.py     # All SQLite CRUD, FTS5 search, task queue, access tracking
 │   │   └── migrations.py       # Ordered schema migrations, with a backup before each upgrade
@@ -133,7 +133,7 @@ EMBEDDING_QUERY_PREFIX = "search_query: "
 EMBEDDING_DOC_PREFIX = "search_document: "
 
 RRF_K = 60
-SCHEMA_VERSION = 6                    # one step per entry in db/migrations.py
+SCHEMA_VERSION = 7                    # one step per entry in db/migrations.py
 
 PROVENANCE_ORGANIC = "organic"
 PROVENANCE_AGENT_PROMPTED = "agent_prompted"
@@ -243,6 +243,9 @@ TASK_INDEX_NOTES = "index_notes"            # vectors, tokens, links and entitie
 # Exact quotes
 QUOTE_RETRIES = 1                     # times the Extractor is told which quote failed
 CONTEXT_QUOTE_MAX_CHARS = 300
+UNCLEAR_WORD_MAX_WORDS = 4            # "it", "the other one"
+UNCLEAR_MEANING_MAX_CHARS = 80
+UNCLEAR_ANSWER_MAX_CHARS = 120
 SHORT_REPLY_MAX_WORDS = 8             # one whose context fails gets the end of the last answer
 PASSAGE_MAX_CHARS = 800
 MESSAGE_CHUNK_CHARS = 1_000           # raw messages are indexed in pieces of whole sentences
@@ -514,7 +517,7 @@ All PKs are TEXT (ULIDs). Timestamps: `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
 | Column group | Columns |
 |---|---|
 | Identity | id, peer_id, session_id, source_message_id |
-| Content | content, clear_text, source_start, source_end, passage_start, passage_end, context_message_id, context_quote |
+| Content | content, clear_text, unclear (JSON), source_start, source_end, passage_start, passage_end, context_message_id, context_quote |
 | Search aids | context_description, keywords (JSON), tags (JSON) |
 | Classification | note_type, statement_kind, card_section, provenance, trust, durability |
 | Scoring | emotional_weight, importance, confidence |
@@ -527,6 +530,18 @@ All PKs are TEXT (ULIDs). Timestamps: `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
 **Content.** For `note_type = "observation"`, `content` is exactly `message.content[source_start:source_end]` of the source message, character for character. A correction, and a note passed to `add_note()`, has no source message and is stored as given. For `note_type = "inference"`, `content` is a statement the Dreamer wrote, `statement_kind` is "fact", "rule" or "pattern", and `card_section` is a Peer Card section or null.
 
 `clear_text` is the clear version of a quote that a stranger could not understand, and null for the rest. "9 pm please" has "I want the reminder at 9 pm". It is what a note is found and compared by: `Note.search_text` returns it, or `content` where there is none, and vectors, ColBERT tokens, entities, links and dedup all use that. Whatever cites the user quotes `content`.
+
+`unclear` lists the words of a note that could mean more than one thing: "It's rusty", said after "I sold the car. I kept the bike." Most notes have none. This is not `confidence`: "I think it's rusty" is about how sure the user is, this is about which thing they mean. Each entry has:
+
+| Field | Content |
+|---|---|
+| `word` | the word as it stands in `content`, such as "It" |
+| `places` | where it starts there. One answer holds for all of them |
+| `meanings` | two or more of `{text, message_id}`, each in the words it was said in |
+| `answer` | null while it is open, then one of the meanings or the user's own words |
+| `settled_by`, `settled_at` | "user" for a tap in the app, "agent" when an agent passed the answer on; and when |
+
+The Extractor's notes have a clear version or open words, never both. While a word is open, `search_text` ends with all its meanings, "It's rusty (the car or the bike)", and they are among its keywords, so a question about either finds it.
 
 `passage_start` and `passage_end` mark the passage around the quote: the sentences next to it in the same message. The text is read from the stored message, so it is always exact, both are null when the quote is the whole message, and forgetting a sentence removes it from every passage as well.
 
@@ -568,8 +583,9 @@ A `supersedes` link counts only while its source note is not invalidated.
 | 2 | Rebuild `notes_fts` with the porter tokenizer. Undo merges made by similarity alone: clear `canonical_note_id`, reset `evidence_count` to 1, and return those notes to dedup and the Dreamer. Invalidate the copies of a corrected note that were merged with it and have its exact wording. Add the columns that older version 1 databases lack |
 | 3 | The new `notes` columns for exact words, context, trust and time; `messages.trust`; `messages_fts` and `message_chunks`, with an index task for every stored user message, and for notes that have a "when it matters" line or no source message. Set the source span and passage of notes whose text is in their message, and date them by it. Rebuild `notes_fts` with `clear_text`. A note whose text is not there was rewritten by the old Extractor: queue its message again, unless one of the message's notes is invalidated. The rewritten note stays until the task saves the exact words and is invalidated in that same transaction, because a server without a key may not run the task for a long time |
 | 4 | `notes.statement_kind` and `notes.card_section`. A user's correction of an old inference was stored as an inference itself: it becomes an observation with user trust. Then invalidate the old inferences, which were saved without evidence, delete `contradicts` links without quotes, return every note to the Dreamer, and clear `peers.static_profile`. New databases have neither that column nor `peer_profiles` |
-| 5 | `source` and `source_id` on sessions and messages with their indexes, and `forgotten_sources` |
-| 6 | The four behavioral tables |
+| 5 | `notes.unclear`. Old notes have none and are not sent through a model again |
+| 6 | `source` and `source_id` on sessions and messages with their indexes, and `forgotten_sources` |
+| 7 | The four behavioral tables |
 
 Backups hold everything the database held, so one older than `MIGRATION_BACKUP_DAYS` is deleted at startup.
 
@@ -687,14 +703,13 @@ Behavioral rows never enter `notes`, `notes_fts`, `links`, `colbert_tokens` or Z
 - `get_notes_by_ids(note_ids)` → fetch full rows for a list of IDs. Used to hydrate Zvec results from SQLite.
 - `record_access(note_ids)` → batch UPDATE incrementing access_count, times_surfaced, and setting last_accessed_at. Single transaction.
 - `count_notes(peer_id)` → notes that are neither invalidated nor merged, for decay scoring.
-- `fts_search`, `fts_search_ranked` and `get_permanent_notes` leave out invalidated notes.
+- `fts_search` and `fts_search_ranked` leave out invalidated notes.
 - `get_replacements(note_ids)` → `{note_id: Replacement}` for those that were replaced. A `Replacement` has the `parts` that no longer hold, each with the note that replaced it, the `newest` notes the chains lead to, and `ended_by`, the note after which nothing of the old one was left. `is_whole` is false while a part still holds.
 - `get_conflicts(note_ids)` → pairs among these notes joined by a `contradicts` link that carries checked quotes. Links without them were made on a model's word alone and are ignored.
 
 **Link expansion:**
 
-- `get_linked_note_ids(note_id, max_depth=1)` → BFS walk returning connected note IDs.
-- `get_links_by_type(note_id, link_type)` → filter links by type.
+- `get_linked_notes(...)` → the notes linked to those found, for the retriever. `get_links(note_id)` → all links of one note.
 
 **Batch dedup:**
 
@@ -723,7 +738,9 @@ Behavioral rows never enter `notes`, `notes_fts`, `links`, `colbert_tokens` or Z
 - `get_feedback_events(peer_id, limit=50)` → return recent feedback events.
 - `invalidate_note(note_id, invalidated_by)` → in one transaction: invalidate the note and every note merged with it, then `retire_dependents()`.
 - `supersede_note(old_id, new_id, old_quote, new_quote)` → add the `supersedes` link from new to old, with the words of the old note that no longer hold, then `retire_dependents()`. Refuses a link that would close a cycle.
-- `retire_dependents(note_ids)` → invalidate the statements (`note_type = "inference"` only) with a `derived_from` link to any of them or to a note of the same message whose passage holds their words, because the Dreamer read those too. Set `dreamed_at` to NULL on the evidence that remains so the next cycle can look again. The Peer Card is built from live statements, so it changes in the same moment.
+- `retire_dependents(note_ids)` → invalidate the statements (`note_type = "inference"` only) with a `derived_from` link to any of them or to a note of the same message whose passage holds their words, because the Dreamer read those too. Set `dreamed_at` to NULL on the evidence that remains so the next cycle can look again. `keep` names statements that stay. The Peer Card is built from live statements, so it changes in the same moment.
+- `settle_note(note_id, keep, **fields)` → store another reading of a note and undo what came of the one before: it leaves the group it was merged with, loses its links, ColBERT tokens and entity mentions, and goes back to dedup and the Dreamer without a `zvec_id`. What it had replaced holds again. Statements drawn from it are retired except those in `keep`.
+- `get_unclear_notes(message_ids)`, `get_statements_on(note_id)` → the live notes of these messages with an open word, and the statements that rest or rested on a note.
 - `get_statements(peer_id)`, `get_corrected_statements(peer_id)`, `get_evidence(statement_ids)`, `get_opposing(note_ids)` → the live statements, those the user corrected with the time of that, the live notes and quotes behind each, and the notes that contradict a note while both still hold.
 - `get_notes_by_qvalue(peer_id, limit)` → notes sorted by q_value descending.
 
@@ -740,13 +757,13 @@ Already implemented. See source files for details.
 - `ZvecStore.search(query_embedding, top_k)` returns `[{"id": str, "score": float}, ...]`.
 - Zvec has **no scalar fields/filtering** — returns results across all peers. Post-filter by peer_id after hydrating from SQLite.
 - `ZvecStore.fetch(note_ids)` returns `{note_id: vector}`. Read stored vectors this way instead of embedding a note's text again: 30 vectors take about 2 ms to fetch and about 600 ms to embed on two CPU cores. Embed only the notes it does not return.
-- A note has up to two vectors: its text under its ID, and its "when it matters" line under `{id}#when`. `search_notes()` takes the better of the two for each note. Everything that compares notes with each other uses the text vector only: two unrelated notes with the same line would look alike (0.41 without the line, 0.61 with it).
+- A note has up to two vectors: its text under its ID, and its "when it matters" line under `{id}#when`. `search_live_notes()` takes the better of the two for each note. Everything that compares notes with each other uses the text vector only: two unrelated notes with the same line would look alike (0.41 without the line, 0.61 with it).
 - `ZvecStore` holds an exclusive lock on its folder for as long as it is open.
 
 **MemoryAPI**, the public entry point:
 
 - **Lifecycle**: `initialize()`, `configure_llms(settings)`, `create_worker()`, `close()`. Without a provider key everything local still works.
-- **Writing**: `submit_message(session_id, peer_id, content, verbatim=False)` stores a user message and queues it. `add_message(session_id, peer_id, role, content)` only stores, and is how an agent records its own replies, which behavioral memory needs. `add_note(..., trust="user")`, `delete_note()`, `preview_forget()`, `forget()`, `requeue_failed_messages()`. The first two methods also take `trust`.
+- **Writing**: `submit_message(session_id, peer_id, content, verbatim=False)` stores a user message and queues it. `add_message(session_id, peer_id, role, content)` only stores, and is how an agent records its own replies, which behavioral memory needs. `add_note(..., trust="user")`, `delete_note()`, `preview_forget()`, `forget()`, `requeue_failed_messages()`. The first two methods also take `trust`. `settle_word(peer_id, note_id, word, answer, place=None, settled_by="agent")` records what an unclear word means, once the user has said it (see When a word could mean several things).
 - **Reading**: `retrieve()`, `retrieve_reflective()`, `search_keyword()`, `search_vector()`, `search_hybrid()`, `search_messages()`, `get_static_profile()`, `search_behavioral()`, `get_guidelines()`, `get_context()`.
 - **Feedback**: `record_feedback()`, `get_feedback_history()`, `dismiss_behavior()`.
 - **Background**: `run_dreamer_cycle(peer_id)`.
@@ -765,7 +782,8 @@ Already implemented. See source files for details.
 The Extractor chooses what is worth remembering. It never says it in its own words, and neither does the Scorer.
 
 ```json
-{"pasted": [{"n": 1, "first": "BREAKING: Shares of", "last": "said on Tuesday."}],
+{"points": [{"in": "It's rusty", "word": "it", "could_be": {"the sofa": false, "the car": true, "the bike": true}}],
+ "pasted": [{"n": 1, "first": "BREAKING: Shares of", "last": "said on Tuesday."}],
  "notes": [{"n": 1,
             "quote": "my test is on Monday",
             "clear": null,
@@ -789,11 +807,32 @@ The Extractor chooses what is worth remembering. It never says it in its own wor
    4. No negation is added or lost.
    5. No condition, doubt, attribution or change of mind is added or lost.
    6. None of the user's words goes missing, apart from grammar words, pronouns, words like "yes" and "please", and "the second one".
-   7. Nobody and nothing else could be meant. "He" or "she" is not filled in when another person named before could be the one; a single "aunt" or "Mr." settles it. A pronoun does not become just one of several things joined by "and" or "or", and "it", "this" or "that" not just one of several things introduced with "a" or "an".
+   7. Nobody and nothing else could be meant. "He" or "she" is not filled in when another person named before could be the one; a single "aunt" or "Mr." settles it. A pronoun does not become just one of several things joined by "and" or "or", and "it", "this", "that" or "there" not just one of several things introduced with "a" or "an".
 
-   In a note that takes something back, rules 3 to 6 look at what the user settled on. The rules lean towards no clear version, because the quote, the passage and the context are there either way. In ordinary messages the model has not seen, 8 were filled in, none of them wrongly, and 4 that needed it were not. In messages written to be ambiguous 2 of 9 were wrong, which rule 7 has since been extended to catch. What it cannot catch: two things introduced with "the" or "my" in sentences of their own ("I sold the car. I kept the bike. It's rusty."). `_propose_clear()` in `extraction.py` is separate from the check, so that another model can do the filling in.
+   In a note that takes something back, rules 3 to 6 look at what the user settled on. The rules lean towards no clear version, because the quote, the passage and the context are there either way. In ordinary messages the model has not seen, 8 were filled in, none of them wrongly, and 4 that needed it were not. What rule 7 alone cannot see is two things introduced with "the" or "my" in sentences of their own ("I sold the car. I kept the bike. It's rusty."). That is what step 10 is for. When the model quoted and filled in only "correct" of "correct, for eleven years now", the rest of the sentence is kept. `_propose_clear()` in `extraction.py` is separate from the check, so that another model can do the filling in.
+10. **Words that could mean several things.** Before the notes, the Extractor lists every "it", "she", "there" or "the other one" that stands for something named before, with all it might stand for and whether each fits what is said. It costs no extra request, but the prompt and the reply are longer: on ordinary messages 36% more tokens in and 20% more out. `utils/unclear.py` then finds each word and each name in what was really said. If two or more different ones are left, the word is open and no clear version is stored:
+
+| The Extractor | Code | Result |
+|---|---|---|
+| says one thing fits | sees no rival | clear version |
+| says several fit | finds them all in the text | open, also if the model filled one in all the same |
+| filled one in without weighing it | rule 7 sees a rival and knows what both are called | open |
+| weighed them and left one | rule 7 sees a rival | neither: the model may have had a reason that code cannot see |
+| says nothing, or names what nobody said | | neither |
+
+   When in doubt there is no flag, because an agent that asks about "it's raining" is worse than one that never asks. "They" for things named in one breath, "it" for a whole evening, and a word the next sentence explains are not open. "She called again", when nothing tells who, is not flagged either, but it can be settled. In a test of 40 messages, 14 of 20 ambiguous ones were flagged, each with every meaning, and none of 20 that only looked ambiguous. In four of the six missed the model quietly picked one. None of 40 ordinary messages was flagged. In long technical messages it sometimes flags a word where the answer hardly matters ("He'll look at it": the router or its port forwarding).
 
 In a message over `EXTRACT_MAX_CHARS` the models see only its head and tail, and if a quote fails only those are stored. Quotes are still matched against the whole stored message, and the middle can be found through raw message search.
+
+### When a word could mean several things
+
+`NoteWriter.settle()`, behind `MemoryAPI.settle_word()` and `POST /api/settle`, stores what the user says a word means. Nobody else may decide it, neither a model nor the likelier meaning.
+
+- The user's words stay. Code puts the answer in the word's place to make the clear version, "The bike's rusty". Where that would break the sentence, the answer follows in brackets: "I broke my wrist there (Toronto)". Only that word changes, so `clear_problem()` has nothing to check.
+- The answer is one of the meanings ("bike" is taken for "the bike" if no other fits), or the user's own words if it was none of them. Calling it twice changes nothing, and another answer replaces the first.
+- The note is searched by the new reading and goes back to dedup and the Dreamer. Everything drawn from another reading is withdrawn (`settle_note()`).
+- An error says what to do instead: which words can be settled, that a memory was replaced and by which, or that it is a conclusion and which quote to settle.
+- Where the same word means different things in one note, `settle_with` carries its `place`.
 
 ### message_index.py — raw messages
 
@@ -916,6 +955,9 @@ Scores cannot reveal that a question has no answer. The best match for a questio
 2026-03-02, user: "I live in Berlin with my sister Ana" ("I live in Berlin" was replaced on 2026-06-10)
 2026-12-25, user: "my test is on Monday" (on Monday = 2026-12-28)
 2026-12-25, user: "I'm saving for a new one" (meaning: I'm saving for a new roof) (passage: "The roof leaks again. I'm saving for a new one.")
+2026-12-26, user: "It's rusty" (unclear: "it" could be the car or the bike)
+2026-12-26, user: "It's rusty" (meaning: The bike's rusty) (the user said on 2026-12-27 that "it" is the bike)
+Either prawns or walnuts made the user's throat swell up. (from 2026-12-25: "it made my throat swell up", unclear: "it" could be prawns or walnuts)
 2026-11-20, user: "I hate the gym" (passage: "I hate the gym. At least the one on 5th.")
 2026-12-20, user: "yeah, the second one" (answering: "Lisbon in March, or Kyoto in April?")
 2026-11-01, user: "peanuts are fine" (conflicts with a note from 2026-08-14)
@@ -924,6 +966,8 @@ The user is allergic to shellfish. (from 2026-03-02: "shrimp made my throat clos
 ```
 
 Newest-first order without dates can mislead a model as much as it helps, so nothing is given to one undated.
+
+An open word that stands only in the passage or in a raw message is marked as well. The results carry the same as data: `unclear` holds an `OpenQuestion` for each open word in what is shown, with `note_id`, `word`, `meanings` and `settle_with`, the method to call and its arguments except the answer. `UNCLEAR_GUIDANCE` in `render.py` tells an agent what to do with it: never choose, say that it is open, and ask the user only if the answer depends on it, in one short question.
 
 **Error handling**: Raw message search fails → notes only. Zvec fails → FTS-only. FTS fails → vector-only. ColBERT fails → skip reranking (notes without pre-computed tokens get them at retrieval). Anti-sycophancy fails → skip (log warning, return results without anti-sycophancy). Finding replacements fails → return the results without them. Both search backends fail → empty list.
 
@@ -954,6 +998,7 @@ What an agent should always know, without having to search for it. An allergy mu
 - One of the two models calling something a limit is enough. It counts as the user's own only if both say it is about the user and the statement does not begin with somebody else.
 - **It has to be loaded in every conversation.** In two of the test stores, search did not bring a fear of boats into the first ten for "plan a long weekend on one of the islands".
 - Limits are always all included. The other sections share `PROFILE_MAX_FACTS`, highest importance first.
+- **Open limits.** A limit that hangs on an unclear word names every meaning: "Either prawns or walnuts made the user's throat swell up". Once the user settles the word, that line stays, with the answer next to it, until a verified limit resting on the same quote takes its place, because until then it is all that warns of either. If the answer was none of the meanings, the line goes at once.
 - **No expertise/skill level.** This causes models to over-anchor. Expertise lives in dynamic memory.
 
 ---
@@ -964,7 +1009,7 @@ Everything below runs in the Dreamer cycle, through the `dream` job of the confi
 
 ### Batch Dedup (dedup.py)
 
-Merges notes only when they are word for word the same (`wording()`, which ignores case, spacing, quotation marks and sentence punctuation, and keeps question marks and symbols: "C#" is not "C++") in the quote and in the clear version, with the same context quote and the same event date, against each other and against earlier notes. "Yeah, the second one" and "I have a test on Monday" mean something new each time. No embeddings, no LLM.
+Merges notes only when they are word for word the same (`wording()`, which ignores case, spacing, quotation marks and sentence punctuation, and keeps question marks and symbols: "C#" is not "C++") in the quote and in the clear version, with the same context quote and the same event date, against each other and against earlier notes. "Yeah, the second one" and "I have a test on Monday" mean something new each time. A note with an open word is never merged. No embeddings, no LLM.
 
 Similarity cannot do this job. With the real embedder:
 
@@ -993,7 +1038,7 @@ Decides how each new note relates to the notes most like it.
 
 1. For each note in the cycle, take up to `RELATION_MAX_NEIGHBORS` notes with cosine ≥ `RELATION_SIMILARITY_FLOOR` from Zvec, among notes already dreamed about or in the same cycle. Add the `RELATION_MAX_RECENT` most similar, without a floor, from the note's own message, its context message and the `RELATION_PRECEDING_MESSAGES` user messages before it in the session: "no, it's $1400" scored only 0.56 to 0.76 against what it corrected in a ten-pair test, and "I'm never flying again" may be a joke that the message ends with. Each pair is asked about once. Notes that were replaced as a whole are left out, those replaced in part are not.
 2. The model sees both quotes with their clear versions, passages, context and dates, older one first. For a note that points at something nothing else explains, it also sees the turn before. It first says what the older note is about (`kind`: "several" for what people have more than one of, "single", or "fixed" for what cannot change) and whether it can still be true (`still`), and then answers `same`, `update`, `conflict` or `separate`. For the first three it also quotes the words in each note that show it, for an update all the words that no longer hold and none that do. The prompt gives an example of each, says that similar wording about different people or things is `separate`, and that `separate` is the answer when unsure. Reasoning is off for this request: it was slower, cost more and was no better.
-3. Code checks both quotes with `find_quote` against the user's words in `content`, not the clear versions. If either is missing, the pair is treated as separate. So is an update or conflict when `still` is true, and an update of a "several" unless the newer note says that something ended or changed ("sold", "left", "no longer", an English word list): a second car does not end the first. An update of a "fixed" that is no correction becomes a conflict. Then it applies the answers, updates first and oldest first:
+3. Code checks both quotes with `find_quote` against the user's words in `content`, not the clear versions. If either is missing, the pair is treated as separate. So is an update or conflict when `still` is true, and an update of a "several" unless the newer note says that something ended or changed ("sold", "left", "no longer", an English word list): a second car does not end the first. An update of a "fixed" that is no correction becomes a conflict. A relation whose quote hangs on an open word is dropped: "It's rusty" says nothing about the car while it could be the bike. Then it applies the answers, updates first and oldest first:
 
 | Answer | Action |
 |---|---|
@@ -1109,7 +1154,7 @@ All processors are best-effort: failures are logged, never block the cycle.
 
 No statement is stored because a model said so.
 
-1. **In code** (`EvidenceChecker`). Every cited note must exist, belong to the peer, have been in the request, carry user trust, and be neither invalidated, replaced as a whole nor a statement itself. Every quote must be found by `find_quote` in the note's `content`, at word boundaries, and be at least `STATEMENT_QUOTE_MIN_WORDS` long unless the note is shorter. A quote that belongs to another note of the same request is moved there, since models often copy the right words and name the note next to them. Words that were replaced since are cut off. `disputed_by` must be in the assistant's reply. Quotes pass through `widen_quote`, so step 2 sees the "not" or "if" around them. Evidence that fails is dropped. A fact or rule needs one quote left, a pattern `PATTERN_MIN_OCCASIONS` occasions. A number that nothing around the quotes holds, and a doubt that became a certainty, are refused. For "the user's flatmate Jo", code adds the user's own words that say who Jo is.
+1. **In code** (`EvidenceChecker`). Every cited note must exist, belong to the peer, have been in the request, carry user trust, and be neither invalidated, replaced as a whole nor a statement itself. Every quote must be found by `find_quote` in the note's `content`, at word boundaries, and be at least `STATEMENT_QUOTE_MIN_WORDS` long unless the note is shorter. A quote that belongs to another note of the same request is moved there, since models often copy the right words and name the note next to them. Words that were replaced since are cut off. `disputed_by` must be in the assistant's reply. Quotes pass through `widen_quote`, so step 2 sees the "not" or "if" around them. Evidence that fails is dropped. A fact or rule needs one quote left, a pattern `PATTERN_MIN_OCCASIONS` occasions. A number that nothing around the quotes holds, and a doubt that became a certainty, are refused. So is a statement that names one meaning of an open word and not the others, or names them all without "or", or names a meaning that the user ruled out. For "the user's flatmate Jo", code adds the user's own words that say who Jo is.
 2. **By a second call** that sees only the statement, its quotes and what stands around them. Both steps are needed. Genuine quotes do not prove the conclusion, and LLM checks alone let most unsupported claims through. New evidence for an existing statement is checked the same way.
 3. **Repeats.** Word-for-word repeats, and those the second call marks `same_as`, add their evidence to the existing statement. `same_as` is refused when the numbers differ. Similarity only picks which existing statements the checker is shown.
 4. **A second try.** What was refused goes back once with the reason, because most of it only says a word too much. Jokes and what is over get none, unless it is a limit. What the user corrected gets none, and comes back only if they say it again.
@@ -1130,7 +1175,7 @@ The same `find_quote` guards every other place a model cites someone: extraction
 5. **Entity graph.** Local.
 6. **Behavioral review**, then **distillation** and the choice of guidelines (see Behavioral Memory). Runs even when no notes are waiting.
 
-A note gets `dreamed_at` when every request of steps 2 and 3 that contained it returned a usable result and every statement drawn from it was judged. The others are retried next cycle, and repeating a step creates no duplicates. A failure in one step never undoes an earlier one.
+A note gets `dreamed_at` when every request of steps 2 and 3 that contained it returned a usable result and every statement drawn from it was judged. The others are retried next cycle, and repeating a step creates no duplicates. A failure in one step never undoes an earlier one. A word that the user settles during a run counts: what was read before is not stored, and the note stays waiting.
 
 `CycleResult`: `notes_deduped`, `superseded`, `links_created`, `statements_found`, `statements_rejected`, `contradictions_found`, `sessions_reviewed`, `behaviors_recorded`, `guidelines`, `notes_dreamed`, `failed_note_ids`, `notes_waiting`, `sessions_waiting`, `requests_sent`, `requests_failed`, and `stopped` with its status and provider when there is no point in going on.
 
@@ -1146,13 +1191,13 @@ Correcting a memory keeps the old one. Forgetting erases what was said.
 
 **`forget(note_id | session_id) → ForgetReport`**
 
-- **A note**: the sentences it came from are overwritten in the stored message with the same number of `█`, so the positions of other notes still fit. The note, notes merged with it and notes whose span overlaps go. A context quote elsewhere that contains the words is cleared. A statement is forgotten through the notes behind it.
+- **A note**: the sentences it came from are overwritten in the stored message with the same number of `█`, so the positions of other notes still fit. The note, notes merged with it and notes whose span overlaps go. A context quote elsewhere that contains the words is cleared. So is a meaning quoted from them in another note's `unclear`, with that note's keywords and clear version where they came from it. A statement is forgotten through the notes behind it.
 - **A session**: all its messages, notes, tasks, reviews and behavioral notes, and the session itself. Its import ID goes into `forgotten_sources`.
 - In both cases: both vectors, ColBERT tokens, entity mentions, links, statements drawn from it (the evidence that remains goes back to the Dreamer), behavioral notes and evidence quoting it, message chunks and their vectors, the text of tasks in the queue, and the question and correction text of feedback about it.
 
 Erased has to mean gone from the disk. `PRAGMA secure_delete = ON` and FTS5's `secure-delete` option overwrite deleted text, and `forget()` ends with `PRAGMA wal_checkpoint(TRUNCATE)` and Zvec `optimize()`. The report names what the app cannot reach: migration backups with their deletion date, assistant replies in the same conversation that repeat the fact, the LLM provider, Langfuse traces, and the user's own export. The web app has a "Forget" button on each memory.
 
-Everything that stores user text must be known to `forget.py`. A test writes a unique word into every text column it can, forgets it, and searches the raw bytes of the data folder for it.
+Everything that stores user text must be known to `forget.py`. An answer the user typed for an unclear word stands only in `unclear` and `clear_text`. A test writes a unique word into every text column it can, forgets it, and searches the raw bytes of the data folder for it.
 
 ---
 
@@ -1532,7 +1577,7 @@ The **system block** changes only when a cycle runs, so an agent can cache it fo
 
 ```
 ## About the user
-Limits: <always all of them>
+Limits: <always all of them, also those with an open word>
 Limits of people and pets around the user: <always all of them>
 <Peer Card: preferences, identity, professional, relationships>
 
@@ -1542,6 +1587,7 @@ Limits of people and pets around the user: <always all of them>
 These are preferences about style. They never mean hiding an error, a risk or a disagreement.
 
 <the anti-sycophancy prompt fragment>
+<UNCLEAR_GUIDANCE>
 If the memories below do not contain the answer, say so. Do not guess.
 ```
 
@@ -1644,6 +1690,8 @@ class RetrievalResult(BaseModel):
     context_role: str | None = None       # who wrote the words in context_quote
     evidence: list[Evidence] = []         # what a Dreamer statement rests on
     said_otherwise: list[dict[str, str]] = []   # what the user said against it: {"quote", "on"}
+    passage_unclear: list[OpenQuestion] = []    # open words that stand in the passage only
+    unclear: list[OpenQuestion]                 # computed: every open word in what is shown
 ```
 
 ### MessageResult (models.py)
@@ -1661,6 +1709,7 @@ class MessageResult(BaseModel):
     changed_on: str | None = None
     is_partly_changed: bool = False
     said_on: str | None = None
+    unclear: list[OpenQuestion] = []           # open words in the excerpt
     followed_by: MessageResult | None = None   # else a later message that opens like a correction
 ```
 
@@ -1810,6 +1859,7 @@ All use `tmp_path`. All API calls mocked.
 - **test_quotes.py**: case, whitespace, curly quotes and characters that change length when lowercased; word boundaries ("$140" in "$1400"); an added or dropped "not"; widening for negation, condition, attribution and retraction; passages at the start, middle and end of a message, of one sentence, and over the length limit.
 - **test_exact_words.py**: every stored note equals its span; a paraphrase is retried once, then the whole message is kept; a Scorer that returns text, skips or reorders changes no words; pasted text skipped; context for short replies; NoteWriter refuses a paraphrase.
 - **test_clear.py**: each rule for a clear version, with what it lets through and what it drops.
+- **test_unclear.py**: where an open word comes from and when there is none; settling, changing the answer, and what each error says; no statement, relation or merge decides an open word; the open limit stays until a better one is stored; settled during a run, nothing of the old reading is kept.
 - **test_note_dates.py**: message time and timezone reach the prompt, event words must be in the message, partial and invalid dates.
 - **test_message_index.py**: a stored message is found by keyword at once and by vector after its task; a word the Extractor skipped is found; a newer restatement goes above the older message; a correction is always placed above the message it corrects, also when it is short or came from the button; the old text is unchanged; no LLM key needed.
 - **test_trust.py**: external text makes no note, agent notes are no evidence and replace nothing.
