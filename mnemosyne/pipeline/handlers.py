@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from mnemosyne.config import (
     DEFAULT_EMOTIONAL_WEIGHT,
     DREAM_SKIP_EPHEMERAL_DAYS,
+    DREAM_SKIP_EPHEMERAL_MAX_WEIGHT,
     DURABILITY_CONTEXTUAL,
     DURABILITY_EPHEMERAL,
     DURABILITY_PERMANENT,
@@ -85,10 +86,12 @@ def _new_note(source: Source, excerpt: Excerpt, labels: dict) -> NewNote:
             "event_start": event.start, "event_end": event.end, "event_quote": event.quote,
         }
     # Over long before anybody asks. It is found and compared like any other note, but
-    # nothing is concluded from it. merge() brings it back if it is said again.
+    # nothing is concluded from it. merge() brings it back if it is said again. What
+    # weighed on the user waits all the same: it may tell of a limit.
     now = datetime.now(UTC)
     has_faded = (
         fields["durability"] == DURABILITY_EPHEMERAL
+        and fields["emotional_weight"] < DREAM_SKIP_EPHEMERAL_MAX_WEIGHT
         and source.sent_at < now - timedelta(days=DREAM_SKIP_EPHEMERAL_DAYS)
     )
     # So that a question about either thing finds it, also by its words.
