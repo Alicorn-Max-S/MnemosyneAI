@@ -70,23 +70,30 @@ class Chosen:
     is_stale: bool
 
 
-def recency(at: datetime, now: datetime, half_life: float) -> float:
-    """Return what is left of a reaction's weight. One from after `now` has all of it."""
-    age_days = max((now - at).total_seconds() / 86_400, 0.0)
+def recency(at: datetime, day: datetime, half_life: float) -> float:
+    """Return what is left of a reaction's weight on a day. A later one has all of it."""
+    age_days = max((day - at).total_seconds() / 86_400, 0.0)
     return 0.5 ** (age_days / half_life)
 
 
-def weight(reaction: Reaction, now: datetime, half_life: float = BEHAVIOR_HALF_LIFE_DAYS) -> float:
-    """Return how much one reaction says today."""
-    return BEHAVIOR_CONFIRMATION_WEIGHTS[reaction.confirmation] * recency(reaction.at, now, half_life)
+def weight(reaction: Reaction, now: datetime) -> float:
+    """Return how much one reaction says by itself today. Only search ranks by this."""
+    return BEHAVIOR_CONFIRMATION_WEIGHTS[reaction.confirmation] * recency(
+        reaction.at, now, BEHAVIOR_HALF_LIFE_DAYS
+    )
 
 
-def _total(reactions: Sequence[Reaction], now: datetime, half_life: float) -> float:
-    """Add up the best reaction of each session, so that one bad afternoon makes no rule."""
+def _total(reactions: Sequence[Reaction], day: datetime | None = None) -> float:
+    """Add up the best reaction of each session, so that one bad afternoon makes no rule.
+
+    In full, or as much as was left of each on a day.
+    """
     best: dict[str | None, float] = {}
     for reaction in reactions:
+        left = 1.0 if day is None else recency(reaction.at, day, GUIDELINE_HALF_LIFE_DAYS)
         best[reaction.session_id] = max(
-            best.get(reaction.session_id, 0.0), weight(reaction, now, half_life)
+            best.get(reaction.session_id, 0.0),
+            BEHAVIOR_CONFIRMATION_WEIGHTS[reaction.confirmation] * left,
         )
     return sum(best.values())
 
@@ -99,17 +106,21 @@ def _still_stands(supports: Sequence[Reaction], contradicts: Sequence[Reaction])
     )
 
 
-def strength(
-    supports: Sequence[Reaction], contradicts: Sequence[Reaction], now: datetime,
-    half_life: float = BEHAVIOR_HALF_LIFE_DAYS,
-) -> float:
+def strength(supports: Sequence[Reaction], contradicts: Sequence[Reaction]) -> float:
     """Return how sure an inference is, from 0 to 1.
 
-    `half_life` is GUIDELINE_HALF_LIFE_DAYS while the inference is a guideline.
+    Time alone changes nothing: once an agent does as the user likes, the complaints end,
+    so silence is no sign of a changed mind. Age counts only where something speaks against
+    the inference, since then the question is which of the two is newer. It counts as much as
+    the contradiction does: after an explicit one, support has only what was left of it on
+    that day, and a vague one cannot undo a year of clear words. Of several contradictions
+    the day that hurts most decides, so that another one never makes an inference stronger.
     """
-    net = _total(supports, now, half_life) - (
-        BEHAVIOR_CONTRADICTION_WEIGHT * _total(contradicts, now, half_life)
-    )
+    full = net = _total(supports)
+    for day in {r.at for r in contradicts}:
+        against = _total([r for r in contradicts if r.at <= day], day)
+        aged = full - (full - _total(supports, day)) * min(against, 1.0)
+        net = min(net, aged - BEHAVIOR_CONTRADICTION_WEIGHT * against)
     found = 1.0 - math.exp(-BEHAVIOR_STRENGTH_RATE * max(0.0, net))
     return max(found, STANDING_INSTRUCTION_FLOOR) if _still_stands(supports, contradicts) else found
 
@@ -128,43 +139,30 @@ def _support_lacks(supports: Sequence[Reaction]) -> list[str]:
 
 
 def lacks(
-    supports: Sequence[Reaction], contradicts: Sequence[Reaction], now: datetime
+    supports: Sequence[Reaction], contradicts: Sequence[Reaction], is_guideline: bool = False,
 ) -> list[str]:
-    """Return what keeps an inference from becoming a guideline, [] if nothing does."""
-    is_weak = strength(supports, contradicts, now) < GUIDELINE_ENTER
-    return [LACKS_STRENGTH] * is_weak + _support_lacks(supports)
+    """Return what keeps an inference from being a guideline, [] if nothing does.
 
-
-def must_leave(supports: Sequence[Reaction], contradicts: Sequence[Reaction]) -> bool:
-    """Whether the evidence against a guideline outweighs it.
-
-    Measured on the day of the newest contradiction, and not today: a guideline that works
-    ends the complaints behind it, so silence says nothing. What came after that day counts
-    in full.
+    One that is a guideline already may be a little weaker, so that none flickers in and out.
     """
-    if not contradicts:
-        return False
-    day = max(r.at for r in contradicts)
-    return strength(supports, contradicts, day, GUIDELINE_HALF_LIFE_DAYS) < GUIDELINE_EXIT
+    needed = GUIDELINE_EXIT if is_guideline else GUIDELINE_ENTER
+    return [LACKS_STRENGTH] * (strength(supports, contradicts) < needed) + _support_lacks(supports)
 
 
 def choose(candidates: Sequence[Candidate], now: datetime) -> list[Chosen]:
     """Return the guidelines, the strongest first, GUIDELINE_MAX at most.
 
-    All that qualify are compared at a guideline's half-life, also one that enters now.
-    Otherwise its strength and rank would jump in the next cycle without any news.
+    Of two that are equally strong the one with newer support goes first. `now` only
+    decides which have had no support for a while.
     """
     found = []
     for item in candidates:
-        if item.is_guideline:
-            is_out = _support_lacks(item.supports) or must_leave(item.supports, item.contradicts)
-        else:
-            is_out = lacks(item.supports, item.contradicts, now)
-        if not is_out:
+        if not lacks(item.supports, item.contradicts, item.is_guideline):
             newest = max(r.at for r in item.supports)
-            found.append(Chosen(
-                item.id,
-                strength(item.supports, item.contradicts, now, GUIDELINE_HALF_LIFE_DAYS),
-                is_stale=now - newest > timedelta(days=GUIDELINE_STALE_DAYS),
-            ))
-    return sorted(found, key=lambda c: (-c.strength, c.id))[:GUIDELINE_MAX]
+            is_stale = now - newest > timedelta(days=GUIDELINE_STALE_DAYS)
+            found.append((newest, Chosen(
+                item.id, strength(item.supports, item.contradicts), is_stale,
+            )))
+    # Rounded, or the order of adding up would decide a tie.
+    found.sort(key=lambda f: (-round(f[1].strength, 9), -f[0].timestamp(), f[1].id))
+    return [chosen for _, chosen in found[:GUIDELINE_MAX]]
