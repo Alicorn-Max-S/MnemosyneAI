@@ -24,7 +24,7 @@ mnemosyne/
 ├── mnemosyne/
 │   ├── config.py               # All constants, thresholds, API config
 │   ├── models.py               # Pydantic models
-│   ├── utils/                  # ids, jsonparse, unionfind, text (wording), quotes (find_quote, widen_quote, passage_around), clear (checks a clear version), dates
+│   ├── utils/                  # ids, jsonparse, unionfind, text (wording), quotes (find_quote, widen_quote, passage_around), clear (checks a clear version), dates, order (which was said first)
 │   ├── db/
 │   │   ├── sqlite_store.py     # All SQLite CRUD, FTS5 search, task queue, access tracking
 │   │   └── migrations.py       # Ordered schema migrations, with a backup before each upgrade
@@ -52,6 +52,7 @@ mnemosyne/
 │   │   ├── fusion.py           # RRF fusion, newest-first ordering, MMR dedup
 │   │   ├── messages.py         # Search over raw messages
 │   │   ├── render.py           # Note or message → dated line of text for a model
+│   │   ├── replacements.py     # Puts what holds now before what it replaced, marks conflicts
 │   │   └── retriever.py        # Orchestrator
 │   ├── intelligence/
 │   │   ├── linker.py           # Cosine-similarity link creation (threshold 0.75)
@@ -314,7 +315,9 @@ COLBERT_TOKEN_DIM = 96
 RELATION_SIMILARITY_FLOOR = 0.70
 RELATION_MAX_NEIGHBORS = 5
 RELATION_PRECEDING_MESSAGES = 3       # a short correction rarely resembles what it corrects
+RELATION_MAX_RECENT = 6               # the most similar notes from around the message, no floor
 RELATION_PAIRS_PER_REQUEST = 15
+RELATION_SAID_BEFORE_CHARS = 300      # of the turn before a note that points at something
 
 # Dreamer statements and their verification
 DREAM_NOTES_PER_CYCLE = 200
@@ -674,8 +677,8 @@ Behavioral rows never enter `notes`, `notes_fts`, `links`, `colbert_tokens` or Z
 - `record_access(note_ids)` → batch UPDATE incrementing access_count, times_surfaced, and setting last_accessed_at. Single transaction.
 - `count_notes(peer_id)` → notes that are neither invalidated nor merged, for decay scoring.
 - `fts_search`, `fts_search_ranked` and `get_permanent_notes` leave out invalidated notes.
-- `get_replacements(note_ids)` → `{note_id: newest live note that supersedes it}`, following chains, in one query.
-- `get_conflicts(note_ids)` → pairs among these notes joined by a `contradicts` link.
+- `get_replacements(note_ids)` → `{note_id: Replacement}` for those that were replaced. A `Replacement` has the `parts` that no longer hold, each with the note that replaced it, the `newest` notes the chains lead to, and `ended_by`, the note after which nothing of the old one was left. `is_whole` is false while a part still holds.
+- `get_conflicts(note_ids)` → pairs among these notes joined by a `contradicts` link that carries checked quotes. Links without them were made on a model's word alone and are ignored.
 
 **Link expansion:**
 
@@ -708,7 +711,7 @@ Behavioral rows never enter `notes`, `notes_fts`, `links`, `colbert_tokens` or Z
 - `create_feedback_event(peer_id, note_ids, feedback_type, session_id, correction_text, query)` → insert into feedback_events.
 - `get_feedback_events(peer_id, limit=50)` → return recent feedback events.
 - `invalidate_note(note_id, invalidated_by)` → in one transaction: invalidate the note and every note merged with it, then `retire_dependents()`.
-- `supersede_note(old_id, new_id)` → add the `supersedes` link from new to old, then `retire_dependents()`. Refuses a link that would close a cycle.
+- `supersede_note(old_id, new_id, old_quote, new_quote)` → add the `supersedes` link from new to old, with the words of the old note that no longer hold, then `retire_dependents()`. Refuses a link that would close a cycle.
 - `retire_dependents(note_ids)` → invalidate the statements (`note_type = "inference"` only) with a `derived_from` link to any of them, and set `dreamed_at` to NULL on the evidence that remains so the next cycle can look again. The Peer Card is built from live statements, so it changes in the same moment.
 - `get_notes_by_qvalue(peer_id, limit)` → notes sorted by q_value descending.
 
@@ -865,7 +868,7 @@ All functions are stateless, no I/O.
 
 Metadata never removes a candidate before ColBERT has compared it with the question: the pool is cut only after relevance is known. The steps after the cut (newest first, MMR, the diversity cap, the router) compare notes by their stored vectors from `ZvecStore.fetch()`.
 
-**Replacements.** `prefer_newer` handles pairs the Dreamer has not compared yet. Once a `supersedes` link exists, the link decides: a superseded note is placed directly after its newest replacement, and the replacement is brought in if the search missed it. Both are kept, since "where did I live before?" needs the old one. Two results joined by a `contradicts` link are marked as conflicting.
+**Replacements.** `prefer_newer` handles pairs the Dreamer has not compared yet. Once a `supersedes` link exists, the link decides: a superseded note is placed directly after its newest replacement, and the replacement is brought in if the search missed it. Both are kept, since "where did I live before?" needs the old one. If only a part was replaced, only that part is marked. Two results joined by a `contradicts` link are marked as conflicting. `arrange()` in `replacements.py` does this, also for what the MemR3 loop has gathered. Link expansion follows none of `supersedes`, `contradicts` and `derived_from`.
 
 **Statements and their evidence.** When a Dreamer statement and a quote it rests on are both in the results, the quote is folded into the statement's line and its place goes to the next result. A "fact" or "rule" is scored with the provenance and trust of its best evidence and without the inference discount. A "pattern" keeps both.
 
@@ -887,7 +890,8 @@ The second rule is needed because search has no sense of time. In a ten-pair tes
 
 Scores cannot reveal that a question has no answer. The best match for a question nothing answers scored up to 0.59 cosine, while real answers started at 0.58. So there is no cutoff. Instead:
 
-- The reflect step can answer `not_found`. The loop then stops and `ReflectiveResult.not_found` is true. The web app says that nothing in memory answers this and still lists the closest notes.
+- The reflect step can answer `not_found`. Code accepts it only after `MEMR3_NOT_FOUND_MIN_SEARCHES` searches, never when the reply names evidence it was shown, and never when nothing at all was found, because then the search may have failed. `ReflectiveResult.not_found` is then true. The web app says "Nothing in your memory answers this." and keeps the closest notes in a closed fold.
+- Only questions the router calls complex are read by a model. In a test it sent 6 of 10 multi-part questions without an answer to the loop, which recognized all 6, and none of 10 short ones ("What's my dog called?"). Above the results of a simple question the web app therefore says that they are the closest memories and may not answer it.
 - `get_context()` tells the agent to say it does not know when the notes do not contain the answer, rather than fill the gap.
 
 ### render.py — text for a model
@@ -897,6 +901,7 @@ Scores cannot reveal that a question has no answer. The best match for a questio
 ```
 2026-06-10, user: "my rent's $1400 now"
 2026-03-02, user: "rent is $900 a month" (replaced on 2026-06-10)
+2026-03-02, user: "I live in Berlin with my sister Ana" ("I live in Berlin" was replaced on 2026-06-10)
 2026-12-25, user: "my test is on Monday" (on Monday = 2026-12-28)
 2026-12-25, user: "I'm saving for a new one" (meaning: I'm saving for a new roof) (passage: "The roof leaks again. I'm saving for a new one.")
 2026-11-20, user: "I hate the gym" (passage: "I hate the gym. At least the one on 5th.")
@@ -972,18 +977,22 @@ The canonical note of a cluster is a user correction if there is one, otherwise 
 
 Decides how each new note relates to the notes most like it.
 
-1. For each note in the cycle, take up to `RELATION_MAX_NEIGHBORS` notes with cosine ≥ `RELATION_SIMILARITY_FLOOR` from Zvec, among notes already dreamed about or in the same cycle. Add the notes from its context message and from the `RELATION_PRECEDING_MESSAGES` user messages before it in the session, however little they resemble it: "no, it's $1400" scored only 0.56 to 0.76 against what it corrected in a ten-pair test. Notes from the same message are paired as well: "I'm never flying again" may be a joke that the message ends with. Each pair is asked about once.
-2. The model sees both quotes with their clear versions, passages, context and dates, older one first, and answers `same`, `update`, `conflict` or `separate`. For the first three it also quotes the words in each note that show it. The prompt gives an example of each, says that similar wording about different people or things is `separate`, and that `separate` is the answer when unsure.
-3. Code checks both quotes with `find_quote` against the user's words in `content`, not the clear versions. If either is missing, the pair is treated as separate. Then it applies the answer:
+1. For each note in the cycle, take up to `RELATION_MAX_NEIGHBORS` notes with cosine ≥ `RELATION_SIMILARITY_FLOOR` from Zvec, among notes already dreamed about or in the same cycle. Add the `RELATION_MAX_RECENT` most similar, without a floor, from the note's own message, its context message and the `RELATION_PRECEDING_MESSAGES` user messages before it in the session: "no, it's $1400" scored only 0.56 to 0.76 against what it corrected in a ten-pair test, and "I'm never flying again" may be a joke that the message ends with. Each pair is asked about once. Notes that were replaced as a whole are left out, those replaced in part are not.
+2. The model sees both quotes with their clear versions, passages, context and dates, older one first. For a note that points at something nothing else explains, it also sees the turn before. It first says what the older note is about (`kind`: "several" for what people have more than one of, "single", or "fixed" for what cannot change) and whether it can still be true (`still`), and then answers `same`, `update`, `conflict` or `separate`. For the first three it also quotes the words in each note that show it, for an update all the words that no longer hold and none that do. The prompt gives an example of each, says that similar wording about different people or things is `separate`, and that `separate` is the answer when unsure. Reasoning is off for this request: it was slower, cost more and was no better.
+3. Code checks both quotes with `find_quote` against the user's words in `content`, not the clear versions. If either is missing, the pair is treated as separate. So is an update or conflict when `still` is true, and an update of a "several" unless the newer note says that something ended or changed ("sold", "left", "no longer", an English word list): a second car does not end the first. An update of a "fixed" that is no correction becomes a conflict. Then it applies the answers, updates first and oldest first:
 
 | Answer | Action |
 |---|---|
-| same | `merge_notes`, unless the numbers in the two texts differ or one of the notes is superseded, which is treated as separate |
-| update | `supersede_note`. The note with the later `created_at` is always the newer one, whatever the model says. Equal times are a conflict |
+| same | `merge_notes`, unless the numbers, event dates or trust of the two differ, one of them is superseded, or another pair across the two groups was not the same, which is treated as separate |
+| update | `supersede_note`. The note said later is always the newer one, whatever the model says: by `created_at`, then by the order of messages in the conversation and the position in the message. If none of these tells, it is a conflict |
 | conflict | a `contradicts` link |
 | separate | nothing |
 
-A user correction is never superseded by a note older than it, and never merged into a note that is not one. An agent's note never supersedes, conflicts with or merges into a user's. Nothing is deleted or rewritten. This is the only step that creates `supersedes` or `contradicts` links.
+A user correction is never superseded by a note older than it, and never merged into a note that is not one. An agent's note never supersedes, conflicts with or merges into a user's. Nothing is deleted or rewritten. This is the only step that creates `supersedes` or `contradicts` links. A correction takes over the `supersedes` links that start from the note it corrects, not those that lead to it.
+
+**Copies.** Merged notes are one group, and a group is as new as its latest copy. "I live in Berlin" said before and after "I moved to Munich", all in one cycle, is merged first and still replaces Munich, with the link from the later copy. Whether a note was replaced is a property of its group.
+
+On 30 pairs written for the test all answers were right, after 12 versions of the prompt. In 290 other pairs two updates were wrong, such as "I share an office with Theo" replaced by "I quit the council".
 
 ### Gemini Client (gemini_client.py)
 
@@ -1035,7 +1044,7 @@ System prompts for each factual Dreamer task, as string constants. All require J
 
 **`VERIFY_PROMPT`** — given statements with their quotes, passages, dates and "disputed" quotes, plus the nearest existing statements. It does not see the reasoning or the other notes. Two questions: does every part of the statement follow from the quotes as they are meant in their passages, with nothing made more certain, more general or more current than they are? Does it say the same as an existing one? Return `{"verdicts": [{"n": 1, "verdict": "supported" | "partly" | "unsupported", "same_as": "statement_id" | null}]}`.
 
-**`RELATION_PROMPT`** — given numbered pairs of dated notes. Return `{"relations": [{"pair": 1, "relation": "same" | "update" | "conflict" | "separate", "quote_a": ..., "quote_b": ...}]}`.
+**`RELATION_PROMPT`** — given numbered pairs of dated notes. Return `{"relations": [{"pair": 1, "kind": "several" | "single" | "fixed", "still": true | false, "relation": "same" | "update" | "conflict" | "separate", "quote_a": ..., "quote_b": ...}]}`.
 
 ### Task Builder (task_builder.py)
 
@@ -1045,7 +1054,7 @@ Constructs request payloads in one format, which both backends accept.
 
 **`build_relation_requests(pairs) → list[dict]`** — `RELATION_PAIRS_PER_REQUEST` pairs each.
 
-**`build_statement_requests(groups) → list[dict]`** — one request per group. A group starts from a note that has none yet and adds its nearest notes above `STATEMENT_NEIGHBOR_SIMILARITY`, up to `STATEMENT_GROUP_NOTES`, **from the whole store and not only this cycle**. A day's new notes rarely hold a pattern on their own. Merged, superseded and agent notes and existing statements are not offered as evidence. Each note carries up to `STATEMENT_SOURCE_CHARS` of its message and `STATEMENT_REPLY_CHARS` of the reply.
+**`build_statement_requests(groups) → list[dict]`** — one request per group. A group starts from a note that has none yet and adds its nearest notes above `STATEMENT_NEIGHBOR_SIMILARITY`, up to `STATEMENT_GROUP_NOTES`, **from the whole store and not only this cycle**. A day's new notes rarely hold a pattern on their own. Merged and agent notes, notes that were replaced as a whole and existing statements are not offered as evidence. A note of which a part was replaced is offered with that part marked, because the rest still holds ("has a sister Ana"). Each note carries up to `STATEMENT_SOURCE_CHARS` of its message and `STATEMENT_REPLY_CHARS` of the reply.
 
 **`build_verify_requests(statements) → list[dict]`** — `VERIFY_CLAIMS_PER_REQUEST` statements each.
 
@@ -1099,9 +1108,9 @@ The same `find_quote` guards every other place a model cites someone: extraction
 
 A note gets `dreamed_at` when every request of steps 2 and 3 that contained it returned a usable result. The others are retried next cycle, and repeating a step creates no duplicates. A failure in one step never undoes an earlier one.
 
-`CycleResult`: `notes_deduped`, `superseded`, `links_created`, `statements_found`, `statements_rejected`, `contradictions_found`, `sessions_reviewed`, `behaviors_recorded`, `guidelines`, `notes_waiting`, `sessions_waiting`, `requests_sent`, `requests_failed`.
+`CycleResult`: `notes_deduped`, `superseded`, `links_created`, `statements_found`, `statements_rejected`, `contradictions_found`, `sessions_reviewed`, `behaviors_recorded`, `guidelines`, `notes_dreamed`, `failed_note_ids`, `notes_waiting`, `sessions_waiting`, `requests_sent`, `requests_failed`, and `stopped` with its status and provider when there is no point in going on.
 
-The web app's `DreamRunner` repeats cycles until nothing is waiting or a cycle makes no progress.
+The web app's `DreamRunner` repeats cycles until nothing is waiting or a cycle makes no progress. It tries each note once per run: one whose request failed waits for the next run, so that it is not paid for again and does not block those behind it. After a 401, a 402, a 429 that outlasted its retries, or two 403s without a success, the rest of a batch is not sent, the answers already received are applied, and the run ends.
 
 ---
 
@@ -1265,7 +1274,7 @@ Loop:
      - Retry: MEMR3_REFLECT_MAX_RETRIES (2) with same backoff as Deriver
 
   3. ROUTE:
-     - If action == "not_found" → set not_found, break. Accepted only after at least two retrievals
+     - If action == "not_found" → break, and set not_found. On the first search it counts as "retrieve"
      - If action == "answer" OR gaps is empty OR iteration >= max → break
      - If action == "retrieve" → reformulate query from gaps, continue loop
 
@@ -1274,25 +1283,13 @@ Loop:
 
 **`ReflectiveResult`** — Pydantic model: `results: list[RetrievalResult]`, `is_complex: bool`, `iterations: int`, `evidence: dict[str, str]`, `gaps: list[str]`, `latency_ms: float`.
 
-**Reflect prompt** (stored as a constant in `refinement/reflective.py`):
+**Reflect prompt** (`REFLECT_SYSTEM_PROMPT` in `refinement/reflective.py`): the model gets today's date, the question, the searches made so far, the notes, the messages and the open gaps, and is told what the marks of render.py mean. "answer" is right when anything found answers any part, even if it is uncertain or out of date, and also when torn between "answer" and "not_found". It replies with JSON only:
 ```
-You are analyzing retrieved memories to answer a question.
-
-Today is {date}.
-Question: {query}
-
-Evidence gathered so far:
-{evidence_text}
-
-Gaps (information still needed):
-{gaps_text}
-
-Respond with JSON only:
 {
-  "evidence": {"note_id": "confirmed fact", ...},
+  "evidence": {"id of a note or message": "the fact in it that answers part of the question", ...},
   "gaps": ["what is still missing", ...],
   "action": "retrieve" | "answer" | "not_found",
-  "refined_query": "if action is retrieve, the next search query"
+  "refined_query": "the next search, with retrieve and not_found"
 }
 ```
 
@@ -1611,10 +1608,14 @@ class RetrievalResult(BaseModel):
     agent_topic_penalty: float = 1.0
     source: str               # "fts" | "vector" | "both" | "link" | "exploration" | "replacement"
     replaced_by: str | None = None        # ID of the note that supersedes this one
+    replaced_on: str | None = None        # None while a part of it still holds
+    replaced_parts: list[dict[str, str]] = []   # {"quote", "on"}
     conflicts_with: list[str] = []        # IDs of other results that contradict it
+    conflict_days: list[str] = []
     said_on: str | None = None            # the day, in the message's timezone
     passage: str | None = None            # read from the stored message
     passage_corrected_on: str | None = None
+    passage_replaced_on: str | None = None
     context_role: str | None = None       # who wrote the words in context_quote
 ```
 
@@ -1629,6 +1630,10 @@ class MessageResult(BaseModel):
     is_excerpt: bool = False  # the message is longer than the excerpt
     score: float
     replaced_by: list[Note] = []   # corrections and updates of what it says, newest first
+    change: str | None = None      # "corrected" or "replaced"
+    changed_on: str | None = None
+    is_partly_changed: bool = False
+    said_on: str | None = None
     followed_by: MessageResult | None = None   # else a later message that opens like a correction
 ```
 
@@ -1800,7 +1805,8 @@ All use `tmp_path`. All API calls mocked.
 
 ### Background Processes
 - **test_dedup.py**: merges word-for-word repeats only, across cycles; the pairs in the spec's table stay separate; sums evidence_count; occasions within one long session; importance for every note.
-- **test_relations.py**: neighbor selection, a short correction paired with the message before it, each answer's effect, numbers block a merge, time decides direction, corrections protected, no cycles, unknown pair numbers ignored.
+- **test_dream_runner.py**: when a run goes on, what it tries only once, and when it stops.
+- **test_relations.py**: Berlin, Munich and Berlin again in one, two and three cycles; neighbor selection, a short correction paired with the message before it, each answer's effect, numbers block a merge, time decides direction, corrections protected, no cycles, unknown pair numbers ignored.
 - **test_verify.py**: invented IDs, IDs not in the request, quotes not in the source, one occasion only, verdicts other than supported, an agent note as evidence, a hedge the statement dropped, a disputed claim, repeats add evidence, `same_as` with different numbers, one quote is enough for a rule but not a pattern, correcting a source retires the statement and its Peer Card line.
 - **test_peer_card.py**: built from live statements, limits never cut, sections in order.
 - **test_forget.py**: the unique-word test over every text column and the raw bytes of the data folder; other notes from the same message still match their spans; a forgotten conversation is not imported again.
