@@ -73,8 +73,10 @@ def event_problem(start: object, end: object, words: str) -> str | None:
         common = min(len(start), len(end))
         if end[:common] < start[:common]:
             return "ends before it starts"
+    # "until Monday" names the day it ends, "from Monday" the day it starts.
     named = {match.lastindex - 1 for match in _WEEKDAY.finditer(words)}
-    if named and len(start) == 10 and date.fromisoformat(start).weekday() not in named:
+    days = {date.fromisoformat(day).weekday() for day in (start, end) if day and len(day) == 10}
+    if named and days and not named & days:
         return "wrong weekday"
     return None
 

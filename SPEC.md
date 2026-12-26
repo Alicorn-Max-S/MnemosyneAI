@@ -4,7 +4,7 @@ AI agent memory system. SQLite + FTS5 + Zvec for storage and search.
 
 Memory has three streams:
 
-1. **What the user said**, in their exact words. A note is a quote from a message, with its date. No model ever writes or rewrites one.
+1. **What the user said**, in their exact words. A note is a quote from a message, with its date. No model ever writes or rewrites one. A quote that makes no sense by itself ("I'm saving for a new one") also gets a clear version ("I'm saving for a new roof"), which a model proposes and code checks. It is there to find and understand the note, and is never evidence.
 2. **Links** between notes: similar, replaced by, in conflict with, evidence for.
 3. **What the Dreamer concludes**: standing facts, rules and patterns in its own words. Each rests on quotes that code has matched and a second model has judged.
 
@@ -24,7 +24,7 @@ mnemosyne/
 ├── mnemosyne/
 │   ├── config.py               # All constants, thresholds, API config
 │   ├── models.py               # Pydantic models
-│   ├── utils/                  # ids, jsonparse, unionfind, text (wording), quotes (find_quote, widen_quote, passage_around)
+│   ├── utils/                  # ids, jsonparse, unionfind, text (wording), quotes (find_quote, widen_quote, passage_around), clear (checks a clear version), dates
 │   ├── db/
 │   │   ├── sqlite_store.py     # All SQLite CRUD, FTS5 search, task queue, access tracking
 │   │   └── migrations.py       # Ordered schema migrations, with a backup before each upgrade
@@ -36,10 +36,12 @@ mnemosyne/
 │   ├── llm/
 │   │   ├── providers.py        # LLM provider presets and selection (Inworld, Tinker, NousResearch)
 │   │   ├── settings.py         # Saved API keys and the model per job
-│   │   └── catalog.py          # Lists a provider's models, tries one out
+│   │   ├── catalog.py          # Lists a provider's models, tries one out
+│   │   └── gate.py             # Shares a provider's request limit, messages before the Dreamer
 │   ├── pipeline/               # Write path
 │   │   ├── intake.py           # Fast-path message ingestion (<5ms)
 │   │   ├── deriver.py          # Extractor + Scorer (any provider in llm/)
+│   │   ├── extraction.py       # The Extractor's reply → checked quotes, passages, context, dates
 │   │   ├── handlers.py         # handle_derive: extract → score → NoteWriter
 │   │   ├── note_writer.py      # The one way a note is stored
 │   │   ├── message_index.py    # Search index over raw messages
@@ -227,6 +229,7 @@ WORKER_POLL_INTERVAL = 2.0
 EXTRACT_MAX_CHARS = 12_000            # longer messages keep their head and tail for the LLM
 CONTEXT_TURN_MAX_CHARS = 1_500        # same, for each preceding turn
 LLM_PAUSE_SECONDS = 300.0             # derive tasks wait this long after 401, 402, 403 or 429
+LLM_REFUSED_EXTRA_SECONDS = 5.0       # the refused one waits longer, so that others go first
 TIMEZONE_ENV = "MNEMOSYNE_TIMEZONE"   # used when a message carries no timezone
 DEFAULT_TIMEZONE = "UTC"
 TASK_DERIVE = "derive"                      # LLM splits the message into facts
@@ -237,13 +240,13 @@ TASK_INDEX_NOTES = "index_notes"            # vectors, tokens, links and entitie
 # Exact quotes
 QUOTE_RETRIES = 1                     # times the Extractor is told which quote failed
 CONTEXT_QUOTE_MAX_CHARS = 300
-PASSAGE_MIN_SENTENCES = 2
+SHORT_REPLY_MAX_WORDS = 8             # one whose context fails gets the end of the last answer
 PASSAGE_MAX_CHARS = 800
 MESSAGE_CHUNK_CHARS = 1_000           # raw messages are indexed in pieces of whole sentences
 RAW_MESSAGE_RESULTS = 3
 CORRECTED_MIN_WORDS = 3               # a shorter corrected note is found in too many messages
 FOLLOW_UP_WINDOW = 3                  # user messages after a found one that may take it back
-FOLLOW_UP_OPENINGS = ("no,", "actually", "i meant", ...)  # the full list is in config.py
+RETRACTION_OPENINGS = ("no,", "actually", "i meant", ...)  # the full list is in config.py
 WHEN_VECTOR_SUFFIX = "#when"
 
 DERIVE_MAX_ATTEMPTS = 6
@@ -497,7 +500,7 @@ All PKs are TEXT (ULIDs). Timestamps: `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
 | Column group | Columns |
 |---|---|
 | Identity | id, peer_id, session_id, source_message_id |
-| Content | content, source_start, source_end, passage_start, passage_end, context_message_id, context_quote |
+| Content | content, clear_text, source_start, source_end, passage_start, passage_end, context_message_id, context_quote |
 | Search aids | context_description, keywords (JSON), tags (JSON) |
 | Classification | note_type, statement_kind, card_section, provenance, trust, durability |
 | Scoring | emotional_weight, importance, confidence |
@@ -509,9 +512,11 @@ All PKs are TEXT (ULIDs). Timestamps: `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
 
 **Content.** For `note_type = "observation"`, `content` is exactly `message.content[source_start:source_end]` of the source message, character for character. A correction, and a note passed to `add_note()`, has no source message and is stored as given. For `note_type = "inference"`, `content` is a statement the Dreamer wrote, `statement_kind` is "fact", "rule" or "pattern", and `card_section` is a Peer Card section or null.
 
-`passage_start` and `passage_end` mark the passage around the quote: at least two sentences of the same message. The text is read from the stored message, so it is always exact, both are null when the quote is the whole message, and forgetting a sentence removes it from every passage as well.
+`clear_text` is the clear version of a quote that a stranger could not understand, and null for the rest. "9 pm please" has "I want the reminder at 9 pm". It is what a note is found and compared by: `Note.search_text` returns it, or `content` where there is none, and vectors, ColBERT tokens, entities, links and dedup all use that. Whatever cites the user quotes `content`.
 
-`context_message_id` and `context_quote` hold the exact earlier words a quote needs to make sense, such as the question that "yeah, the second one" answers. They are context, never a fact about the user by themselves.
+`passage_start` and `passage_end` mark the passage around the quote: the sentences next to it in the same message. The text is read from the stored message, so it is always exact, both are null when the quote is the whole message, and forgetting a sentence removes it from every passage as well.
+
+`context_message_id` and `context_quote` hold the exact earlier words a quote needs to make sense, such as the question that "yeah, the second one" answers. They are context, never a fact about the user by themselves. The context can also be the title or a few words of a text pasted into the same message; `context_message_id` is then the note's own message.
 
 `context_description` is one line on when the note matters: "Matters when planning meals or choosing a restaurant." It is written by a model and used only for search. When the note has an event, code adds the date in words ("28 December 2026"), so a question about that day can find a note that only says "Monday". It is never shown to a model as something the user said, never quoted from, and never evidence.
 
@@ -547,7 +552,7 @@ A `supersedes` link counts only while its source note is not invalidated.
 | To version | Change |
 |---|---|
 | 2 | Rebuild `notes_fts` with the porter tokenizer. Undo merges made by similarity alone: clear `canonical_note_id`, reset `evidence_count` to 1, and return those notes to dedup and the Dreamer. Invalidate the copies of a corrected note that were merged with it and have its exact wording. Add the columns that older version 1 databases lack |
-| 3 | The new `notes` columns for exact words, context, trust and time; `messages.trust`; `messages_fts` and `message_chunks`, with an index task for every stored user message, and for notes that have a "when it matters" line or no source message. Set the source span of notes whose text is in their message, and date them by it. A note whose text is not there was rewritten by the old Extractor: queue its message again, unless one of the message's notes is invalidated. The rewritten note stays until the task saves the exact words and is invalidated in that same transaction, because a server without a key may not run the task for a long time |
+| 3 | The new `notes` columns for exact words, context, trust and time; `messages.trust`; `messages_fts` and `message_chunks`, with an index task for every stored user message, and for notes that have a "when it matters" line or no source message. Set the source span and passage of notes whose text is in their message, and date them by it. Rebuild `notes_fts` with `clear_text`. A note whose text is not there was rewritten by the old Extractor: queue its message again, unless one of the message's notes is invalidated. The rewritten note stays until the task saves the exact words and is invalidated in that same transaction, because a server without a key may not run the task for a long time |
 | 4 | `notes.statement_kind` and `notes.card_section`. Invalidate old inferences, which were saved without evidence, return every note to the Dreamer, and clear `peers.static_profile` |
 | 5 | `source` and `source_id` on sessions and messages with their indexes, and `forgotten_sources` |
 | 6 | The four behavioral tables |
@@ -646,7 +651,7 @@ Unique index on `(source_message_id, valence) WHERE kind = 'direct' AND source_m
 
 Behavioral rows never enter `notes`, `notes_fts`, `links`, `colbert_tokens` or Zvec. Separation is by table, so no factual query needs a filter to stay clean.
 
-**FTS5** virtual table on (content, context_description, keywords, tags), `tokenize='porter unicode61'`, with sync triggers for INSERT/UPDATE/DELETE. Without triggers, FTS5 returns nothing.
+**FTS5** virtual table on (content, clear_text, context_description, keywords, tags), `tokenize='porter unicode61'`, with sync triggers for INSERT/UPDATE/DELETE. Without triggers, FTS5 returns nothing.
 
 ---
 
@@ -737,7 +742,7 @@ Already implemented. See source files for details.
 
 1. **intake.py**: `ingest_message()` writes to SQLite + enqueues a "derive" and an "index_message" task for user messages. Assistant messages stored but not derived. < 5ms. The task payload holds the message time and timezone. In the payload only, a message over `EXTRACT_MAX_CHARS` and a preceding turn over `CONTEXT_TURN_MAX_CHARS` keep their head and tail; the stored message is complete.
 2. **deriver.py**: `Deriver.extract()` → exact quotes from the user message, with dates. `Deriver.score()` → labels for each quote: emotional_weight, provenance, durability, keywords, tags, and the "when it matters" line. Both call the configured LLM provider (httpx, not openai SDK). Retry 3x with 1/2/4s backoff plus jitter, honouring `Retry-After`. A failed or unusable reply raises `DeriverError`; only an explicit empty `notes` list means "no facts".
-3. **handlers.py**: `handle_derive()` makes both LLM calls before it writes anything, then hands the quotes to `NoteWriter`. If the message already has notes, an earlier attempt was cut off after saving them, so it skips the LLM and only finishes their indexing. A task that extracts a message again carries `earlier_note_ids`. If any of those notes was corrected or deleted, at the start or by the time of the save, the redo is dropped and the message keeps the notes it has. Notes already in exact words are kept and not doubled.
+3. **handlers.py**: `handle_derive()` makes both LLM calls before it writes anything, then hands the quotes to `NoteWriter`. `extraction.py` turns the Extractor's reply into quotes that code has checked. If the message already has notes, an earlier attempt was cut off after saving them, so it skips the LLM and only finishes their indexing. A task that extracts a message again carries `earlier_note_ids`. If any of those notes was corrected or deleted, at the start or by the time of the save, the redo is dropped and the message keeps the notes it has. Notes already in exact words are kept and not doubled, except one that today's rules would widen, which is replaced.
 4. **worker.py**: polls task queue, dispatches to handlers, manages retries/dead-letter. A failed derive task waits `TASK_RETRY_DELAYS` between its `DERIVE_MAX_ATTEMPTS` (6, about 7 hours in all), then becomes `dead_letter`. `MemoryAPI.requeue_failed_messages()` puts those back in the queue, along with failed verbatim and index tasks.
 
 ### Exact words (extraction)
@@ -745,23 +750,35 @@ Already implemented. See source files for details.
 The Extractor chooses what is worth remembering. It never says it in its own words, and neither does the Scorer.
 
 ```json
-{"notes": [{"n": 1,
+{"pasted": [{"n": 1, "first": "BREAKING: Shares of", "last": "said on Tuesday."}],
+ "notes": [{"n": 1,
             "quote": "my test is on Monday",
+            "clear": null,
             "event": {"quote": "on Monday", "start": "2026-12-28", "end": null},
             "context": {"turn": 2, "quote": "How did the history review go?"},
             "is_confirmation": false}]}
 ```
 
-1. **Choosing.** One fact per quote, as short as it can be while still standing alone. Text the user pasted, forwarded or quoted is not theirs and is skipped. So is something they take back in the same message.
-2. **Matching.** `find_quote(text, quote)` in `utils/quotes.py` compares exactly after normalizing whitespace, case and quote marks, and only at word boundaries. It returns the position in the original, and the original's own characters are what gets stored. There is no similarity threshold: an edit that turns "can" into "can't" is over 90% similar.
-3. **Widening.** A real quote can still mislead. "I'm moving to Austin" is in "I don't think I'm moving to Austin". When the rest of the sentence holds a negation, condition, hedge, attribution or change of mind (a word list in `quotes.py`: not, if, might, think, says, used to, until, kidding, ...), code stores the whole sentence. The list is English; a message in another language is stored by whole sentences. When the next sentence opens with a retraction ("Actually no", "jk", "scratch that"), code stores both.
-4. **Passage.** Every note also keeps the text around its quote: the sentence it is in, the one before and the one after, so at least `PASSAGE_MIN_SENTENCES` whenever the message has that many, and at most `PASSAGE_MAX_CHARS`. The word list in step 3 cannot know every way to take something back. Any model that reads the note sees the passage and can judge for itself. The passage is not searched: notes are found by their quote, and raw message search covers the rest. A one-sentence message is its own passage, and what it answers is in the context quote.
-5. **Failing.** If a quote is not found, the Extractor is told which one and asked once more. Quotes that matched are kept. If one still fails, the whole message is stored as a note as well, in pieces of `MESSAGE_CHUNK_CHARS` if it is longer than that. Nothing the model made up is ever stored.
-6. **Context.** When a quote answers or points back at an earlier turn ("yeah, the second one", "he starts Monday"), the Extractor names the turn and quotes the words from it, at most `CONTEXT_QUOTE_MAX_CHARS`. They are matched the same way. A short reply whose context fails gets the end of the last assistant message.
-7. **Time.** The Extractor is told when the message was sent, in the sender's timezone: `Friday 25 December 2026, 14:05 (America/Los_Angeles)`. The timezone comes from the message, then `MNEMOSYNE_TIMEZONE`, then UTC. The web page sends the browser's. "Monday" stays "Monday" in the note, and the real date goes into `event_start`. The words it came from must be in the message, the value must be a partial ISO date, and an end cannot come before its start. Otherwise the event is dropped and the quote kept.
-8. **Labels.** The Scorer sees the numbered quotes with their context and returns labels by number. Any text it returns is ignored. A quote it skipped is stored with default labels rather than lost. `is_confirmation` and dates come from the Extractor, never the Scorer.
+1. **Choosing.** One fact per quote, as short as it can be while still standing alone. Text the user pasted, forwarded or quoted is not theirs and is skipped: the Extractor names each such block by its first and last words, and code takes no note from it. Fenced code and lines that start with ">" always count as pasted. So is something they take back in the same message.
+2. **Matching.** `find_quote(text, quote)` in `utils/quotes.py` compares exactly after normalizing whitespace, case and quote marks, and only at word boundaries. It returns the position in the original, and the original's own characters are what gets stored. There is no similarity threshold: an edit that turns "can" into "can't" is over 90% similar. "can't", "non-smoker", "$1,400", "9:30" and "5%" are each one word. When a quote stands in several places, each is widened, and every distinct result becomes a note. Quotes that overlap become one, which keeps a date only if theirs agree.
+3. **Widening.** A real quote can still mislead. "I'm moving to Austin" is in "I don't think I'm moving to Austin". When the rest of the sentence holds a negation, condition, hedge, attribution or change of mind (a word list in `quotes.py`: not, if, might, think, says, used to, until, kidding, ...), code stores the whole sentence. So it does for a question, and an item of a list takes the words that introduce the list. The list of words is English; a message in another language is stored by whole sentences. When the next sentence opens with a retraction ("Actually no", "jk", "scratch that": `RETRACTION_OPENINGS`, after a filler such as "well"), or the quote's own sentence does, code stores both, without a date from before the retraction.
+4. **Passage.** Every note also keeps the text around its quote: the sentence it is in, the one before and the one after, and on to a retraction later in the message, at most `PASSAGE_MAX_CHARS`. The word list in step 3 cannot know every way to take something back. Any model that reads the note sees the passage and can judge for itself. The passage is not searched: notes are found by their quote, and raw message search covers the rest. A one-sentence message is its own passage, and what it answers is in the context quote.
+5. **Failing.** If a quote or a pasted block is not found, the Extractor is told which one and asked once more, and may take it back. Quotes that matched are kept. If a quote still fails, the whole message is stored as a note as well, without its pasted blocks and in pieces of `MESSAGE_CHUNK_CHARS` if it is longer than that. If a pasted block still fails, that is not done, because the pasted text would become the user's words. Nothing the model made up is ever stored.
+6. **Context.** When a quote answers or points back at an earlier turn ("yeah, the second one", "he starts Monday"), the Extractor names the turn and quotes the words from it, at most `CONTEXT_QUOTE_MAX_CHARS`. They are matched the same way. A reply of at most `SHORT_REPLY_MAX_WORDS` words, straight after an assistant message, gets the end of that message when its context fails. A quote about something pasted ("my sister sent me this") takes its context from the pasted text.
+7. **Time.** The Extractor is told when the message was sent, in the sender's timezone: `Friday 25 December 2026, 14:05 (America/Los_Angeles)`. The timezone comes from the message, then `MNEMOSYNE_TIMEZONE`, then UTC. The web page sends the browser's. "Monday" stays "Monday" in the note, and the real date goes into `event_start`. The words it came from must be in the message, the value must be a partial ISO date, an end cannot come before its start, and if the words name a weekday, the start or the end must fall on it. Otherwise the event is dropped and the quote kept.
+8. **Labels.** The Scorer sees the numbered quotes with their context and returns labels by number. Any text it returns is ignored. A quote it skipped is stored with default labels rather than lost. `is_confirmation` and dates come from the Extractor, never the Scorer. "agent_prompted" also needs a context from an assistant turn, and a reply that opens like a correction is always organic.
+9. **Clear version.** For a quote that a stranger could not understand, the Extractor also returns "clear": the same words with what they point at filled in. `clear_problem()` in `utils/clear.py` drops it at the first rule it breaks:
+   1. A question stays a question, and a statement a statement.
+   2. No new word. Allowed are the words of the note, the message with its pasted text and the earlier turns, in any regular form, small grammar words, "article", "text", "message", "post" and "email", and "want", "like", "prefer" and "would" for a note that picks from a choice.
+   3. Every number is kept, and none that was taken back.
+   4. No negation is added or lost.
+   5. No condition, doubt, attribution or change of mind is added or lost.
+   6. None of the user's words goes missing, apart from grammar words, pronouns, words like "yes" and "please", and "the second one".
+   7. Nobody and nothing else could be meant. "He" or "she" is not filled in when another person named before could be the one; a single "aunt" or "Mr." settles it. A pronoun does not become just one of several things joined by "and" or "or", and "it", "this" or "that" not just one of several things introduced with "a" or "an".
 
-In a message over `EXTRACT_MAX_CHARS` the models see only its head and tail. Quotes are still matched against the whole stored message, and the middle can be found through raw message search.
+   In a note that takes something back, rules 3 to 6 look at what the user settled on. The rules lean towards no clear version, because the quote, the passage and the context are there either way. In ordinary messages the model has not seen, 8 were filled in, none of them wrongly, and 4 that needed it were not. In messages written to be ambiguous 2 of 9 were wrong, which rule 7 has since been extended to catch. What it cannot catch: two things introduced with "the" or "my" in sentences of their own ("I sold the car. I kept the bike. It's rusty."). `_propose_clear()` in `extraction.py` is separate from the check, so that another model can do the filling in.
+
+In a message over `EXTRACT_MAX_CHARS` the models see only its head and tail, and if a quote fails only those are stored. Quotes are still matched against the whole stored message, and the middle can be found through raw message search.
 
 ### message_index.py — raw messages
 
@@ -771,13 +788,13 @@ In a message over `EXTRACT_MAX_CHARS` the models see only its head and tail. Quo
 
 `NoteWriter.save(peer_id, items, *, session_id=None, source_message_id=None, created_at=None) → list[Note]` is the only way a note is stored. `handle_derive`, `add_note`, `record_correction` and the Dreamer's statements all use it, so every note gets its vectors, ColBERT tokens, semantic links, entities and an importance above zero. SQLite comes first and must succeed. Each later step is best-effort and logged. `store()` is the SQLite half and may run inside a caller's transaction. `index(notes)` is the rest: it may be repeated, creates no duplicates, and holds a lock so that one runs at a time. `save()` does both. For an observation with a source message it checks that `content` equals the source span and refuses the note otherwise, so no caller can store a paraphrase as the user's words.
 
-ColBERT tokens cover the text and the "when it matters" line, encoded separately and stored one after the other. In a small hand-written test of ten requests that need something mentioned once ("help me plan dinner" and a note about shrimp), the right note reached the top 10 for 6 with the text alone, 7 or 8 with a second vector, and 8 to 10 with the line in the ColBERT tokens as well. Direct questions were unaffected.
+ColBERT tokens cover the text (`search_text`) and the "when it matters" line, encoded separately and stored one after the other. In a small hand-written test of ten requests that need something mentioned once ("help me plan dinner" and a note about shrimp), the right note reached the top 10 for 6 with the text alone, 7 or 8 with a second vector, and 8 to 10 with the line in the ColBERT tokens as well. Direct questions were unaffected.
 
 ### Parallel work
 
-The worker runs several derive tasks at once: LLM calls in parallel, saving one message at a time. The limit is the smaller `max_concurrency` of the providers that extract and score. The write pipeline and the Dreamer share one semaphore per provider, held for each HTTP request, so together they stay under the provider's limit. The reflect step does not wait on it, because a person is waiting for that answer.
+The worker runs several derive tasks at once: LLM calls in parallel, saving one message at a time. The limit is the smaller `max_concurrency` of the providers that extract and score. The write pipeline and the Dreamer share one gate per provider (`llm/gate.py`), held for each HTTP request, so together they stay under the provider's limit. Messages go first, and the Dreamer never holds the last place. The reflect step does not wait on it, because a person is waiting for that answer.
 
-A 401, 402, 403 or 429 that survives the client's own retries is about the account, not the message. The task goes back to "pending" with its error recorded and no attempt used, and derive tasks pause for `LLM_PAUSE_SECONDS`. `configure_llms()` ends the pause at once. The worker itself never stops, and tasks that need no LLM keep running.
+A 401, 402, 403 or 429 that survives the client's own retries is about the account, not the message. The task goes back to "pending" with its error recorded and no attempt used, and derive tasks pause for `LLM_PAUSE_SECONDS`. The refused task waits `LLM_REFUSED_EXTRA_SECONDS` longer, and after a pause one task goes first. A 403 can be about the message after all: when the same one is refused again although another got through, it counts as an ordinary failure. `configure_llms()` ends the pause at once. The Settings tab tries a key before it saves it, so this is about a key that stops working. The worker itself never stops, and tasks that need no LLM keep running.
 
 **Critical rules**: Every note from a message is the user's exact words. Agent responses are read for context but NEVER extracted from. User confirmations get `provenance: "user_confirmed"`. Notes are stored with `is_buffered=1` for dedup. An outage or a crash delays memory; it never loses it.
 
@@ -875,12 +892,13 @@ Scores cannot reveal that a question has no answer. The best match for a questio
 
 ### render.py — text for a model
 
-`render_note(result)` and `render_message(result)` are used wherever memory reaches an LLM: the reflect prompt, the Dreamer and `get_context()`. The user's words are always in quotation marks and dated. The passage follows when it says more than the quote. If part of a passage was since corrected or replaced, that is noted after it. The Dreamer's are not in quotation marks and name their newest evidence.
+`render_note(result)` and `render_message(result)` are used wherever memory reaches an LLM: the reflect prompt, the Dreamer and `get_context()`. The user's words are always in quotation marks and dated. The clear version follows as the meaning, and the passage whenever it says more than the quote. A passage next to a clear version stays, because it is the only thing that shows a word filled in wrongly. A context the user said themselves is "about what the user said before", never something they were answering. If part of a passage was since corrected or replaced, that is noted after it. The Dreamer's are not in quotation marks and name their newest evidence.
 
 ```
 2026-06-10, user: "my rent's $1400 now"
 2026-03-02, user: "rent is $900 a month" (replaced on 2026-06-10)
-2026-12-25, user: "my test is on Monday" (Monday = 2026-12-28)
+2026-12-25, user: "my test is on Monday" (on Monday = 2026-12-28)
+2026-12-25, user: "I'm saving for a new one" (meaning: I'm saving for a new roof) (passage: "The roof leaks again. I'm saving for a new one.")
 2026-11-20, user: "I hate the gym" (passage: "I hate the gym. At least the one on 5th.")
 2026-12-20, user: "yeah, the second one" (answering: "Lisbon in March, or Kyoto in April?")
 2026-11-01, user: "peanuts are fine" (conflicts with a note from 2026-08-14)
@@ -927,7 +945,7 @@ Everything below runs in the Dreamer cycle, through the `dream` job of the confi
 
 ### Batch Dedup (dedup.py)
 
-Merges notes only when they are word for word the same (`wording()`, which ignores case, spacing, quotation marks and sentence punctuation, and keeps question marks and symbols: "C#" is not "C++"), with the same context quote and the same event date, against each other and against earlier notes. "Yeah, the second one" and "I have a test on Monday" mean something new each time. No embeddings, no LLM.
+Merges notes only when they are word for word the same (`wording()`, which ignores case, spacing, quotation marks and sentence punctuation, and keeps question marks and symbols: "C#" is not "C++") in the quote and in the clear version, with the same context quote and the same event date, against each other and against earlier notes. "Yeah, the second one" and "I have a test on Monday" mean something new each time. No embeddings, no LLM.
 
 Similarity cannot do this job. With the real embedder:
 
@@ -954,9 +972,9 @@ The canonical note of a cluster is a user correction if there is one, otherwise 
 
 Decides how each new note relates to the notes most like it.
 
-1. For each note in the cycle, take up to `RELATION_MAX_NEIGHBORS` notes with cosine ≥ `RELATION_SIMILARITY_FLOOR` from Zvec, among notes already dreamed about or in the same cycle. Add the notes from its context message and from the `RELATION_PRECEDING_MESSAGES` user messages before it in the session, however little they resemble it: "no, it's $1400" scored only 0.56 to 0.76 against what it corrected in a ten-pair test. Each pair is asked about once.
-2. The model sees both quotes with their passages, context and dates, older one first, and answers `same`, `update`, `conflict` or `separate`. For the first three it also quotes the words in each note that show it. The prompt gives an example of each, says that similar wording about different people or things is `separate`, and that `separate` is the answer when unsure.
-3. Code checks both quotes with `find_quote`. If either is missing, the pair is treated as separate. Then it applies the answer:
+1. For each note in the cycle, take up to `RELATION_MAX_NEIGHBORS` notes with cosine ≥ `RELATION_SIMILARITY_FLOOR` from Zvec, among notes already dreamed about or in the same cycle. Add the notes from its context message and from the `RELATION_PRECEDING_MESSAGES` user messages before it in the session, however little they resemble it: "no, it's $1400" scored only 0.56 to 0.76 against what it corrected in a ten-pair test. Notes from the same message are paired as well: "I'm never flying again" may be a joke that the message ends with. Each pair is asked about once.
+2. The model sees both quotes with their clear versions, passages, context and dates, older one first, and answers `same`, `update`, `conflict` or `separate`. For the first three it also quotes the words in each note that show it. The prompt gives an example of each, says that similar wording about different people or things is `separate`, and that `separate` is the answer when unsure.
+3. Code checks both quotes with `find_quote` against the user's words in `content`, not the clear versions. If either is missing, the pair is treated as separate. Then it applies the answer:
 
 | Answer | Action |
 |---|---|
@@ -1594,6 +1612,10 @@ class RetrievalResult(BaseModel):
     source: str               # "fts" | "vector" | "both" | "link" | "exploration" | "replacement"
     replaced_by: str | None = None        # ID of the note that supersedes this one
     conflicts_with: list[str] = []        # IDs of other results that contradict it
+    said_on: str | None = None            # the day, in the message's timezone
+    passage: str | None = None            # read from the stored message
+    passage_corrected_on: str | None = None
+    context_role: str | None = None       # who wrote the words in context_quote
 ```
 
 ### MessageResult (models.py)
@@ -1755,6 +1777,7 @@ All use `tmp_path`. All API calls mocked.
 - **test_note_writer.py**: every way of storing a note yields a vector, tokens, links and importance; all of a message's notes or none; a repeated task creates no duplicates.
 - **test_quotes.py**: case, whitespace, curly quotes and characters that change length when lowercased; word boundaries ("$140" in "$1400"); an added or dropped "not"; widening for negation, condition, attribution and retraction; passages at the start, middle and end of a message, of one sentence, and over the length limit.
 - **test_exact_words.py**: every stored note equals its span; a paraphrase is retried once, then the whole message is kept; a Scorer that returns text, skips or reorders changes no words; pasted text skipped; context for short replies; NoteWriter refuses a paraphrase.
+- **test_clear.py**: each rule for a clear version, with what it lets through and what it drops.
 - **test_note_dates.py**: message time and timezone reach the prompt, event words must be in the message, partial and invalid dates.
 - **test_message_index.py**: a stored message is found by keyword at once and by vector after its task; a word the Extractor skipped is found; a newer restatement goes above the older message; a correction is always placed above the message it corrects, also when it is short or came from the button; the old text is unchanged; no LLM key needed.
 - **test_trust.py**: external text makes no note, agent notes are no evidence and replace nothing.
@@ -1816,7 +1839,7 @@ All use `tmp_path`. All API calls mocked.
 ## Design Principles
 
 1. **User never waits for memory processing.** Write path is async; read path is < 100ms.
-2. **The user's words stay the user's words.** Notes are exact quotes with dates. Only the Dreamer writes statements, and it never changes a quote. Only the user can erase one.
+2. **The user's words stay the user's words.** Notes are exact quotes with dates. A clear version may stand next to one, checked word by word, and never in its place. Only the Dreamer writes statements, and it never changes a quote. Only the user can erase one.
 3. **Frequency ≠ importance.** Two-dimensional scoring prevents topic domination.
 4. **Decay scores, never deletes.** All data is preserved; relevance is temporal. Only the user deletes.
 5. **Agent responses are context, not facts about the user.** They are read, never stored as user attributes. What the agent did, and how the user reacted, is behavioral memory and lives in its own tables.

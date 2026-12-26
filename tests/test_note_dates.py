@@ -71,7 +71,8 @@ async def test_the_model_is_told_the_senders_time(chat, monkeypatch, message, se
     ("2026-13", None, "x", "not a date"), ("26-12-28", None, "x", "not a date"),
     ("2026-12-28", "2027-01-01", "Monday to Friday", None), ("2026-12-25", None, "Fri night", None),
     ("2026-12-25", None, "tues", "wrong weekday"), ("2026-12-25", None, "at the satellite", None),
-    ("2026-12", None, "on Monday", None),
+    ("2026-12", None, "on Monday", None), ("2026-12-25", "2026-12-28", "till Monday", None),
+    ("2026-12-25", "2026-12-29", "till Monday", "wrong weekday"),
 ])
 def test_event_checks(start, end, words, problem):
     assert event_problem(start, end, words) == problem
