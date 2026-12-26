@@ -9,10 +9,12 @@ import logging
 import random
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, nullcontext
+from dataclasses import replace
 
 import httpx
 
 from mnemosyne.config import (
+    CLEAR_CHECK_TEMPERATURE,
     CONTEXT_TURN_MAX_CHARS,
     REPLY_MAX_CHARS,
     DERIVER_EXTRACT_TEMPERATURE,
@@ -28,11 +30,13 @@ from mnemosyne.config import (
     QUOTE_RETRIES,
 )
 from mnemosyne.llm.providers import LLMProvider, least_effort, provider_from_env
+from mnemosyne.pipeline.clear_check import CLEAR_CHECK_PROMPT, is_right, to_check
 from mnemosyne.pipeline.extraction import (
     Excerpt,
     Extraction,
     Reply,
     Source,
+    accept,
     build,
     find_pasted,
     read_points,
@@ -621,15 +625,37 @@ class Deriver:
         result.failed_quotes = failed_at_first
         logger.info(
             "Extracted %d parts: %d quotes failed at first, %d at last, %d dropped as pasted, "
-            "%d as understandable to nobody, %d outcomes dropped, "
+            "%d as vague, %d with their clear version, %d outcomes dropped, "
             "events dropped: %s, clear versions dropped: %s, open words: %s",
             len(result.excerpts), failed_at_first, len(quotes), result.dropped_as_pasted,
-            result.dropped_vague, result.dropped_outcomes,
+            result.dropped_vague, result.dropped_refused, result.dropped_outcomes,
             ", ".join(result.dropped_events) or "none",
             ", ".join(result.dropped_clear) or "none",
             sum(len(e.unclear) for e in result.excerpts),
         )
         return result
+
+    async def check_clear(self, source: Source, proposals: list[Excerpt]) -> list[Excerpt]:
+        """Return the proposals whose clear version says what the user meant.
+
+        Raises:
+            DeriverError: If the API call fails or leaves out a version. That is no "no":
+                the message is to be tried again.
+        """
+        if not proposals:
+            return []
+        versions = json.dumps(to_check(source, proposals), ensure_ascii=False)
+        reply = await self._call_api([
+            {"role": "system", "content": CLEAR_CHECK_PROMPT},
+            {"role": "user", "content": f"{_source_text(replace(source, reply=None))}\n\n"
+                                        f"<versions>\n{versions}\n</versions>"},
+        ], CLEAR_CHECK_TEMPERATURE, reason=False)
+        answers = {_number(entry): entry for entry in _entries(reply, "checks", "n")}
+        if not all(n in answers for n in range(1, len(proposals) + 1)):
+            raise DeriverParseError(f"API checked not all of {len(proposals)} clear versions")
+        right = [e for n, e in enumerate(proposals, start=1) if is_right(answers[n])]
+        logger.info("Checked %d clear versions again, %d are right", len(proposals), len(right))
+        return right
 
     async def score(self, source: Source, excerpts: list[Excerpt]) -> list[dict]:
         """Label the parts of a message.
@@ -688,8 +714,13 @@ class SplitDeriver:
         self._scorer = scorer
 
     async def extract(self, source: Source) -> Extraction:
-        """Pick the parts worth remembering; see Deriver.extract."""
-        return await self._extractor.extract(source)
+        """Pick the parts worth remembering; see Deriver.extract.
+
+        The second model looks again at the clear versions that code refused.
+        """
+        result = await self._extractor.extract(source)
+        accept(result, await self._scorer.check_clear(source, result.proposals) if result.proposals else [])
+        return result
 
     async def score(self, source: Source, excerpts: list[Excerpt]) -> list[dict]:
         """Label the parts of a message; see Deriver.score."""

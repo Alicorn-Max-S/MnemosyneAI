@@ -238,8 +238,8 @@ async def handle_derive(
     await note_writer.index(notes)
 
     logger.info(
-        "Task %s: created %d notes, left out %d nobody could understand (extract=%.3fs, score=%.3fs, persist=%.3fs)",
-        task.id, len(notes), extraction.dropped_vague,
+        "Task %s: created %d notes, left out %d as vague and %d as refused (extract=%.3fs, score=%.3fs, persist=%.3fs)",
+        task.id, len(notes), extraction.dropped_vague, extraction.dropped_refused,
         t_extract - t0, t_score - t_extract, time.monotonic() - t_score,
     )
 

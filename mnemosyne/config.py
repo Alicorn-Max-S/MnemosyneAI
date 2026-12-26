@@ -114,6 +114,7 @@ LLM_REQUEST_TIMEOUT = 30.0
 LLM_RETRY_AFTER_MAX = 60.0            # cap on a server-requested Retry-After, seconds
 LLM_RETRY_JITTER = 0.25               # up to this fraction is added to each delay
 DERIVER_EXTRACT_TEMPERATURE = 0.1
+CLEAR_CHECK_TEMPERATURE = 0.0
 DERIVER_SCORE_TEMPERATURE = 0.1
 DERIVER_MAX_RETRIES = 3
 DERIVER_RETRY_DELAYS = [1.0, 2.0, 4.0]

@@ -320,3 +320,84 @@ async def test_a_reply_that_never_ends_is_given_up():
     assert asked == 2
     await deriver.close()
     server.close()
+
+
+# ── The second look at a refused clear version ──────────────────────
+
+
+_YES = {"filled": {}, "else": None, "right": True, "adds": None, "loses": None, "speaker": "user"}
+
+
+async def _checked(text: str, notes: list[dict], *answers: object, turns=()) -> tuple[Extraction, list]:
+    """Run both models on scripted replies. Returns the result and what the checker was asked."""
+    extractor, checker = (Deriver(api_key="k", base_url="https://test.example.com/v1") for _ in "ab")
+    extractor._client.post = AsyncMock(return_value=_reply({"notes": notes}))
+    checker._client.post = AsyncMock(side_effect=[
+        a if isinstance(a, httpx.Response) else _reply(a) for a in answers
+    ])
+    result = await SplitDeriver(extractor, checker).extract(_source(text, *turns))
+    calls = checker._client.post.call_args_list
+    return result, [c.kwargs["json"] for c in calls]
+
+
+_ZYRTEC = [_quote(1, "it is Zyrtec", alone=False, clear="My medication is Zyrtec")]
+
+
+async def test_a_right_version_with_a_new_word_is_kept():
+    result, (asked,) = await _checked(
+        "it is Zyrtec", _ZYRTEC, {"checks": [{"n": 1, **_YES}]}, turns=[("assistant", "What do you take?")],
+    )
+    assert [e.clear for e in result.excerpts] == ["My medication is Zyrtec"]
+    assert (result.dropped_refused, result.dropped_vague) == (0, 0)
+    assert asked["temperature"] == 0
+    shown = asked["messages"][1]["content"]
+    assert "What do you take?" in shown and "My medication is Zyrtec" in shown
+
+
+@pytest.mark.parametrize("answer", [
+    {"right": False}, {"else": "my son"}, {"adds": "a reason"}, {"loses": "if it rains"},
+    {"speaker": "other"}, {"right": None}, {"right": "true"},
+])
+async def test_a_version_with_anything_against_it_goes(answer):
+    result, _ = await _checked("it is Zyrtec", _ZYRTEC, {"checks": [{"n": 1, **_YES, **answer}]})
+    assert result.excerpts == [] and (result.dropped_refused, result.dropped_vague) == (1, 0)
+
+
+async def test_an_answer_that_is_left_out_speaks_against_it():
+    missing = {k: v for k, v in _YES.items() if k != "loses"}
+    result, _ = await _checked("it is Zyrtec", _ZYRTEC, {"checks": [{"n": 1, **missing}]})
+    assert result.excerpts == []
+
+
+async def test_one_call_for_all_versions_and_none_without_any():
+    text = "it is Zyrtec. it is a kayak. I like tea."
+    result, asked = await _checked(text, [
+        *_ZYRTEC, _quote(2, "it is a kayak", alone=False, clear="My boat is a kayak"), _quote(3, "I like tea"),
+    ], {"checks": [{"n": 2, **_YES}, {"n": 1, **_YES, "right": False}]})
+    assert len(asked) == 1 and _texts(_source(text), result) == ["it is a kayak", "I like tea"]
+    result, asked = await _checked("I like tea", [_quote(1, "I like tea")])
+    assert asked == [] and len(result.excerpts) == 1
+
+
+async def test_a_note_that_is_clear_enough_stays_without_a_wrong_version():
+    notes = [_quote(1, "it is Zyrtec", clear="My medication is Zyrtec")]
+    for right, clear in ((True, "My medication is Zyrtec"), (False, None)):
+        result, _ = await _checked("it is Zyrtec", notes, {"checks": [{"n": 1, **_YES, "right": right}]})
+        assert [e.clear for e in result.excerpts] == [clear]
+
+
+@pytest.mark.parametrize(("quote", "clear"), [
+    ("I can't use it", "I can use my kayak"), ("If it rains I take it", "I take my umbrella"),
+    ("it costs 40", "My kayak costs 50"), ("maybe it is Zyrtec", "My medication is Zyrtec"),
+])
+async def test_code_keeps_its_veto(quote, clear):
+    result, asked = await _checked(quote, [_quote(1, quote, alone=False, clear=clear)])
+    assert asked == [] and result.excerpts == [] and result.dropped_refused == 1
+
+
+@pytest.mark.parametrize("answers", [
+    [httpx.Response(400, json={"error": "mock"})], [{"checks": []}], [{"checks": [{"n": 2, **_YES}]}], [{}],
+])
+async def test_a_failed_check_is_no_no(answers):
+    with pytest.raises((DeriverAPIError, DeriverParseError)):
+        await _checked("it is Zyrtec", _ZYRTEC, *answers)

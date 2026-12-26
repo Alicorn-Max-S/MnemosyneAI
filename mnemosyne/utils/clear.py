@@ -242,6 +242,31 @@ def rivals_of(clear: str, quote: str, sources: list[str]) -> tuple[str, list[str
     return None
 
 
+def changed_meaning(clear: str, quote: str) -> str | None:
+    """Say which number, negation, condition or doubt a clear version adds or loses, or None.
+
+    No reading of the conversation can excuse that. Of a quote that takes something back,
+    only what the user settled on has to be kept.
+    """
+    settled = after_retraction(quote)
+    kept = numbers(settled)
+    if not kept <= numbers(clear):
+        return NUMBER_MISSING
+    if (numbers(quote) - kept) & numbers(clear):
+        return "a number that was taken back"
+
+    negated, changed = _markers(clear)
+    least, must_keep = _markers(settled)
+    most, may_keep = _markers(quote)
+    if not _words(settled):  # the answer was just "no"
+        least = most
+    if not least <= negated <= most:
+        return "a negation was added or lost"
+    if not must_keep <= changed <= may_keep:
+        return "a condition or doubt was added or lost"
+    return None
+
+
 def clear_problem(
     clear: str, quote: str, sources: list[str], before: list[str] | None = None
 ) -> str | None:
@@ -264,21 +289,9 @@ def clear_problem(
     if {w for w in _words(clear) if not {_base(w), _base(w.removesuffix("'s"))} & known}:
         return "a new word"
 
-    kept = numbers(settled)
-    if not kept <= numbers(clear):
-        return NUMBER_MISSING
-    if (numbers(quote) - kept) & numbers(clear):
-        return "a number that was taken back"
-
-    negated, changed = _markers(clear)
-    least, must_keep = _markers(settled)
-    most, may_keep = _markers(quote)
-    if not _words(settled):  # the answer was just "no"
-        least = most
-    if not least <= negated <= most:
-        return "a negation was added or lost"
-    if not must_keep <= changed <= may_keep:
-        return "a condition or doubt was added or lost"
+    problem = changed_meaning(clear, quote)
+    if problem is not None:
+        return problem
 
     pointless = _GRAMMAR | _POINTERS | _TURNS | _NEGATIONS
     said = _words(ORDINAL.sub(" ", settled.translate(STRAIGHT_QUOTES).casefold()))

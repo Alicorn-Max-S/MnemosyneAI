@@ -23,6 +23,7 @@ from mnemosyne.utils.clear import (
     A_GUESS,
     NUMBER_MISSING,
     WORD_MISSING,
+    changed_meaning,
     clear_problem,
     content_words,
     rivals_of,
@@ -104,6 +105,7 @@ class Excerpt:
     outcome_quote: str | None = None  # what came of a request, in the assistant's words
     is_request: bool = False  # for something the user is building, buying or setting up
     is_alone: bool = True  # whether the model says that a stranger knows what it is about
+    is_refused: bool = False  # whether code refused its clear version
 
 
 @dataclass
@@ -116,6 +118,9 @@ class Extraction:
     dropped_events: list[str] = field(default_factory=list)  # the reasons
     dropped_as_pasted: int = 0
     dropped_vague: int = 0  # nobody could tell what they are about
+    dropped_refused: int = 0  # nor these, whose clear version was refused
+    # Those refused for no reason that is certain, each with its clear version.
+    proposals: list[Excerpt] = field(default_factory=list)
     dropped_outcomes: int = 0  # not in the reply
     dropped_clear: list[str] = field(default_factory=list)  # the reasons
     contradicted: int = 0  # the model named several meanings and chose one all the same
@@ -443,7 +448,18 @@ def _make_clear(
         # A model that weighed them and left one had a reason that code cannot see.
         if places and not own.keys() & set(places) and len(named) != 1:
             unclear = read_unclear(said, {places[0]: tuple(names)}, sources, excerpt.start)
-    return replace(excerpt, unclear=tuple(unclear))
+    if not unclear and changed_meaning(clear, said) is None:
+        result.proposals.append(replace(excerpt, clear=clear))
+    return replace(excerpt, unclear=tuple(unclear), is_refused=True)
+
+
+def accept(result: Extraction, right: list[Excerpt]) -> None:
+    """Take up the proposals that a second look found right."""
+    known = {(e.start, e.end): e for e in result.excerpts}
+    for excerpt in right:
+        result.dropped_refused -= (excerpt.start, excerpt.end) not in known
+        known[excerpt.start, excerpt.end] = excerpt
+    result.excerpts = sorted(known.values(), key=lambda e: (e.start, e.end))
 
 
 def _without(spans: list[Span], pasted: list[Span]) -> list[Span]:
@@ -526,7 +542,9 @@ def build(source: Source, reply: Reply, failed: bool) -> Extraction:
         e for e in result.excerpts
         if e.is_alone or e.clear or e.unclear or is_answer and e.context_quote
     ]
-    result.dropped_vague = len(result.excerpts) - len(kept)
+    gone = [e for e in result.excerpts if e not in kept]
+    result.dropped_refused = sum(e.is_refused for e in gone)
+    result.dropped_vague = len(gone) - result.dropped_refused
     result.excerpts = kept
 
     if failed and not missing:
