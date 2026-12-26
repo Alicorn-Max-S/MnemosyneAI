@@ -262,15 +262,20 @@ def _checked_quote(quote: object, rule: str) -> str:
     return quote
 
 
-def _without_marks(text: str) -> tuple[str, list[int]]:
-    """Return a text without the signs that make words bold or code, and where each was.
+_LINK = re.compile(r"\[([^\[\]\n]+)\]\([^()\s]+\)")
 
-    Only a sign at the edge of words is one: "2*3" stays.
+
+def _without_marks(text: str) -> tuple[str, list[int]]:
+    """Return a text without the signs for bold, code and links, and where each character was.
+
+    Only a star at the edge of words is a sign: "2*3" stays. Of a link its words stay.
     """
+    links = {i for m in _LINK.finditer(text) for i in (m.start(), *range(m.end(1), m.end()))}
     kept = [
         i for i, char in enumerate(text)
-        if char not in "*`" or (
-            0 < i < len(text) - 1 and text[i - 1].isalnum() and text[i + 1].isalnum()
+        if i not in links and (
+            char not in "*`"
+            or 0 < i < len(text) - 1 and text[i - 1].isalnum() and text[i + 1].isalnum()
         )
     ]
     return "".join(text[i] for i in kept), kept
@@ -288,7 +293,7 @@ def _place(text: str, quote: object, rule: str) -> Span:
         found = find_quote(plain, _without_marks(quote)[0])
         if found is not None:
             start = places[found[0]]
-            while start > 0 and text[start - 1] in "*`":  # or "**No.** Use" would lose two of four
+            while start > 0 and text[start - 1] in "*`[":  # or "**No.** Use" would lose two of four
                 start -= 1
             span = start, places[found[1] - 1] + 1
     _need(span, rule)

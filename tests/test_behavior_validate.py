@@ -116,6 +116,9 @@ def test_a_quote_never_loses_its_not():
 
 @pytest.mark.parametrize(("answer", "quote", "stored"), [
     ("**No.** Use `uv sync` *first*, then run it.", "No. Use uv sync first", "**No.** Use `uv sync` *first"),
+    ("The [old guide](https://example.org/a) says one litre.", "The old guide says one",
+     "The [old guide](https://example.org/a) says one"),
+    ("[Old guides](https://example.org/a) say so.", "Old guides say", "[Old guides](https://example.org/a) say"),
     ("Take 2*3 of them for the first try.", "Take 23 of them", None),
     ("**No.** Use pip.", "No. Use uv", None),
 ])
