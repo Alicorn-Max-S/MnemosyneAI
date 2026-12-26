@@ -25,7 +25,7 @@ from mnemosyne.models import Note
 from mnemosyne.retrieval.render import add_sources, note_fields, unscored
 from mnemosyne.utils.order import said_before
 from mnemosyne.utils.quotes import opens_like_a_correction
-from mnemosyne.utils.text import shorten
+from mnemosyne.utils.text import hide_forgotten, shorten
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.notes import note_vectors, search_live_notes
 from mnemosyne.vectors.zvec_store import ZvecStore
@@ -217,7 +217,7 @@ class RelationFinder:
         before = await self._db.get_messages_before(message, 1)
         if not before:
             return {}
-        text = shorten(before[0].content, RELATION_SAID_BEFORE_CHARS)
+        text = shorten(hide_forgotten(before[0].content), RELATION_SAID_BEFORE_CHARS)
         return {"said_before": f"{before[0].role}: {text}"}
 
 

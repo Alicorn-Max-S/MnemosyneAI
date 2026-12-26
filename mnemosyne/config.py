@@ -12,7 +12,7 @@ EMBEDDING_QUERY_PREFIX = "search_query: "
 EMBEDDING_DOC_PREFIX = "search_document: "
 
 RRF_K = 60
-SCHEMA_VERSION = 5                    # one step per entry in db/migrations.py
+SCHEMA_VERSION = 6                    # one step per entry in db/migrations.py
 
 PROVENANCE_ORGANIC = "organic"
 PROVENANCE_AGENT_PROMPTED = "agent_prompted"
@@ -127,6 +127,14 @@ TASK_INDEX_MESSAGE = "index_message"        # raw message search, no LLM
 TASK_INDEX_NOTES = "index_notes"            # vectors, tokens, links of stored notes, no LLM
 BACKFILL_PRIORITY = -1                # work on old data waits for new messages
 INDEX_NOTES_BATCH = 20                # notes per index_notes task
+
+# Forgetting. The mark takes the place of every character, so that the positions of other
+# notes stay right. Not "█": people paste progress bars, but nobody types this one.
+FORGOTTEN_CHAR = "␡"
+FORGOTTEN_SHOWN = "[forgotten]"       # what a model and the user see of a run of them
+FORGET_MIN_SQLITE = (3, 42, 0)        # the first whose FTS5 can overwrite what it deletes
+FORGET_PREVIEW_LINES = 10             # items per list in a preview's text; its data has all
+FORGET_SIMILAR_SHOWN = 5              # memories that say nearly the same and stay
 
 # Raw messages
 MESSAGE_CHUNK_CHARS = 1_000           # indexed in pieces of whole sentences

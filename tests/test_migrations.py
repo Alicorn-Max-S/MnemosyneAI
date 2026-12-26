@@ -435,7 +435,7 @@ async def test_version_4_keeps_everything_and_gains_the_unclear_words(four, tmp_
     assert len(before["notes"]) == 11 and len(before["links"]) >= 2
 
     store = await _open(four)
-    assert _query(four, _VERSION) == [("5",)] and SCHEMA_VERSION == 5
+    assert _query(four, _VERSION) == [(str(SCHEMA_VERSION),)]
     after = {t: _query(four, f"SELECT {columns[t]} FROM {t} ORDER BY rowid") for t in tables}
     assert after == before  # not one row changed or was queued for a model
     peer, = await store.list_peers()
@@ -458,3 +458,94 @@ async def test_version_1_also_gains_them(old):
     await (await _open(old)).close()
     assert _query(old, "SELECT COUNT(*) FROM notes") == count
     assert _query(old, "SELECT DISTINCT unclear FROM notes") == [("[]",)]
+
+
+# ── Version 6 ───────────────────────────────────────────────────────
+
+
+def _leave_deleted_text(path: Path) -> None:
+    """Delete text the way older versions did, so that it stays in free pages."""
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA secure_delete = OFF")
+        db.execute("CREATE TABLE scratch (text TEXT)")
+        db.executemany("INSERT INTO scratch VALUES (?)", [("zyxoquark " * 50,)] * 200)
+        db.commit()
+        db.execute("DROP TABLE scratch")
+        db.commit()
+    assert b"zyxoquark" in path.read_bytes()
+
+
+async def test_version_6_rewrites_the_file_without_its_deleted_text(four):
+    _leave_deleted_text(four)
+    order = "SELECT id FROM messages ORDER BY rowid"
+    before = _query(four, order)
+    store = await _open(four)
+    peer, = await store.list_peers()
+    assert len(await store.fts_search_ranked('"roof"', peer.id)) == 2
+    assert await store.search_messages('"roof"', peer.id, 5)
+    await store.close()
+    assert not any(b"zyxoquark" in p.read_bytes() for p in four.parent.glob(f"{four.name}*")
+                   if ".bak" not in p.name)
+    assert _query(four, order) == before
+    assert _query(four, "SELECT * FROM config WHERE key = 'needs_compacting'") == []
+
+
+async def test_a_file_in_use_is_clean_after_the_next_start(four):
+    _leave_deleted_text(four)
+    with closing(sqlite3.connect(four)) as reader:
+        reader.execute("PRAGMA journal_mode = WAL")
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM notes").fetchone()
+        store = await _open(four)
+        await store.close()
+        reader.rollback()
+    assert _query(four, _VERSION) == [(str(SCHEMA_VERSION),)]
+    await (await _open(four)).close()
+    assert b"zyxoquark" not in four.read_bytes()
+
+
+async def test_a_failed_rewrite_keeps_the_store_usable_and_is_repeated(four, monkeypatch):
+    _leave_deleted_text(four)
+    store = SQLiteStore(str(four))
+    real = migrations.aiosqlite.Connection.execute
+
+    async def _full(self, sql, *args):
+        if sql == "VACUUM":
+            raise sqlite3.OperationalError("database or disk is full")
+        return await real(self, sql, *args)
+
+    monkeypatch.setattr(migrations.aiosqlite.Connection, "execute", _full)
+    await store.initialize()
+    assert len(await store.list_peers()) == 1
+    await store.close()
+    monkeypatch.undo()
+    await (await _open(four)).close()
+    assert b"zyxoquark" not in four.read_bytes()
+
+
+async def test_an_old_backup_goes_with_the_files_next_to_it(tmp_path):
+    path = tmp_path / "m.db"
+    await (await _open(path)).close()
+    names = ["m.db.v1.bak", "m.db.v1.bak-wal", "m.db.v1.bak-shm"]
+    for name in names:
+        (tmp_path / name).write_text("x")
+    long_ago = time.time() - (MIGRATION_BACKUP_DAYS + 1) * 86400
+    os.utime(tmp_path / names[0], (long_ago, long_ago))  # the others were touched today
+    (tmp_path / "m.db.v5.bak").write_text("x")
+    (tmp_path / "m.db.v5.bak-shm").write_text("x")
+    await (await _open(path)).close()
+    assert sorted(p.name for p in tmp_path.glob("*.bak*")) == ["m.db.v5.bak", "m.db.v5.bak-shm"]
+
+
+async def test_a_source_id_is_stored_once_per_person_and_source(tmp_path):
+    store = await _open(tmp_path / "m.db")
+    one, two = await store.create_peer("one"), await store.create_peer("two")
+    sql = "INSERT INTO sessions (id, peer_id, source, source_id) VALUES (?, ?, ?, ?)"
+    async with store.transaction():
+        for i, row in enumerate([(one.id, "claude", "a"), (two.id, "claude", "a"),
+                                 (one.id, "jsonl", "a"), (one.id, None, None), (one.id, None, None)]):
+            await store.connection.execute(sql, (str(i), *row))
+    with pytest.raises(sqlite3.IntegrityError):
+        async with store.transaction():
+            await store.connection.execute(sql, ("x", one.id, "claude", "a"))
+    await store.close()

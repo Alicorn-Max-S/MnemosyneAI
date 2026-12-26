@@ -10,6 +10,7 @@ import glob
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -101,14 +102,28 @@ async def _back_up(db: aiosqlite.Connection, db_path: str, version: int) -> None
     logger.info("Backed up the version %d database to %s", version, final)
 
 
+def find_backups(db_path: str) -> dict[str, float]:
+    """Return every backup file and when it is due to be deleted.
+
+    A crash during a backup leaves a ".partial" copy. Opening a backup leaves "-wal" and
+    "-shm" files next to it, which go when it does.
+    """
+    found: dict[str, float] = {}
+    for path in glob.glob(f"{glob.escape(db_path)}.v*.bak*"):
+        owner = re.sub(r"-(?:wal|shm|journal)$", "", path)
+        try:
+            written = os.path.getmtime(owner if os.path.exists(owner) else path)
+        except OSError:
+            continue  # deleted meanwhile
+        found[path] = written + MIGRATION_BACKUP_DAYS * 86400
+    return found
+
+
 def delete_old_backups(db_path: str) -> None:
     """Delete backups older than MIGRATION_BACKUP_DAYS: they hold every memory."""
-    oldest = time.time() - MIGRATION_BACKUP_DAYS * 86400
-    # A crash during a backup leaves a ".partial" copy, perhaps with a journal.
-    prefix = glob.escape(db_path)
-    for path in glob.glob(f"{prefix}.v*.bak") + glob.glob(f"{prefix}.v*.bak.partial*"):
+    for path, expires in find_backups(db_path).items():
         try:
-            if os.path.getmtime(path) < oldest:
+            if expires < time.time():
                 os.remove(path)
                 logger.info("Deleted old backup %s", path)
         except OSError:
@@ -457,9 +472,32 @@ async def _to_version_5(db: aiosqlite.Connection) -> None:
     await db.execute("ALTER TABLE notes ADD COLUMN unclear TEXT NOT NULL DEFAULT '[]'")
 
 
+# ── Version 6 ───────────────────────────────────────────────────────
+
+COMPACT_FLAG = "needs_compacting"  # a config row: see SQLiteStore._compact()
+
+
+async def _to_version_6(db: aiosqlite.Connection) -> None:
+    """Make room for imported conversations, and ask for the file to be rewritten once.
+
+    Until now deleted text stayed in free pages, where forgetting could not reach it.
+    VACUUM cannot run inside a transaction, so it follows when the store opens.
+    """
+    await execute_script(db, """
+        ALTER TABLE sessions ADD COLUMN source TEXT;
+        ALTER TABLE sessions ADD COLUMN source_id TEXT;
+        ALTER TABLE messages ADD COLUMN source TEXT;
+        ALTER TABLE messages ADD COLUMN source_id TEXT;
+    """)
+    await db.execute(
+        "INSERT OR REPLACE INTO config (key, value) VALUES (?, '1')", (COMPACT_FLAG,)
+    )
+
+
 MIGRATIONS: dict[int, Callable[[aiosqlite.Connection], Awaitable[None]]] = {
     2: _to_version_2,
     3: _to_version_3,
     4: _to_version_4,
     5: _to_version_5,
+    6: _to_version_6,
 }

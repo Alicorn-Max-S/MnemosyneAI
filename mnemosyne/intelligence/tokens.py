@@ -43,7 +43,12 @@ async def store_note_tokens(
         for (note_id, _), blob in zip(parts, blobs, strict=True):
             tokens[note_id] = tokens.get(note_id, b"") + blob
         async with db.transaction():
+            # Not for a note that was forgotten or changed while the model ran.
+            now = await db.get_notes_by_ids(list(tokens))
+            same = {n.id for n in notes if n.id in now and now[n.id].search_text == n.search_text}
             for note_id, blob in tokens.items():
+                if note_id not in same:
+                    continue
                 await db.store_colbert_tokens(note_id, blob, len(blob) // _BYTES_PER_TOKEN)
         return True
     except Exception:

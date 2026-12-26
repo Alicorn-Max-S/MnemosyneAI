@@ -48,7 +48,7 @@ from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.retrieval.render import add_sources, note_fields, unscored
 from mnemosyne.retrieval.scorer import compute_importance
 from mnemosyne.utils.clear import content_words, numbers
-from mnemosyne.utils.text import shorten, wording
+from mnemosyne.utils.text import hide_forgotten, shorten, wording
 from mnemosyne.utils.unclear import leaves_open
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.notes import note_vectors
@@ -91,6 +91,13 @@ class StatementMaker:
         self._zvec = zvec
         self._writer = note_writer
         self._checker = EvidenceChecker(db)
+        self._erasures = db.erasures
+
+    def begin(self) -> None:
+        """Note what the store holds now. If something is forgotten later, nothing that a
+        model wrote before that is stored, because it may have read it.
+        """
+        self._erasures = self._db.erasures
 
     # ── Groups ──────────────────────────────────────────────────────
 
@@ -215,7 +222,7 @@ class StatementMaker:
             end = min(other.source_end, note.passage_end) - note.passage_start
             if is_outdated and start < end and (end <= own[0] or own[1] <= start):
                 text = f"{text[:start]}{_OUTDATED_MARK}{text[end:]}"
-        return text
+        return hide_forgotten(text)
 
     # ── What the model wrote ────────────────────────────────────────
 
@@ -389,8 +396,11 @@ class StatementMaker:
         """Make sure that no evidence fell while the second call ran. Batches take hours.
 
         Raises:
-            _Outdated: If a note was corrected or its words were replaced.
+            _Outdated: If a note was corrected or its words were replaced, or if the user
+                had something forgotten.
         """
+        if self._db.erasures != self._erasures:
+            raise _Outdated
         ids = [e.note.id for e in claim.evidence]
         fresh = await self._db.get_notes_by_ids(ids)
         replaced = await self._db.get_replacements(ids)

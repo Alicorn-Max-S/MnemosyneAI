@@ -30,7 +30,7 @@ from mnemosyne.retrieval.render import days_of
 from mnemosyne.utils.dates import local_time
 from mnemosyne.utils.clear import is_covered
 from mnemosyne.utils.quotes import opens_like_a_correction
-from mnemosyne.utils.text import wording
+from mnemosyne.utils.text import hide_forgotten, is_forgotten, wording
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.zvec_store import ZvecStore
 
@@ -300,7 +300,7 @@ def _result(message: Message, score: float, chunk: _Chunk) -> MessageResult:
         message_id=message.id,
         created_at=message.created_at,
         trust=message.trust,
-        excerpt=excerpt,
+        excerpt=hide_forgotten(excerpt),
         is_excerpt=excerpt != message.content.strip(),
         score=score,
         said_on=local_time(
@@ -311,6 +311,8 @@ def _result(message: Message, score: float, chunk: _Chunk) -> MessageResult:
 
 def _is_shown(chunk: str, shown: list[str]) -> bool:
     """Whether a chunk says nothing beyond a note that is already shown."""
+    if is_forgotten(chunk):
+        return True
     words = wording(chunk)
     return not words or any(f" {words} " in f" {note} " for note in shown)
 

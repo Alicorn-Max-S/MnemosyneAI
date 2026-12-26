@@ -36,6 +36,8 @@ class Session(BaseModel):
     ended_at: str | None = None
     summary: str | None = None
     metadata: dict = Field(default_factory=dict)
+    source: str | None = None     # the kind of export it came from; None for live data
+    source_id: str | None = None  # its ID there
 
     @classmethod
     def from_row(cls, row: dict) -> "Session":
@@ -57,6 +59,8 @@ class Message(BaseModel):
     trust: str = "user"
     created_at: str
     metadata: dict = Field(default_factory=dict)
+    source: str | None = None
+    source_id: str | None = None
 
     @classmethod
     def from_row(cls, row: dict) -> "Message":
@@ -430,3 +434,60 @@ class FeedbackEvent(BaseModel):
         if isinstance(data.get("note_ids"), str):
             data["note_ids"] = json.loads(data["note_ids"])
         return cls(**data)
+
+
+# ── Forgetting ──────────────────────────────────────────────────────
+
+
+class ForgetItem(BaseModel):
+    """One thing that forgetting touches, or that is worth knowing because it stays."""
+
+    said_on: str
+    words: str
+    meaning: str | None = None     # the clear version of the words, if there is one
+    note_id: str | None = None
+    message_id: str | None = None
+    why: str | None = None         # for what stays: why it is listed
+
+
+class NotErased(BaseModel):
+    """A place that forgetting cannot reach."""
+
+    what: str
+    until: str | None = None       # the day it goes by itself, if it does
+    you_can: str                   # what the user can do about it
+    message_ids: list[str] = Field(default_factory=list)
+
+
+class ForgetPreview(BaseModel):
+    """What forget() would erase. Nothing has been changed yet.
+
+    Show the user `text`, or the lists. Call forget() with `confirm_code` only after they
+    have said yes to it.
+    """
+
+    note_id: str | None = None      # what was asked about
+    session_id: str | None = None
+    title: str | None = None        # of the conversation; mostly written by a model
+    words: list[ForgetItem]         # what is erased from the messages, or typed as a correction
+    notes: list[ForgetItem]         # the memories that go
+    conclusions: list[ForgetItem]   # what was concluded from them, and goes as well
+    changed: list[ForgetItem]       # memories that stay, but lose what came from the words
+    counts_again: list[ForgetItem]  # what a forgotten memory had replaced
+    stays: list[ForgetItem]         # its correction, and memories that say nearly the same
+    not_erased: list[NotErased]
+    confirm_code: str
+    text: str = ""
+
+
+class ForgetReport(BaseModel):
+    """What forget() erased, and what it could not."""
+
+    note_ids: list[str]             # the memories that are gone
+    conclusion_ids: list[str]       # the conclusions that are gone
+    changed_note_ids: list[str]     # those that stay without what came from the words
+    messages_deleted: int = 0
+    messages_overwritten: int = 0
+    not_erased: list[NotErased]
+    is_finished: bool               # whether it is gone from the disk as well
+    text: str = ""

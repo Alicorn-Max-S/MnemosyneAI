@@ -113,6 +113,7 @@ class DreamerOrchestrator:
             Counts, and in `stopped` why there is no point in trying again now.
         """
         result = CycleResult()
+        self._statements.begin()
         result.notes_deduped = (await self._dedup.run(peer_id)).notes_merged
 
         skipped = set(skip)
@@ -297,8 +298,9 @@ class DreamerOrchestrator:
         """Add the entities of notes that have none yet to the graph. Best-effort."""
         try:
             await self._graph.load(peer_id)
-            done = await self._db.get_note_ids_with_entities([n.id for n in notes])
-            for note in notes:
+            stored = await self._db.get_notes_by_ids([n.id for n in notes])
+            done = await self._db.get_note_ids_with_entities(list(stored))
+            for note in stored.values():
                 entities = self._graph.extract_entities(note.search_text)
                 if entities and note.id not in done:
                     await self._graph.add_note_entities(note, entities)

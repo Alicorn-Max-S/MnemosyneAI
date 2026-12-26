@@ -2,6 +2,8 @@
 
 import re
 
+from mnemosyne.config import FORGOTTEN_CHAR, FORGOTTEN_SHOWN
+
 HEAD_TAIL_MARK = "\n[…]\n"
 
 STRAIGHT_QUOTES = str.maketrans("‘’‚ʼ“”„", "''''\"\"\"")
@@ -52,6 +54,22 @@ def head_and_tail(text: str, max_chars: int) -> list[tuple[int, int]]:
     head = text.rfind(" ", half // 2, half) + 1 or half
     tail = text.find(" ", len(text) - half, len(text) - half // 2) + 1 or len(text) - half
     return [(0, head), (tail, len(text))]
+
+
+_FORGOTTEN = re.compile(rf"{FORGOTTEN_CHAR}(?:[{FORGOTTEN_CHAR}\s]*{FORGOTTEN_CHAR})?")
+
+
+def hide_forgotten(text: str) -> str:
+    """Return a text for a model or the user, with "[forgotten]" where words were erased.
+
+    The stored message keeps one mark per character. That says nothing and costs tokens.
+    """
+    return _FORGOTTEN.sub(FORGOTTEN_SHOWN, text)
+
+
+def is_forgotten(text: str) -> bool:
+    """Whether nothing is left of a text but blanks."""
+    return not text.replace(FORGOTTEN_CHAR, " ").strip()
 
 
 def shorten(text: str, max_chars: int) -> str:

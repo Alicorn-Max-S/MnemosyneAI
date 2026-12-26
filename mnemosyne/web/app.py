@@ -82,6 +82,19 @@ class SettleRequest(BaseModel):
     place: int | None = Field(default=None, ge=0)
 
 
+class ForgetTarget(BaseModel):
+    """A memory or a whole conversation."""
+
+    note_id: str | None = None
+    session_id: str | None = None
+
+
+class ForgetRequest(ForgetTarget):
+    """What to forget, with the code of the preview that the user confirmed."""
+
+    confirm_code: str = Field(min_length=1, max_length=100)
+
+
 class KeyRequest(BaseModel):
     """A provider's API key to save, or None to remove the saved one."""
 
@@ -234,7 +247,7 @@ def create_app(
             worker.stop()
             with suppress(TimeoutError):
                 await asyncio.wait_for(task, WEB_SHUTDOWN_GRACE_SECONDS)
-            await api.end_session(session.id)
+            await api.end_session(app.state.session_id)
             await api.close()
 
     def require_token(request: Request) -> None:
@@ -393,6 +406,47 @@ def create_app(
         if had_statements:
             state.dreams.start_soon(lambda: state.settings.nightly)
         return _note_json(note)
+
+    async def preview_json(state, target: ForgetTarget) -> dict:
+        """Return a preview, with the conversation it could be widened to."""
+        try:
+            preview = await state.api.preview_forget(
+                state.peer_id, note_id=target.note_id, session_id=target.session_id
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(422, str(exc))
+        note = target.note_id and await state.api.get_note(target.note_id)
+        session = await state.api.get_session(note.session_id) if note and note.session_id else None
+        # The app's own conversations are hours of unrelated notes, with nothing to name them.
+        return preview.model_dump() | {"conversation": session and session.source and {
+            "session_id": session.id, "title": session.metadata.get("title"),
+        }}
+
+    @router.post("/forget/preview")
+    async def preview_forget(request: Request, body: ForgetTarget) -> dict:
+        """List what forgetting would erase. Changes nothing."""
+        return await preview_json(request.app.state, body)
+
+    @router.post("/forget")
+    async def forget(request: Request, body: ForgetRequest) -> dict:
+        """Erase what the preview listed, or answer with a new preview if that has changed."""
+        state = request.app.state
+        preview = await preview_json(state, body)
+        if preview["confirm_code"] != body.confirm_code:
+            return {"changed": preview}
+        try:
+            report = await state.api.forget(
+                state.peer_id, note_id=body.note_id, session_id=body.session_id,
+                confirm_code=body.confirm_code,
+            )
+        except ValueError:  # it changed just now
+            return {"changed": await preview_json(state, body)}
+        if body.session_id == state.session_id:
+            state.session_id = (await state.api.start_session(state.peer_id)).id
+        state.dreams.reload()
+        if report.conclusion_ids:
+            state.dreams.start_soon(lambda: state.settings.nightly)
+        return {"report": report.model_dump()}
 
     async def settings_json(state) -> dict:
         """Describe the settings without the keys themselves."""

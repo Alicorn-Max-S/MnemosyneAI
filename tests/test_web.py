@@ -430,3 +430,69 @@ async def test_an_agent_settles_through_the_api(tmp_path):
     with pytest.raises(ValueError, match="no memory"):
         await api.settle_word("somebody else", note.id, "she", "my aunt Vi")
     await api.close()
+
+
+# ── Forgetting ──────────────────────────────────────────────────────
+
+
+def _forget(client: TestClient, **target) -> dict:
+    """Look at the preview and confirm it."""
+    preview = client.post("/api/forget/preview", json=target).json()
+    return client.post("/api/forget", json={**target, "confirm_code": preview["confirm_code"]}).json()
+
+
+def test_forget_shows_the_list_and_erases_what_was_confirmed(make_client):
+    with make_client() as client:
+        note, = _remember(client, "My knee hurts", verbatim=True)["notes"]
+        preview = client.post("/api/forget/preview", json={"note_id": note["id"]}).json()
+        assert [w["words"] for w in preview["words"]] == ["My knee hurts"]
+        assert preview["conversation"] is None  # only the app's own running one
+        assert len(client.get("/api/notes").json()) == 1
+        out = _forget(client, note_id=note["id"])
+        assert out["report"]["is_finished"] and out["report"]["not_erased"]
+        assert client.get("/api/notes").json() == []
+        found = client.post("/api/recall", json={"query": "knee"}).json()
+        assert found["results"] == found["messages"] == []
+
+
+def test_forget_answers_with_the_new_list_when_it_changed(make_client):
+    with make_client() as client:
+        note, = _remember(client, "My knee hurts", verbatim=True)["notes"]
+        out = client.post("/api/forget", json={"note_id": note["id"], "confirm_code": "old"})
+        assert out.status_code == 200
+        assert out.json()["changed"]["notes"][0]["note_id"] == note["id"]
+        assert len(client.get("/api/notes").json()) == 1
+
+
+def test_forget_errors_reach_the_page(make_client):
+    with make_client() as client:
+        res = client.post("/api/forget/preview", json={"note_id": "nope"})
+        assert res.status_code == 422 and "no memory 'nope'" in res.json()["detail"]
+        assert client.post("/api/forget/preview", json={}).status_code == 422
+        client.headers.pop("authorization")
+        assert client.post("/api/forget/preview", json={"note_id": "x"}).status_code == 401
+        assert client.post("/api/forget", json={"note_id": "x", "confirm_code": "x"}).status_code == 401
+
+
+def test_the_app_goes_on_when_its_own_conversation_is_forgotten(make_client):
+    with make_client() as client:
+        _remember(client, "My knee hurts", verbatim=True)
+        session_id = client.app.state.session_id
+        assert _forget(client, session_id=session_id)["report"]["messages_deleted"] == 1
+        assert client.app.state.session_id != session_id
+        note, = _remember(client, "I row", verbatim=True)["notes"]
+        assert [n["id"] for n in client.get("/api/notes").json()] == [note["id"]]
+    with make_client() as client:
+        assert len(client.get("/api/notes").json()) == 1
+
+
+def test_a_memory_of_an_imported_conversation_offers_to_forget_all_of_it(make_client, tmp_path):
+    with make_client() as client:
+        note, = _remember(client, "My knee hurts", verbatim=True)["notes"]
+        session_id = client.app.state.session_id
+        with closing(sqlite3.connect(tmp_path / "mnemosyne.db")) as db:
+            db.execute("""UPDATE sessions SET source = 'claude', source_id = 'c',
+                          metadata = '{"title": "Knees"}' WHERE id = ?""", (session_id,))
+            db.commit()
+        preview = client.post("/api/forget/preview", json={"note_id": note["id"]}).json()
+        assert preview["conversation"] == {"session_id": session_id, "title": "Knees"}

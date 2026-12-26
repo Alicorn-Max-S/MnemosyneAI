@@ -11,7 +11,7 @@ from mnemosyne.models import (
     UnclearWord,
 )
 from mnemosyne.utils.dates import local_time
-from mnemosyne.utils.text import any_of, wording
+from mnemosyne.utils.text import any_of, hide_forgotten, wording
 
 # For the system prompt of an agent that reads these lines and can call settle_word.
 UNCLEAR_GUIDANCE = (
@@ -89,7 +89,9 @@ async def add_sources(db: SQLiteStore, results: list[RetrievalResult]) -> list[R
             "said_on": _day(note, message), "context_role": context and context.role,
         }
         if message is not None and note.passage_start is not None:
-            fields["passage"] = message.content[note.passage_start:note.passage_end]
+            fields["passage"] = hide_forgotten(
+                message.content[note.passage_start:note.passage_end]
+            )
             fields["passage_corrected_on"] = max((
                 _day(replacements[old.invalidated_by], None)
                 for old in corrected.get(message.id, ())

@@ -29,9 +29,12 @@ class DreamRunner:
         self._state_file = state_file
         self._task: asyncio.Task | None = None
         self._soon: asyncio.Task | None = None  # waits to start a run
-        self.last: dict | None = (
-            json.loads(state_file.read_text()) if state_file.exists() else None
-        )
+        self.last: dict | None = None
+        self.reload()
+
+    def reload(self) -> None:
+        """Read the outcome of the last run again. Forgetting takes words out of the file."""
+        self.last = json.loads(self._state_file.read_text()) if self._state_file.exists() else None
 
     @property
     def running(self) -> bool:

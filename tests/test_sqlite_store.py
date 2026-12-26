@@ -7,6 +7,8 @@ from contextlib import closing
 import pytest
 import aiosqlite
 
+from mnemosyne.config import SCHEMA_VERSION
+
 
 # ── Schema ──────────────────────────────────────────────────────────
 
@@ -33,7 +35,7 @@ class TestSchema:
             "SELECT value FROM config WHERE key = 'schema_version'"
         )
         row = await cursor.fetchone()
-        assert row[0] == "5"
+        assert row[0] == str(SCHEMA_VERSION)
 
 
 # ── Peers ───────────────────────────────────────────────────────────

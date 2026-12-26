@@ -47,12 +47,15 @@ from mnemosyne.dreamer import (
     create_dreamer,
     create_dreamer_backend,
 )
+from mnemosyne.forget import Forgetter
 from mnemosyne.graph import MAGMAGraph, create_magma_graph
 from mnemosyne.intelligence import create_linker, create_reranker
 from mnemosyne.llm import LLMProvider, LLMSettings, provider_from_env
 from mnemosyne.llm.gate import RequestGate
 from mnemosyne.models import (
     FeedbackEvent,
+    ForgetPreview,
+    ForgetReport,
     Message,
     MessageResult,
     NewNote,
@@ -123,6 +126,7 @@ class MemoryAPI:
         self._zvec: ZvecStore | None = None
         self._zvec_messages: ZvecStore | None = None
         self._writer: NoteWriter | None = None
+        self._forgetter: Forgetter | None = None
         self._message_search: MessageSearch | None = None
         self._embedder: Embedder | None = embedder
         self._retriever = None
@@ -176,6 +180,11 @@ class MemoryAPI:
             colbert_reranker=self._colbert_reranker,
             magma_graph=self._magma_graph,
         )
+
+        self._forgetter = Forgetter(
+            self._sqlite, self._zvec, self._zvec_messages, self._writer, self.data_dir
+        )
+        await self._forgetter.finish()
 
         # Refinement layer — MemRL Q-values and feedback ingestion
         self._qvalue_tracker = create_qvalue_tracker(self._sqlite)
@@ -340,6 +349,7 @@ class MemoryAPI:
         self._zvec = None
         self._zvec_messages = None
         self._writer = None
+        self._forgetter = None
         self._message_search = None
         self._embedder = None
         self._retriever = None
@@ -367,6 +377,10 @@ class MemoryAPI:
     ) -> Session:
         """Start a new conversation session, which began at `created_at` or now."""
         return await self._sqlite.create_session(peer_id, created_at=created_at)
+
+    async def get_session(self, session_id: str) -> Session | None:
+        """Get a conversation by ID."""
+        return await self._sqlite.get_session(session_id)
 
     async def end_session(self, session_id: str) -> Session | None:
         """End a session."""
@@ -573,6 +587,72 @@ class MemoryAPI:
             except Exception:
                 logger.warning("Note %s is deleted but its vectors are not", note_id)
         return deleted
+
+    # ── Forgetting ─────────────────────────────────────────────────
+
+    async def preview_forget(
+        self, peer_id: str, *, note_id: str | None = None, session_id: str | None = None
+    ) -> ForgetPreview:
+        """List everything that forgetting a memory or a conversation would erase.
+
+        Changes nothing. Call this first when the user wants something forgotten, and show
+        them the result: `text` is ready to be read, and the lists hold the same as data.
+        They need to see it because more goes than the one memory: the sentences it came
+        from, other memories from those sentences, and what was concluded from them.
+        `stays` and `not_erased` say what will be left.
+
+        Args:
+            peer_id: Whose memory it is.
+            note_id: One memory, from a search result. For a conclusion, give the memories
+                it rests on.
+            session_id: A whole conversation instead, such as a memory's `session_id`.
+
+        Returns:
+            The lists, and the `confirm_code` that forget() asks for.
+
+        Raises:
+            ValueError: If there is nothing like that to forget. The message says what to
+                do instead.
+            RuntimeError: If this server's SQLite is too old to erase anything for good.
+        """
+        return await self._forgetter.preview(peer_id, note_id, session_id, self._readers())
+
+    async def forget(
+        self, peer_id: str, *, note_id: str | None = None, session_id: str | None = None,
+        confirm_code: str,
+    ) -> ForgetReport:
+        """Erase a memory or a conversation for good, once the user has said yes to the list.
+
+        **Only after the user has seen what preview_forget() lists and has confirmed it.**
+        Asking for something to be forgotten is not yet that confirmation. This cannot be
+        undone. To replace something wrong, record a correction instead: that keeps the
+        old version.
+
+        Args:
+            peer_id: Whose memory it is.
+            note_id: The same memory as in the preview.
+            session_id: Or the same conversation. It is gone afterwards: a conversation
+                that is still going on needs a new session.
+            confirm_code: From the preview the user confirmed.
+
+        Returns:
+            What was erased, and in `not_erased` what the user has to see to themselves.
+            Tell them that part. `is_finished` is false if something is left on the disk
+            until the next start.
+
+        Raises:
+            ValueError: If the code does not fit, because the memory has changed since the
+                preview. Nothing is forgotten then. Show the user a new preview and ask again.
+            RuntimeError: If this server's SQLite is too old to erase anything for good.
+        """
+        return await self._forgetter.forget(
+            peer_id, note_id, session_id, confirm_code, self._readers()
+        )
+
+    def _readers(self) -> list[str]:
+        """Return the names of the LLM providers in use, which have read messages."""
+        gemini = ["gemini"] if isinstance(self._dreamer_backend, GeminiClient) else []
+        return [*self._gates, *gemini]
 
     async def requeue_failed_messages(self) -> int:
         """Retry messages whose processing ran out of attempts.

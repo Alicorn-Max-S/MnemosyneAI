@@ -39,7 +39,7 @@ from mnemosyne.pipeline.extraction import (
 from mnemosyne.utils.dates import describe_moment
 from mnemosyne.utils.jsonparse import parse_json_object
 from mnemosyne.utils.quotes import find_quote
-from mnemosyne.utils.text import HEAD_TAIL_MARK, any_of, shorten, wording
+from mnemosyne.utils.text import HEAD_TAIL_MARK, any_of, hide_forgotten, shorten, wording
 
 logger = logging.getLogger(__name__)
 
@@ -302,11 +302,11 @@ def _source_text(source: Source) -> str:
     parts = [f"<sent>{describe_moment(source.sent_at)}</sent>"]
     if source.turns:
         turns = "\n".join(
-            f'<turn n="{n}" role="{turn.role}">{shorten(turn.content, CONTEXT_TURN_MAX_CHARS)}</turn>'
+            f'<turn n="{n}" role="{turn.role}">{shorten(hide_forgotten(turn.content), CONTEXT_TURN_MAX_CHARS)}</turn>'
             for n, turn in enumerate(source.turns, start=1)
         )
         parts.append(f"<earlier_turns>\n{turns}\n</earlier_turns>")
-    shown = HEAD_TAIL_MARK.join(source.text[a:b] for a, b in source.shown)
+    shown = hide_forgotten(HEAD_TAIL_MARK.join(source.text[a:b] for a, b in source.shown))
     parts.append(f"<user_message>\n{shown}\n</user_message>")
     return "\n\n".join(parts)
 

@@ -58,7 +58,6 @@ class NoteWriter:
         self._linker = linker
         self._reranker = colbert_reranker
         self._graph = magma_graph
-        self._index_lock = asyncio.Lock()
 
     async def save(
         self,
@@ -212,12 +211,14 @@ class NoteWriter:
     async def index(self, notes: list[Note]) -> bool:
         """Do everything that follows storing. Returns whether the vectors are stored.
 
-        Safe to repeat: it adds what is missing and duplicates nothing.
+        Safe to repeat: it adds what is missing and duplicates nothing. Works from the
+        notes as they are stored now: one may have been forgotten or changed meanwhile.
         """
-        notes = [note for note in notes if not note.is_invalidated]
-        if not notes:
-            return True
-        async with self._index_lock:
+        async with self._db.vector_lock:
+            stored = await self._db.get_notes_by_ids([note.id for note in notes])
+            notes = [n for n in stored.values() if not n.is_invalidated]
+            if not notes:
+                return True
             vectors = await self._store_vectors(notes)
             if self._linker is not None:
                 for note in notes:

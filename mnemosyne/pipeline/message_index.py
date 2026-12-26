@@ -5,8 +5,8 @@ import logging
 
 from mnemosyne.config import MESSAGE_CHUNK_CHARS
 from mnemosyne.db.sqlite_store import SQLiteStore
-from mnemosyne.models import TaskItem
-from mnemosyne.utils.text import split_sentences
+from mnemosyne.models import Message, TaskItem
+from mnemosyne.utils.text import hide_forgotten, is_forgotten, split_sentences
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.zvec_store import ZvecStore
 
@@ -48,20 +48,29 @@ async def handle_index_message(
 ) -> None:
     """Store the chunks of a user message and their vectors. Needs no LLM.
 
-    Safe to repeat. A message that is gone, or that an agent wrote, is skipped.
+    Safe to repeat. A message that is gone, or that an agent wrote, is skipped, and so
+    is a piece of which everything was forgotten.
     """
-    message = await db.get_message(task.payload["message_id"])
-    if message is None or message.role != "user":
-        return
+    async with db.vector_lock:
+        message = await db.get_message(task.payload["message_id"])
+        if message is not None and message.role == "user":
+            await _index(message, db, embedder, zvec_messages)
+
+
+async def _index(
+    message: Message, db: SQLiteStore, embedder: Embedder, zvec_messages: ZvecStore
+) -> None:
+    """Store the chunks of one message and their vectors."""
     chunks = [
         (chunk_id(message.id, n), start, end)
         for n, (start, end) in enumerate(chunk_spans(message.content))
-        if message.content[start:end].strip()
+        if not is_forgotten(message.content[start:end])
     ]
     if not chunks:
         return
     vectors = await asyncio.to_thread(
-        embedder.embed_documents, [message.content[start:end] for _, start, end in chunks]
+        embedder.embed_documents,
+        [hide_forgotten(message.content[start:end]) for _, start, end in chunks],
     )
     await db.save_message_chunks(message, chunks)
     await asyncio.to_thread(

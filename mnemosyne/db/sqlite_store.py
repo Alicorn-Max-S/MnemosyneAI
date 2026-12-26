@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import sqlite3
 from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 import aiosqlite
 
 from mnemosyne.config import (
+    FORGET_MIN_SQLITE,
+    FORGOTTEN_CHAR,
     NOTE_TYPE_INFERENCE,
     SCHEMA_VERSION,
     TASK_DERIVE,
@@ -21,6 +24,7 @@ from mnemosyne.config import (
     UNEXPANDED_LINK_TYPES,
 )
 from mnemosyne.db.migrations import (
+    COMPACT_FLAG,
     delete_old_backups,
     execute_script,
     migrate,
@@ -86,6 +90,10 @@ class SQLiteStore:
         self._db: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
         self._writer: asyncio.Task | None = None  # the task inside transaction()
+        # Held by whoever stores vectors, from reading a row until its vector is there.
+        # Forgetting takes it, so that no vector of erased text arrives afterwards.
+        self.vector_lock = asyncio.Lock()
+        self.erasures = 0  # goes up with every forget(): what was read before may be gone
 
     async def initialize(self) -> None:
         """Connect to the database, apply PRAGMAs, and create or upgrade the schema.
@@ -98,6 +106,7 @@ class SQLiteStore:
         self._db.row_factory = aiosqlite.Row
         try:
             await self._open_schema()
+            await self._compact()
         except BaseException:
             await self.close()
             raise
@@ -113,6 +122,7 @@ class SQLiteStore:
         await self._db.execute("PRAGMA mmap_size = 268435456")
         await self._db.execute("PRAGMA temp_store = MEMORY")
         await self._db.execute("PRAGMA foreign_keys = ON")
+        await self._db.execute("PRAGMA secure_delete = ON")
 
         await migrate(self._db, self.db_path)
         # Creates a new database, or whatever an old one never had.
@@ -123,6 +133,63 @@ class SQLiteStore:
             await self._create_indexes()
             if is_new:
                 await write_version(self._db, SCHEMA_VERSION)
+
+    async def _compact(self) -> None:
+        """Rewrite the whole file once after an upgrade to version 6. See there.
+
+        VACUUM may number rows anew, and both indexes know rows by number, so they are
+        built again. A crash in between leaves the flag, and the next start repeats it.
+        """
+        if not await self.has_flag(COMPACT_FLAG):
+            return
+        try:
+            await self._db.execute("VACUUM")
+        except sqlite3.OperationalError as exc:
+            # The file is in use or the disk is full. Everything works without this.
+            logger.warning("Could not rewrite the database, trying at the next start: %s", exc)
+            return
+        async with self.transaction():
+            await self._db.execute("INSERT INTO notes_fts(notes_fts) VALUES ('rebuild')")
+            await self._db.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
+            await self.set_flag(COMPACT_FLAG, False)
+        await self.checkpoint()
+        logger.info("Rewrote the database without its deleted text")
+
+    @property
+    def connection(self) -> aiosqlite.Connection:
+        """The open connection, for a module of this package that has SQL of its own.
+
+        It writes inside transaction(), like everything else.
+        """
+        return self._db
+
+    async def checkpoint(self) -> bool:
+        """Move the write-ahead log into the database and empty it.
+
+        Returns False if somebody goes on reading from it for longer than the busy
+        timeout. Not on the shared connection: there a search in progress is an error at
+        once, while another connection waits for it.
+        """
+        async with self._write_lock:
+            async with aiosqlite.connect(self.db_path, isolation_level=None) as db:
+                await db.execute("PRAGMA busy_timeout = 5000")
+                cursor = await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                return (await cursor.fetchone())[0] == 0
+
+    async def has_flag(self, key: str) -> bool:
+        """Whether something still has to be done, as set_flag() said."""
+        cursor = await self._db.execute("SELECT 1 FROM config WHERE key = ?", (key,))
+        return await cursor.fetchone() is not None
+
+    async def set_flag(self, key: str, is_set: bool) -> None:
+        """Remember across a crash that something has to be done, or that it is."""
+        async with self.transaction():
+            if is_set:
+                await self._db.execute(
+                    "INSERT OR REPLACE INTO config (key, value) VALUES (?, '1')", (key,)
+                )
+            else:
+                await self._db.execute("DELETE FROM config WHERE key = ?", (key,))
 
     async def close(self) -> None:
         """Close the database connection."""
@@ -195,7 +262,9 @@ class SQLiteStore:
                 started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 ended_at TEXT,
                 summary TEXT,
-                metadata TEXT NOT NULL DEFAULT '{}'
+                metadata TEXT NOT NULL DEFAULT '{}',
+                source TEXT,
+                source_id TEXT
             );
 
             CREATE TABLE IF NOT EXISTS messages (
@@ -206,7 +275,17 @@ class SQLiteStore:
                 content TEXT NOT NULL,
                 trust TEXT NOT NULL DEFAULT 'user',
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                metadata TEXT NOT NULL DEFAULT '{}'
+                metadata TEXT NOT NULL DEFAULT '{}',
+                source TEXT,
+                source_id TEXT
+            );
+
+            -- What the user erased: an import does not bring it back.
+            CREATE TABLE IF NOT EXISTS forgotten_sources (
+                peer_id TEXT NOT NULL REFERENCES peers(id),
+                source TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                PRIMARY KEY (peer_id, source, source_id)
             );
 
             CREATE TABLE IF NOT EXISTS message_chunks (
@@ -385,6 +464,20 @@ class SQLiteStore:
                 SELECT new.rowid, new.content WHERE new.role = 'user';
             END;
         """)
+        if sqlite3.sqlite_version_info < FORGET_MIN_SQLITE:
+            logger.warning("SQLite %s cannot forget: it is too old", sqlite3.sqlite_version)
+            return
+        # Without this FTS5 only marks a word as deleted and keeps it in the file. The
+        # setting is stored. An index from before it is built again, once.
+        for table in ("notes_fts", "messages_fts"):
+            cursor = await self._db.execute(
+                f"SELECT 1 FROM {table}_config WHERE k = 'secure-delete' AND v = 1"
+            )
+            if await cursor.fetchone() is None:
+                await self._db.execute(
+                    f"INSERT INTO {table}({table}, rank) VALUES ('secure-delete', 1)"
+                )
+                await self._db.execute(f"INSERT INTO {table}({table}) VALUES ('rebuild')")
 
     async def _create_indexes(self) -> None:
         """Create all indexes."""
@@ -393,6 +486,10 @@ class SQLiteStore:
             CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at);
             CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id);
             CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_source
+                ON sessions(peer_id, source, source_id) WHERE source IS NOT NULL;
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_source
+                ON messages(peer_id, source, source_id) WHERE source IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_message_chunks_message_id ON message_chunks(message_id);
             CREATE INDEX IF NOT EXISTS idx_notes_peer_id ON notes(peer_id);
             CREATE INDEX IF NOT EXISTS idx_notes_source_message_id ON notes(source_message_id);
@@ -1262,7 +1359,8 @@ class SQLiteStore:
         """Return the user messages without chunks that no task is due to index."""
         cursor = await self._db.execute(
             """SELECT id FROM messages
-               WHERE role = 'user' AND TRIM(content, char(9, 10, 13, 32)) != ''
+               WHERE role = 'user'
+                 AND TRIM(REPLACE(content, ?, ''), char(9, 10, 13, 32)) != ''
                  AND id NOT IN (SELECT message_id FROM message_chunks)
                  AND id NOT IN (
                      SELECT json_extract(payload, '$.message_id') FROM task_queue
@@ -1270,7 +1368,7 @@ class SQLiteStore:
                        AND json_extract(payload, '$.message_id') IS NOT NULL
                  )
                ORDER BY rowid""",
-            (TASK_INDEX_MESSAGE,),
+            (FORGOTTEN_CHAR, TASK_INDEX_MESSAGE),
         )
         return [row["id"] for row in await cursor.fetchall()]
 

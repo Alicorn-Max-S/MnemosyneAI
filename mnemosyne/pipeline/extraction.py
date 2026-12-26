@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from mnemosyne.config import (
+    FORGOTTEN_CHAR,
     CONTEXT_QUOTE_MAX_CHARS,
     EXTRACT_MAX_CHARS,
     SHORT_REPLY_MAX_WORDS,
@@ -32,9 +33,10 @@ from mnemosyne.utils.unclear import is_told, places_of, read_unclear
 
 logger = logging.getLogger(__name__)
 
-# Fenced blocks and quoted lines were not typed by the user, whatever a model says.
+# Fenced blocks and quoted lines were not typed by the user, whatever a model says. What
+# the user had forgotten is no text at all.
 _MARKED_AS_PASTED = re.compile(
-    r"^```.*?(?:^```[^\n]*$|\Z)|^[ \t]*>(?!:)[^\n]*", re.M | re.S
+    rf"{FORGOTTEN_CHAR}+|" r"^```.*?(?:^```[^\n]*$|\Z)|^[ \t]*>(?!:)[^\n]*", re.M | re.S
 )
 
 

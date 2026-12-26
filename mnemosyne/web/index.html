@@ -39,6 +39,8 @@ button.main { background: var(--accent); border-color: var(--accent); color: var
 button:disabled { opacity: .55; }
 label.check { display: flex; gap: 10px; align-items: center; min-height: 44px; margin-top: 8px; color: var(--soft); }
 label.check input { width: 20px; height: 20px; accent-color: var(--accent); }
+button.danger { background: var(--bad); border-color: var(--bad); color: var(--card); }
+.forget { border: 1px solid var(--bad); border-radius: 10px; padding: 12px; margin-top: 10px; }
 .msg { margin: 14px 0; color: var(--soft); }
 .msg.bad { color: var(--bad); }
 .note { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin: 12px 0; overflow-wrap: anywhere; }
@@ -281,6 +283,70 @@ function unclearRows(noteId, content, words, done) {
   });
 }
 
+// A button that opens what forgetting would erase, below `row`. Nothing goes before
+// "Forget for good" is tapped. `done` is called once it is gone.
+function forgetButton(row, noteId, label, done) {
+  const open = el("button", { textContent: "Forget", ariaLabel: "Forget: " + label });
+  open.onclick = () => {
+    const box = el("div", { className: "forget", role: "group", ariaLabel: "What would be forgotten" });
+    const status = el("div", { className: "meta bad", role: "status" });
+    const close = () => { box.remove(); open.hidden = false; };
+    const list = (title, items) => {
+      const SHOWN = 5;
+      const line = i => el("div", { className: "quote" }, el("p", { textContent: "“" + (i.meaning || i.words) + "”" }),
+        el("div", { className: "meta", textContent: dayOf(i.said_on) + (i.why ? " · " + i.why : "") }));
+      return items.length ? [el("h3", { textContent: `${title} (${items.length})` }), ...items.slice(0, SHOWN).map(line),
+        ...(items.length > SHOWN ? [el("details", {}, el("summary", { textContent: `${items.length - SHOWN} more` }), ...items.slice(SHOWN).map(line))] : [])] : [];
+    };
+    const draw = (p, target, note) => {
+      const go = el("button", { className: "main danger", textContent: "Forget for good" });
+      go.onclick = async () => {
+        for (const b of box.querySelectorAll("button")) b.disabled = true;
+        status.textContent = "Erasing…";
+        try {
+          const out = await call("/forget", { ...target, confirm_code: p.confirm_code });
+          if (out.changed) return draw(out.changed, target, "The list has changed. Look at it again.");
+          close();
+          done(out.report);
+        } catch (e) {
+          status.textContent = e.message;
+          for (const b of box.querySelectorAll("button")) b.disabled = false;
+        }
+      };
+      const row = el("div", { className: "row" }, el("button", { textContent: "Keep", onclick: close }));
+      if (p.conversation) row.append(el("button", { textContent: "Forget the whole conversation…",
+        onclick: () => load({ session_id: p.conversation.session_id }) }));
+      status.textContent = note || "";
+      box.replaceChildren(status,
+        el("div", { textContent: (target.session_id ? `The whole conversation${p.title ? ` “${p.title}”` : ""} goes. ` : "") + "This cannot be undone." }),
+        ...list("Your words that are erased", p.words), ...list("Memories that go", p.notes),
+        ...list("Conclusions that go with them", p.conclusions), ...list("Memories that stay, but lose what came from those words", p.changed),
+        ...list("Counts as current again", p.counts_again), ...list("Stays", p.stays),
+        el("details", {}, el("summary", { textContent: "What this cannot erase" }), ...p.not_erased.map(n =>
+          el("div", { className: "meta", textContent: `${n.what}${n.until ? `, deleted on ${dayOf(n.until)}` : ""}. You can ${n.you_can}.` }))),
+        go, row);
+    };
+    const load = async target => {
+      status.textContent = "Looking up what belongs to it…";
+      box.replaceChildren(status);
+      try { draw(await call("/forget/preview", target), target); }
+      catch (e) { status.textContent = e.message; box.append(el("div", { className: "row" }, el("button", { textContent: "Close", onclick: close }))); }
+    };
+    open.hidden = true;
+    row.after(box);
+    load({ note_id: noteId });
+  };
+  return open;
+}
+
+// Puts what is left to do in the place of a forgotten memory.
+function forgotten(card, report) {
+  card.replaceWith(el("article", { className: "note" }, el("p", { textContent: "Forgotten." }),
+    el("div", { className: "meta", textContent: report.is_finished ? "It is erased from your server." : report.text.split("\n").find(l => l.endsWith("start.")) || "" }),
+    el("details", {}, el("summary", { textContent: "What this could not erase" }), ...report.not_erased.map(n =>
+      el("div", { className: "meta", textContent: `${n.what}${n.until ? `, deleted on ${dayOf(n.until)}` : ""}. You can ${n.you_can}.` })))));
+}
+
 const dayOf = iso => new Date(iso + "T00:00").toLocaleDateString([], { dateStyle: "medium" });
 
 // The user's own words behind a conclusion. Each can be corrected by itself, because
@@ -310,6 +376,10 @@ function evidenceRows({ evidence = [], said_otherwise = [] }, onCorrected) {
         quote.replaceWith(row({ ...e, meaning: note.clear_text, unclear: note.unclear }));
       }),
       line, status);
+    line.append(forgetButton(line, e.note_id, e.words, report => {
+      forgotten(quote, report);
+      onCorrected(true);
+    }));
     return quote;
   };
   const more = evidence.slice(SHOWN);
@@ -343,8 +413,8 @@ function noteCard(note, hit) {
   const card = el("article", { className: "note" + (note.is_invalidated ? " old" : "") },
     el("p", { textContent: note.clear_text || note.content }),
     ...(isConclusion && !note.is_invalidated ? [el("div", { className: "meta", textContent: "Concluded from what you said:" })] : []),
-    ...(note.is_invalidated ? [] : evidenceRows(hit || note, () => {
-      $("p", card).textContent = "This conclusion was dropped, because you corrected the words behind it.";
+    ...(note.is_invalidated ? [] : evidenceRows(hit || note, isForgotten => {
+      $("p", card).textContent = `This conclusion was dropped, because you ${isForgotten ? "had the words behind it forgotten" : "corrected the words behind it"}.`;
       for (const part of card.querySelectorAll(":scope > .row, :scope > details")) part.remove();
     })),
     ...around.map(text => el("div", { className: "meta around", textContent: text })),
@@ -352,7 +422,14 @@ function noteCard(note, hit) {
       card.replaceWith(noteCard(updated, hit));
     })),
     el("div", { className: "meta", textContent: bits.join(" · ") }));
-  if (!hit) return card;
+  if (!hit) {
+    if (!isConclusion) {
+      const row = el("div", { className: "row" });
+      row.append(forgetButton(row, note.id, note.content, report => forgotten(card, report)));
+      card.append(row);
+    }
+    return card;
+  }
 
   const list = el("dl");
   for (const [k, label] of Object.entries(SCORE_LABELS)) {
@@ -388,6 +465,7 @@ function noteCard(note, hit) {
     fix.remove();
   };
   row.append(useful, not, fix);
+  if (!isConclusion) row.append(forgetButton(row, note.id, note.content, report => forgotten(card, report)));
   card.append(el("details", {}, el("summary", { textContent: "Why this ranked here" }), list), row, status);
   return card;
 }
@@ -515,7 +593,7 @@ const SECTIONS = {
 function drawCard({ limit_sections, sections }) {
   const line = s => {
     const box = el("article", { className: "note" }, el("p", { textContent: s.content }),
-      ...evidenceRows(s, () => { $("p", box).textContent = "Dropped, because you corrected the words behind it."; }));
+      ...evidenceRows(s, isForgotten => { $("p", box).textContent = `Dropped, because you ${isForgotten ? "had the words behind it forgotten" : "corrected the words behind it"}.`; }));
     return box;
   };
   const part = name => [el("h3", { textContent: SECTIONS[name] }), ...sections[name].map(line)];

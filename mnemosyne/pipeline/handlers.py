@@ -190,6 +190,10 @@ async def handle_derive(
 
     notes: list[Note] = []
     async with db.transaction():
+        # The user may have forgotten what the models just read.
+        message = await db.get_message(message_id)
+        if message is None or await _read_source(db, task, message) != source:
+            raise RuntimeError("The message or what came before it changed meanwhile")
         if earlier_ids:
             # The user may have corrected or deleted one during the LLM calls.
             existing = await db.get_notes_from_message(message_id)
