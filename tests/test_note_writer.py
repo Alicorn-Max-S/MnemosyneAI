@@ -1,6 +1,7 @@
 """Every way of storing a note goes through NoteWriter, and ends the same."""
 
 import asyncio
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -412,3 +413,29 @@ async def test_changed_between_extraction_and_save(system, change):
     await system.derive(task, _Slow(_TWO_FACTS))
     kept = ["User works at Acme"] + ["I live in Munich"] * (change == "corrected")
     assert await _live(system) == kept
+
+
+async def test_an_outcome_is_the_assistants_words(system):
+    task = await system.say("Find me a kettle")
+    reply = await system.store.add_message(
+        system.session_id, system.peer_id, "assistant", "Take the Boilo."
+    )
+    message_id = task.payload["message_id"]
+
+    class _Asked(_Scripted):
+        async def extract(self, source: Source) -> Extraction:
+            assert source.reply.message_id == reply.id
+            result = await super().extract(source)
+            result.excerpts = [replace(e, outcome_message_id=reply.id, outcome_quote="Take the Boilo.")
+                               for e in result.excerpts]
+            return result
+
+    note, = await system.derive(task, _Asked("Find me a kettle"))
+    stored = await system.store.get_note(note.id)
+    assert (stored.outcome_message_id, stored.outcome_quote) == (reply.id, "Take the Boilo.")
+    for wrong, quote in ((reply.id, "Take the Heato."), (message_id, "Find me"), ("gone", "Take")):
+        with pytest.raises(ValueError, match="outcome"):
+            await system.writer.save(system.peer_id, [NewNote(
+                content="Find me a kettle", source_start=0, source_end=16,
+                outcome_message_id=wrong, outcome_quote=quote,
+            )], source_message_id=message_id)

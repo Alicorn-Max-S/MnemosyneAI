@@ -56,6 +56,15 @@ def test_a_reply_that_contradicts_itself_stays_open():
     assert found == [("It's rusty", None, {"It": ["the car", "the bike"]})]
 
 
+def test_what_somebody_does_is_no_meaning():
+    text = "I got the kiln and I can fire it alone. It fails sometimes."
+    assert _read(text, [{"quote": "It fails sometimes."}],
+                 _point("It fails", "it", fire=True, the_kiln=True))[0][2] == {}
+    text = "Grab the rake or the hoe. There must be a shed. There it is."
+    assert _read(text, [{"quote": "There must be a shed."}],
+                 _point("There must", "there", the_rake=True, the_hoe=True))[0][2] == {}
+
+
 def test_one_that_fits_is_filled_in():
     found = _read(
         CAR_BIKE, [{"quote": "It's rusty", "clear": "The bike is rusty"}],

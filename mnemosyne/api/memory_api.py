@@ -92,7 +92,7 @@ from mnemosyne.retrieval.evidence import add_evidence
 from mnemosyne.retrieval.keywords import build_fts_query
 from mnemosyne.retrieval.messages import MessageSearch
 from mnemosyne.retrieval.peer_card import build_peer_card
-from mnemosyne.retrieval.render import unscored
+from mnemosyne.retrieval.render import add_sources, unscored
 from mnemosyne.retrieval.scorer import compute_importance
 from mnemosyne.vectors.embedder import Embedder
 from mnemosyne.vectors.notes import search_live_notes, when_vector_id
@@ -761,8 +761,9 @@ class MemoryAPI:
         return any(not s.is_invalidated for s in found)
 
     async def with_evidence(self, notes: list[Note]) -> list[RetrievalResult]:
-        """Wrap notes as results, the Dreamer's statements with what they rest on."""
-        return await add_evidence(self._sqlite, [unscored(n) for n in notes])
+        """Wrap notes as results with what is around them, and statements with their evidence."""
+        results = await add_sources(self._sqlite, [unscored(n) for n in notes])
+        return await add_evidence(self._sqlite, results)
 
     # ── Behavioral memory (Phase 7) ────────────────────────────────
 

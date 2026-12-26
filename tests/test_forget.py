@@ -209,11 +209,15 @@ async def _fill(world: World) -> dict[str, str]:
         context_message_id=first, context_quote=f"My {WORD}", keywords=[WORD, "money"],
         tags=[WORD], context_description=f"Matters for the {WORD}. Matters for budgets.",
     )
-    rusty = await world.note(second, "It's rusty", keywords=[WORD, "the bike"], unclear=[
+    advice = await world.say(session_id, "Take the recumbent.", role="assistant")
+    rusty = await world.note(second, "It's rusty", keywords=[WORD, "the bike"],
+                             outcome_message_id=advice, outcome_quote="Take the recumbent.", unclear=[
         UnclearWord(word="It", places=[0], meanings=[
             Meaning(text=f"My {WORD}", message_id=first), Meaning(text="the bike", message_id=first),
         ]),
     ])
+    # Only in the note: an answer that says the word stays, and the report names it.
+    await db.update_note(rusty.id, outcome_quote=f"For your {WORD}")
     fallen = {
         "live": await world.conclude(f"The user has a bad {WORD}.", note, keywords=[WORD]),
         "beside": await world.conclude(f"The user lives in Berlin with a {WORD}.", beside),
@@ -395,6 +399,24 @@ async def test_a_note_an_old_version_rewrote_takes_its_whole_message(api, world)
     )
     await world.forget(note_id=note.id)
     assert set(await world.text_of(message)) == {FORGOTTEN_CHAR}
+
+
+async def test_an_answer_that_repeats_it_leaves_the_note_of_a_request(api, world):
+    chat = await world.session()
+    lead = await world.say(chat, "My knee hurts.")
+    knee = await world.note(lead, "My knee hurts")
+    asked = await world.say(chat, "Find me a bike under $900.")
+    reply = await world.say(chat, "Since My knee hurts, the Velo 3 at $700.", role="assistant")
+    bike = await world.note(asked, "Find me a bike under $900", outcome_message_id=reply,
+                            outcome_quote="Since My knee hurts, the Velo 3 at $700.")
+    lamp = await world.note(await world.say(chat, "Find me a lamp."), "Find me a lamp",
+                            outcome_message_id=await world.say(chat, "The Lumo.", role="assistant"),
+                            outcome_quote="The Lumo.")
+    await world.forget(note_id=knee.id)
+    after = await world.db.get_note(bike.id)
+    assert (after.content, after.outcome_message_id, after.outcome_quote) == (
+        "Find me a bike under $900", None, None)
+    assert (await world.db.get_note(lamp.id)).outcome_quote == "The Lumo."
 
 
 # ── What a model wrote about other notes ────────────────────────────

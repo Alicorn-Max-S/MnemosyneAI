@@ -499,6 +499,9 @@ def test_a_memory_of_an_imported_conversation_offers_to_forget_all_of_it(make_cl
             db.commit()
         preview = client.post("/api/forget/preview", json={"note_id": note["id"]}).json()
         assert preview["conversation"] == {"session_id": session_id, "title": "Knees"}
+        shown, = client.get("/api/notes").json()
+        assert (shown["title"], shown["outcome"]) == ("Knees", None)
+        assert _recall(client, "knee")[0]["title"] == "Knees"
 
 
 def test_guidelines_are_shown_with_their_reactions_and_can_be_dismissed(make_client):

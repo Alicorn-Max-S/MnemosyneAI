@@ -11,7 +11,7 @@ from mnemosyne.models import (
     UnclearWord,
 )
 from mnemosyne.utils.dates import local_time
-from mnemosyne.utils.text import any_of, hide_forgotten, wording
+from mnemosyne.utils.text import any_of, hide_forgotten, title_line, wording
 
 # For the system prompt of an agent that reads these lines and can call settle_word.
 UNCLEAR_GUIDANCE = (
@@ -59,8 +59,9 @@ async def _outdated_in(
 
 
 async def add_sources(db: SQLiteStore, results: list[RetrievalResult]) -> list[RetrievalResult]:
-    """Give results their date and passage, read from the stored messages."""
+    """Give results their date, passage and title, read from where they are stored."""
     notes = [r.note for r in results]
+    titles = await db.get_titles({n.session_id for n in notes if n.session_id})
     messages = await db.get_messages_by_ids(list(
         ({n.source_message_id for n in notes} | {n.context_message_id for n in notes}) - {None}
     ))
@@ -87,6 +88,8 @@ async def add_sources(db: SQLiteStore, results: list[RetrievalResult]) -> list[R
         context = messages.get(note.context_message_id)
         fields: dict[str, object] = {
             "said_on": _day(note, message), "context_role": context and context.role,
+            # Of the words' own conversation. A correction was typed somewhere else.
+            "title": title_line(titles.get(note.session_id)) if message is not None else None,
         }
         if message is not None and note.passage_start is not None:
             fields["passage"] = hide_forgotten(
@@ -145,6 +148,9 @@ def describe(result: RetrievalResult) -> dict[str, object]:
         "answering": None if is_pasted or is_own else note.context_quote,
         "about": note.context_quote if is_own and not is_pasted else None,
         "about_pasted": note.context_quote if is_pasted else None,
+        # Its bold print is no part of what it says.
+        "outcome": note.outcome_quote and note.outcome_quote.replace("**", ""),
+        "title": result.title,
         "evidence": [
             {
                 "note_id": e.note.id, "words": e.note.content, "meaning": e.note.clear_text,
@@ -180,7 +186,11 @@ def _event(note: Note) -> str | None:
 
 
 def note_fields(result: RetrievalResult) -> dict[str, str]:
-    """Return a note as the Dreamer's prompts describe it."""
+    """Return a note as the Dreamer's prompts describe it.
+
+    Without the title and the outcome: a model wrote both, and nothing is to be concluded
+    from them.
+    """
     parts = describe(result)
     fields = {
         "on": parts["said_on"],
@@ -220,6 +230,10 @@ def render_note(result: RetrievalResult) -> str:
         line += f' (passage: "{parts["passage"]}")'
         if result.passage_unclear:
             line += f" (unclear in the passage: {_could_be(result.passage_unclear)})"
+    if parts["outcome"]:
+        line += f' (the assistant answered: "{parts["outcome"]}")'
+    if parts["title"]:
+        line += f' (title of the conversation: "{parts["title"]}")'
     if parts["passage_corrected_on"]:
         line += f" (part of the passage was corrected on {parts['passage_corrected_on']})"
     if parts["passage_replaced_on"]:

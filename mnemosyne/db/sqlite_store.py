@@ -308,6 +308,8 @@ class SQLiteStore:
                 passage_end INTEGER,
                 context_message_id TEXT REFERENCES messages(id),
                 context_quote TEXT,
+                outcome_message_id TEXT REFERENCES messages(id),
+                outcome_quote TEXT,
                 context_description TEXT,
                 keywords TEXT NOT NULL DEFAULT '[]',
                 tags TEXT NOT NULL DEFAULT '[]',
@@ -663,6 +665,16 @@ class SQLiteStore:
         if row is None:
             return None
         return Session.from_row(dict(row))
+
+    async def get_titles(self, session_ids: Collection[str]) -> dict[str, str]:
+        """Return the titles of these conversations, as stored. Most live ones have none."""
+        placeholders = ", ".join("?" for _ in session_ids)
+        cursor = await self._db.execute(
+            f"""SELECT id, json_extract(metadata, '$.title') AS title FROM sessions
+                WHERE id IN ({placeholders}) AND title IS NOT NULL""",
+            list(session_ids),
+        )
+        return {row["id"]: row["title"] for row in await cursor.fetchall()}
 
     async def end_session(
         self, session_id: str, summary: str | None = None, ended_at: str | None = None

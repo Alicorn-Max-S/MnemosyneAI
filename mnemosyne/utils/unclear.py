@@ -22,7 +22,12 @@ _ARTICLE = re.compile(r"^(?:the|an?|my|your|our|his|her|their)\s+", re.IGNORECAS
 # Who they mean is never open, or they mean everything named at once.
 _NEVER_OPEN = frozenset("""
     i me my mine myself we us our ours you your yours both all everyone everything who
+    the a an
 """.split())
+# "There must be a board for it" points at no place.
+_THERE_IS = re.compile(r"(?:'s|\s+(?:is|are|was|were|must|might|may|will|would|could|should|can|has|have|seems?))\b")
+# What stands before or after a word that says what somebody does: "and I connect to it".
+_DONE = r"\b(?:to|i|you|we|they|can|could|will|would|cannot|can't|don't|didn't|please)\s+%s\b(?!\s+to)|\b%s\s+to\b"
 _PLURAL = frozenset("they them their theirs these those".split())
 _GENDERS = {"he": "man", "him": "man", "his": "man", "she": "woman", "her": "woman", "hers": "woman"}
 # "It's raining", "it's hard to say": this "it" stands for nothing.
@@ -89,6 +94,17 @@ def _find_meaning(name: str, sources: list[Said]) -> Meaning | None:
     return None
 
 
+def _is_done(name: str, sources: list[Said]) -> bool:
+    """Whether a name is a thing that is done and none that is there: "connect".
+
+    Only for a single plain word, which a noun with an article or a name is not.
+    """
+    if not re.fullmatch(r"[a-z]+", name):
+        return False
+    pattern = re.compile(_DONE % (name, name), re.IGNORECASE)
+    return any(pattern.search(text.translate(STRAIGHT_QUOTES)) for _, text in sources)
+
+
 def meanings_of(word: str, names: Iterable[str], sources: list[Said]) -> list[Meaning]:
     """Return the different things a word could mean, each in the words it was said in.
 
@@ -100,6 +116,7 @@ def meanings_of(word: str, names: Iterable[str], sources: list[Said]) -> list[Me
         meaning = _find_meaning(name, sources)
         if (
             meaning is None or not content_words(meaning.text)
+            or _is_done(meaning.text, sources)
             or len(meaning.text) > UNCLEAR_MEANING_MAX_CHARS
             or gender and gender_of(meaning.text) not in (gender, None)
         ):
@@ -145,6 +162,8 @@ def read_unclear(
         word = content[place:spans[place]]
         stem = word.casefold()
         if stem in _NEVER_OPEN or len(stem.split()) > UNCLEAR_WORD_MAX_WORDS:
+            continue
+        if stem == "there" and _THERE_IS.match(content.translate(STRAIGHT_QUOTES), spans[place]):
             continue
         message_id, text = sources[0]
         said = [(message_id, text[:start + place]), *sources[1:]]

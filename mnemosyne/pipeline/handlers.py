@@ -23,7 +23,7 @@ from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.retrieval.scorer import compute_importance
 from mnemosyne.utils.dates import event_in_words, local_time
 from mnemosyne.utils.quotes import is_correction, widen_quote
-from mnemosyne.utils.text import wording
+from mnemosyne.utils.text import title_line, wording
 from mnemosyne.utils.timestamps import to_timestamp
 
 logger = logging.getLogger(__name__)
@@ -106,6 +106,8 @@ def _new_note(source: Source, excerpt: Excerpt, labels: dict) -> NewNote:
         passage_end=excerpt.passage[1],
         context_message_id=excerpt.context_message_id,
         context_quote=excerpt.context_quote,
+        outcome_message_id=excerpt.outcome_message_id,
+        outcome_quote=excerpt.outcome_quote,
         clear_text=excerpt.clear,
         unclear=list(excerpt.unclear),
         importance=compute_importance(fields["emotional_weight"]),
@@ -118,13 +120,18 @@ async def _read_source(db: SQLiteStore, task: TaskItem, message: Message) -> Sou
     """Gather what is needed to understand a message.
 
     Everything is read from the stored messages, since the payload holds long
-    ones cut. A turn that is gone by now is left out.
+    ones cut. A turn that is gone by now is left out. The reply is there for an imported
+    message. For a live one it mostly comes later, and nobody waits for it.
     """
+    reply = await db.get_reply(message)
+    titles = await db.get_titles([message.session_id])
     earlier = await db.get_messages_by_ids(
         [turn["id"] for turn in task.payload["preceding_turns"]]
     )
     return Source(
         message_id=message.id,
+        title=title_line(titles.get(message.session_id)),
+        reply=reply and Turn(reply.id, reply.role, reply.content),
         text=message.content,
         sent_at=local_time(
             message.created_at,
