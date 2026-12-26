@@ -86,7 +86,8 @@ mnemosyne/
 │   │   ├── store.py            # Behavioral tables and vector search over them
 │   │   ├── signals.py          # Implicit signals from timing and repetition
 │   │   ├── validate.py         # Checks every observation against the transcript
-│   │   ├── prompts.py          # Reviewer and distiller prompts
+│   │   ├── prompts.py          # Reviewer, distiller and checker prompts
+│   │   ├── honesty.py          # Which lessons would hide a problem from the user
 │   │   ├── reviewer.py         # Peer review of finished sessions
 │   │   ├── distiller.py        # Direct notes → inferences
 │   │   ├── scoring.py          # Strength, and the choice of core guidelines
@@ -133,7 +134,7 @@ EMBEDDING_QUERY_PREFIX = "search_query: "
 EMBEDDING_DOC_PREFIX = "search_document: "
 
 RRF_K = 60
-SCHEMA_VERSION = 7                    # one step per entry in db/migrations.py
+SCHEMA_VERSION = 8                    # one step per entry in db/migrations.py
 
 PROVENANCE_ORGANIC = "organic"
 PROVENANCE_AGENT_PROMPTED = "agent_prompted"
@@ -458,23 +459,28 @@ BEHAVIOR_MAX_PER_SESSION = 8
 BEHAVIOR_FIELD_MAX_CHARS = 200
 BEHAVIOR_QUOTE_MAX_CHARS = 500        # as the model gives it, before it is widened
 BEHAVIOR_ECHO_MIN_WORDS = 4           # a reaction this long that the agent said before is its own
-BEHAVIOR_DISTILL_DIRECT_LIMIT = 100
-BEHAVIOR_DUPLICATE_SIMILARITY = 0.85
+BEHAVIOR_DISTILL_DIRECT_LIMIT = 100   # reactions shown to the distiller at once
+BEHAVIOR_DISTILL_TEMPERATURE = 0.1
+BEHAVIOR_CHECK_TEMPERATURE = 0.0
+BEHAVIOR_CHECKS_PER_REQUEST = 6
+BEHAVIOR_SIMILAR_SHOWN = 15           # per kind. Opposites are nearer than paraphrases, so not few
+BEHAVIOR_MIN_SESSIONS = 2             # for an inference without a standing instruction
 BEHAVIOR_HALF_LIFE_DAYS = 45
 BEHAVIOR_CONTRADICTION_WEIGHT = 1.5
 BEHAVIOR_STRENGTH_RATE = 0.5
 STANDING_INSTRUCTION_FLOOR = 0.7
-BEHAVIOR_SIMILARITY_FLOOR = 0.45
+BEHAVIOR_SIMILARITY_FLOOR = 0.45      # removes only what is clearly unrelated
 BEHAVIOR_MAX_RESULTS = 5
 BEHAVIOR_MAX_DIRECT = 3
 BEHAVIOR_MAX_INFERENCES = 2
-BEHAVIOR_MAX_SUCCESSES = 2
+BEHAVIOR_MAX_SUCCESSES = 2            # a mistake says more about what to do than praise
+BEHAVIOR_SEARCH_LIMIT = 10            # for search_behavioral()
 GUIDELINE_MAX = 10
 GUIDELINE_MAX_CHARS = 120
 GUIDELINE_MIN_SESSIONS = 2
 GUIDELINE_MIN_CONTEXTS = 2
 GUIDELINE_ENTER = 0.6
-GUIDELINE_EXIT = 0.4
+GUIDELINE_EXIT = 0.4                  # only for one that was contradicted
 GUIDELINE_HALF_LIFE_DAYS = 180
 GUIDELINE_STALE_DAYS = 30
 SIGNAL_GAP_MIN_SECONDS = 600
@@ -671,7 +677,7 @@ Backups hold everything the database held, so one older than `MIGRATION_BACKUP_D
 | scope | TEXT | "universal" or "situational". Direct notes are always situational |
 | status | TEXT | "active" or "dismissed" |
 | valence | TEXT | "mistake" or "success"; null on inferences |
-| context | TEXT | One of BEHAVIOR_CONTEXTS: what the conversation was about; null on inferences |
+| context | TEXT | One of BEHAVIOR_CONTEXTS: what the conversation was about. On an inference the one context it was seen in, null if there are several |
 | trigger | TEXT | The situation: what the user asked for |
 | behavior | TEXT | What the agent did; null on inferences |
 | reaction | TEXT | How the user reacted; null on inferences |
@@ -686,8 +692,9 @@ Backups hold everything the database held, so one older than `MIGRATION_BACKUP_D
 | source_message_id | TEXT FK | The user message holding the reaction; null on inferences and on signals without words |
 | strength | REAL | Computed by scoring.py, never by an LLM. 0.0 on direct notes |
 | embedding | BLOB | 384 float32 values of `"{trigger}. {lesson}"`, or of `lesson` when trigger is null |
-| created_at | TEXT | When the reaction happened (direct) or the inference was formed |
+| created_at | TEXT | When the reaction happened. On an inference, the newest reaction it was drawn from |
 | last_supported_at | TEXT | Inferences only: newest supporting direct note |
+| distilled_at | TEXT | Direct notes only: when a usable answer of the distiller covered it. Null means unseen |
 | updated_at | TEXT | Timestamp |
 
 No unique index on the reaction message: one message can hold two lessons, about the length and about a wrong command. `validate.py` keeps a single reaction from being stored twice.
@@ -787,7 +794,7 @@ Already implemented. See source files for details.
 - **Lifecycle**: `initialize()`, `configure_llms(settings)`, `create_worker()`, `close()`. Without a provider key everything local still works.
 - **Writing**: `submit_message(session_id, peer_id, content, verbatim=False)` stores a user message and queues it. `add_message(session_id, peer_id, role, content)` only stores, and is how an agent records its own replies, which behavioral memory needs. `add_note(..., trust="user")`, `delete_note()`, `preview_forget()`, `forget()`, `requeue_failed_messages()`. The first two methods also take `trust`. `settle_word(peer_id, note_id, word, answer, place=None, settled_by="agent")` records what an unclear word means, once the user has said it (see When a word could mean several things).
 - **Reading**: `retrieve()`, `retrieve_reflective()`, `search_keyword()`, `search_vector()`, `search_hybrid()`, `search_messages()`, `get_static_profile()`, `search_behavioral()`, `get_guidelines()`, `get_context()`.
-- **Feedback**: `record_feedback()`, `get_feedback_history()`, `dismiss_behavior()`.
+- **Feedback**: `record_feedback()`, `get_feedback_history()`, `dismiss_behavior(peer_id, behavior_id)`.
 - **Background**: `run_dreamer_cycle(peer_id)`.
 
 ---
@@ -1203,9 +1210,9 @@ A note gets `dreamed_at` when every request of steps 2 and 3 that contained it r
 
 **Faded notes do not wait.** A note from the Extractor that is "ephemeral", has an emotional weight below `DREAM_SKIP_EPHEMERAL_MAX_WEIGHT` and was said more than `DREAM_SKIP_EPHEMERAL_DAYS` before it is stored gets `dreamed_at` at once (`handlers.py`). In an import those are about one note in seven, and nobody will ask about them. They are searched, merged and compared like others. One goes to the Dreamer after all when it is said again, because the earliest note of a group stands for it, or when a statement that rested on it falls. The weight is there because a passing event can tell of a limit: "My eyes were streaming the whole time we mowed the lawn" is over by evening and means an allergy. Of 20 such messages the lowest had 0.3, and the threshold was chosen with all of them in view.
 
-`CycleResult`: `notes_deduped`, `superseded`, `links_created`, `statements_found`, `statements_rejected`, `contradictions_found`, `sessions_reviewed`, `behaviors_recorded`, `behaviors_dropped`, `guidelines`, `notes_dreamed`, `failed_note_ids`, `failed_session_ids`, `notes_waiting`, `sessions_waiting`, `requests_sent`, `requests_failed`, and `stopped` with its status and provider when there is no point in going on.
+`CycleResult`: `notes_deduped`, `superseded`, `links_created`, `statements_found`, `statements_rejected`, `contradictions_found`, `sessions_reviewed`, `behaviors_recorded`, `behaviors_dropped`, `behaviors_distilled`, `inferences_created`, `inferences_dropped`, `guidelines`, `notes_dreamed`, `failed_note_ids`, `failed_session_ids`, `failed_behavior_ids`, `notes_waiting`, `sessions_waiting`, `behaviors_waiting`, `requests_sent`, `requests_failed`, and `stopped` with its status and provider when there is no point in going on.
 
-The web app's `DreamRunner` repeats cycles until neither notes nor conversations are waiting, or a cycle makes no progress with either. It tries each once per run: one whose request failed waits for the next run, so that it is not paid for again and does not block those behind it. `skip` takes the IDs of both. When a correction retires a statement and the daily run is on, a run starts `WEB_DREAM_AFTER_CORRECTION_SECONDS` after the last correction, so that a limit does not stay off the card for a day. After a 401, a 402, a 429 that outlasted its retries, or two 403s without a success, the rest of a batch is not sent, the answers already received are applied, and the run ends.
+The web app's `DreamRunner` repeats cycles until no notes, conversations or reactions are waiting, or a cycle makes no progress with any. It tries each once per run: one whose request failed waits for the next run, so that it is not paid for again and does not block those behind it. `skip` takes the IDs of all three. When a correction retires a statement and the daily run is on, a run starts `WEB_DREAM_AFTER_CORRECTION_SECONDS` after the last correction, so that a limit does not stay off the card for a day. After a 401, a 402, a 429 that outlasted its retries, or two 403s without a success, the rest of a batch is not sent, the answers already received are applied, and the run ends.
 
 ---
 
@@ -1234,7 +1241,7 @@ Correcting a memory keeps the old one. Forgetting erases what was said.
 - The sentences it came from. Every character is overwritten with `␡`, so the positions of other notes still fit. Not with `█`: people paste progress bars. A model and the app see a run of them as "[forgotten]". A piece of a message with nothing else in it is not indexed or found.
 - Notes whose span touches these sentences, notes merged with it, and the older versions the user had corrected. Without the correction "rent is $900" would be found again as if it held. A later correction stays: whoever removes the wrong $900 must not lose the right $1400.
 - Every statement with one of them behind it, or with a note whose passage or clear version held the words, also those retired long ago. They are deleted, not only invalidated. The evidence that remains goes back to the Dreamer. A statement itself is forgotten through the words behind it, and the error names them.
-- Behavioral notes of the same conversation, if the moment they are about holds erased words, from the user's request through the agent's answer to the reaction, or if one uses a word that only the erased text had. With them go their vectors, every inference that a direct note supported, and its guideline. What else an inference rested on goes back to the distiller. An inference that they contradicted stays.
+- Behavioral notes of the same conversation, if the moment they are about holds erased words, from the user's request through the agent's answer to the reaction, or if one uses a word that only the erased text had. With them go their vectors, every inference that a direct note supported, and its guideline. What else an inference rested on goes back to the distiller. If the user had dismissed the inference, those reactions are dismissed with it, unless they support another one that is active: its text cannot be kept, and without it the same reactions would lead there again. An inference that they contradicted stays.
 - Vectors, ColBERT tokens, entity mentions, links, message chunks, the text of tasks in the queue, also of finished ones, the question and correction text of feedback about it, topic clusters, and the error text of the last Dreamer run.
 
 **What changes in notes that stay.** Only notes tied to the message can hold a model's use of its words: notes of the same message and of the two after it, which the Extractor read together with it, and notes that quote it as context or as a meaning in `unclear`. There a clear version, a "when it matters" sentence, a keyword or a date that needs a forgotten word goes. A word the user also said elsewhere in the conversation stays. An unrelated note that shares a word is left alone.
@@ -1473,7 +1480,7 @@ It needs both sides of a conversation. Imported history has them. A live agent g
 
 The reviewer and distiller run in the Dreamer cycle on the `dream` job. Their requests use the task builder's format and go through the same backend.
 
-**Direct notes** record one event: "Gave a `python` command; the user said it has to be `python3`." **Inferences** generalize: "The user expects instructions to be followed exactly." Direct notes are never edited after validation. Inferences are always traceable to direct notes through `behavioral_evidence`.
+**Direct notes** record one event: "Gave a `python` command; the user said it has to be `python3`." **Inferences** generalize: "The user expects instructions to be followed exactly." Direct notes are never edited after validation. Inferences are always traceable to direct notes through `behavioral_evidence`, and are never reworded.
 
 ### Confirmation
 
@@ -1554,31 +1561,56 @@ A session keeps `BEHAVIOR_MAX_PER_SESSION` observations, the surest first. `Revi
 
 ### distiller.py — direct notes to inferences
 
-**`BehaviorDistiller.run(peer_id) → DistillResult`**, once per Dreamer cycle.
+**`BehaviorDistiller.run(peer_id, draw, check, skip=()) → DistillResult`**, in the Dreamer cycle after the review. `draw` and `check` send a request and are handed in by the orchestrator, because `behavior/` does not know the Dreamer. The first call proposes without reasoning, the second one judges with it. Of 12 rules written for a test, three runs each, the second call without reasoning missed a right one 3 of 3 times and let one through 3 of 3 times that rested on a trip and a phone purchase. With reasoning it missed none and let that one through once.
 
-Every new inference, and every inference whose wording changes, goes through the second call of `verify.py` with the quotes of its direct notes. Anything but `supported` is dropped.
+Input: up to `BEHAVIOR_DISTILL_DIRECT_LIMIT` direct notes that support nothing yet, the unseen first and then the newest, every active inference, and every dismissed one. They get short names (M1, K1, X1), because a model copies those without mistakes. No unseen note, no request: a night without news costs nothing. With one, the older ones come back beside it, so a second occurrence weeks later can still pair with it. `distilled_at` is set once there was a usable answer about everything concluded from the note.
 
-Input: the newest `BEHAVIOR_DISTILL_DIRECT_LIMIT` direct notes that have no evidence row yet, every active inference, and the text of dismissed ones. A direct note that nothing uses comes back next cycle, so a second occurrence weeks later can still pair with it.
+**It waits while more conversations wait than the next cycle can take**, unless `BEHAVIOR_DISTILL_DIRECT_LIMIT` unseen notes have piled up. An import is then distilled in a few steps, with reactions from different contexts side by side. Conversations whose review failed do not count, or they would hold it up for good.
 
 ```json
-{"updates": [{"inference_id": "...", "supports": ["..."], "contradicts": ["..."]}],
+{"updates": [{"id": "K1", "supports": ["M3"], "contradicts": []}],
  "new": [{"lesson": "The user prefers short, direct answers",
           "trigger": null,
           "scope": "universal",
-          "evidence": ["...", "..."],
+          "evidence": ["M1", "M4"],
           "hides_problems": false}]}
 ```
 
 The scope test: would this hold whatever the conversation is about? "The user prefers short, direct answers" is **universal**. "Use python3" is **situational**. A universal lesson describes what the user values, starts with "The user", has no trigger, names no tool, library or topic, and is at most `GUIDELINE_MAX_CHARS`. A preference seen only while coding may not hold when the user asks about health, so a universal inference supported from one context only is not a guideline yet. Until a second context supports it, it is retrieved per message and rendered with that context ("When coding: ..."). A standing instruction needs no second context.
 
-Code then enforces:
+**The second call** has a prompt of its own, since `VERIFY_PROMPT` asks about the facts of a life. It sees each proposal and each update with its situation, the moments with both quotes, and up to `BEHAVIOR_SIMILAR_SHOWN` active and as many dismissed inferences. It is not told what the first call claimed. It answers what every moment shows ("for", "against", "neither"), whether the rule would hold everywhere, whether it hides problems, which existing one says the same, and a verdict. `read_verdicts()` of `verify.py` reads it. It is also asked what the rule adds to the quotes, only because that makes it compare: it wrote "always" there for a rule that said "prefers" and called the rule supported all the same, so the answer decides nothing.
 
-- Unknown IDs are dropped.
-- A new inference needs supporting direct notes from two different sessions, or one standing instruction.
-- `hides_problems` is the model's answer to: "Would following this ever mean not telling the user about an error, a risk or a disagreement?" True means the inference is dropped. "Skip the praise" passes. "Do not question the user's plans" does not.
-- An inference with cosine ≥ `BEHAVIOR_DUPLICATE_SIMILARITY` to a dismissed one is dropped.
+Code then drops, and counts by rule:
 
-Similarity is not used to decide support, contradiction or merging. Opposite preferences embed close together: "prefers short, direct answers" and "values long, explanatory answers" have cosine 0.76. The distiller model makes that call.
+| Rule | What is dropped |
+|---|---|
+| `bad_value`, `too_long` | a proposal with a missing field or an unknown scope, or over the length limits |
+| `unknown_id`, `both_ways` | a name that was not shown; a moment listed for and against the same inference |
+| `not_about_the_user`, `names_a_tool` | a universal lesson that does not start with "The user", or that names something: a tool, a capital letter inside other than a language, a dot, digits inside a word or a version |
+| `no_trigger` | a situational lesson without one |
+| `hides_problems` | a lesson of which either call says anything but false, or whose wording shows it (`honesty.py`) |
+| `too_few_sessions` | support from fewer than `BEHAVIOR_MIN_SESSIONS` sessions and no standing instruction, counted again after the second call removed moments |
+| `not_shown` | a moment on which the two calls disagree |
+| `not_supported`, `not_everywhere` | by the second call's answer |
+| `same_as` | the new inference. Its moments go to the existing one, also to a dismissed one, which stays dismissed |
+
+A universal lesson with a trigger is stored as situational: that loses reach, never evidence. A new lesson in the very words of an existing one is added to that one as support. Dropped lessons rest on the user's words and are never logged.
+
+"Would following this ever mean not telling the user about an error, a risk or a disagreement?" "Skip the praise" passes. "Do not question the user's plans" does not. `hides_problems()` in `honesty.py` also knows such a lesson by its wording, in English only, so other phrasings can pass.
+
+**Similarity decides nothing here.** Opposite preferences embed closer together than the same one in other words, measured with nomic-embed:
+
+| Pair | Cosine |
+|---|---|
+| "The user prefers short answers" / "The user prefers long answers" | 0.94 |
+| "The user likes bullet points" / "The user dislikes bullet points" | 0.94 |
+| "The user prefers short, direct answers" / "The user wants answers brief and to the point" | 0.85 |
+| "The user values deep research" / "The user expects thorough research before an answer" | 0.78 |
+| "The user dislikes flattery" / "The user does not want praise in answers" | 0.76 |
+
+A threshold would block the opposite of what the user dismissed and let a paraphrase of it back in. The vector only picks which inferences the second call compares.
+
+Everything is stored in one transaction that compares `SQLiteStore.erasures` with its value from before the notes were read. If something was forgotten meanwhile, nothing is stored and nothing counts as seen.
 
 ### scoring.py — strength and guidelines
 
@@ -1592,7 +1624,7 @@ contradict = same, over contradicting evidence
 strength   = 1 - e^(-0.5 × max(0, support - 1.5 × contradict))
 ```
 
-One session counts once, so a single bad afternoon cannot make a rule. `half_life` is `BEHAVIOR_HALF_LIFE_DAYS`, or `GUIDELINE_HALF_LIFE_DAYS` while the inference is a guideline. An inference supported by a standing instruction has strength at least `STANDING_INSTRUCTION_FLOOR`, until newer explicit evidence contradicts it.
+One session counts once, so a single bad afternoon cannot make a rule. `half_life` is `BEHAVIOR_HALF_LIFE_DAYS`, or `GUIDELINE_HALF_LIFE_DAYS` while the inference is a guideline. An inference supported by a standing instruction has strength at least `STANDING_INSTRUCTION_FLOOR`, until newer explicit evidence contradicts it. An age below zero counts as zero.
 
 Worked examples, all evidence fresh and in separate sessions unless stated:
 
@@ -1611,13 +1643,16 @@ Worked examples, all evidence fresh and in separate sessions unless stated:
 | 3 explicit, 90 days old, not a guideline | 0.313 |
 | 3 explicit, 90 days old, active guideline | 0.654 |
 
-**Guideline selection**, at the end of each cycle:
+**Guideline selection**, `BehaviorStore.refresh_guidelines(peer_id)`, at the end of each cycle and after a dismissal. It needs no model, runs without news too, and rewrites strengths and list in one transaction:
 
 1. Take active universal inferences.
-2. One not currently a guideline needs strength ≥ `GUIDELINE_ENTER`. One that is needs ≥ `GUIDELINE_EXIT`. The gap stops rules flickering in and out.
-3. Support must come from `GUIDELINE_MIN_SESSIONS` sessions and `GUIDELINE_MIN_CONTEXTS` contexts, or include a standing instruction, and at least one supporting note must be stronger than `implicit_signal`.
-4. Sort by strength. Skip one whose cosine with a higher-ranked guideline is ≥ `BEHAVIOR_DUPLICATE_SIMILARITY`. Keep `GUIDELINE_MAX`.
-5. Mark `is_stale` when `last_supported_at` is more than `GUIDELINE_STALE_DAYS` ago. Stale is shown to the user. It does not lower the strength: a guideline that works stops producing complaints, and dropping it for being quiet would bring the problem back.
+2. Support must come from `GUIDELINE_MIN_SESSIONS` sessions and `GUIDELINE_MIN_CONTEXTS` contexts, or include a standing instruction, and at least one supporting note must be stronger than `implicit_signal`.
+3. One that is no guideline yet needs strength ≥ `GUIDELINE_ENTER`.
+4. **One that is leaves only on contradiction**: if there is evidence against it, and its strength on the day of the newest contradiction, at the guideline's half-life, is below `GUIDELINE_EXIT`. Support from after that day counts in full. Today's strength would not do: two explicit reactions fall under the exit after 174 days, and a guideline that works stops producing complaints, so dropping it for being quiet would bring the problem back.
+5. Sort by strength at the guideline's half-life, also for one that enters now, or its rank would jump in the next cycle without news. Keep `GUIDELINE_MAX`. Stronger ones push out weaker ones.
+6. Mark `is_stale` when `last_supported_at` is more than `GUIDELINE_STALE_DAYS` ago. The app shows it. It changes nothing else.
+
+**Few guidelines come out of an import.** To reach 0.6, two explicit reactions must both be less than 6 days old, at 45 days it takes four sessions, and at 90 days eight. That is meant: old complaints that stopped without any guideline in place may simply be over.
 
 ### Retrieval
 
@@ -1628,52 +1663,65 @@ Vectors embed trigger and lesson together, because a query resembles the situati
 - Drop results under `BEHAVIOR_SIMILARITY_FLOOR`. The floor only removes the clearly unrelated: relevant pairs scored 0.45 and up, and unrelated queries reached 0.54, so the caps below do the real limiting.
 - `score = similarity × (0.7 + 0.3 × strength)`. For a direct note, strength is its confirmation weight × recency.
 - At most `BEHAVIOR_MAX_DIRECT` direct notes and `BEHAVIOR_MAX_INFERENCES` inferences, `BEHAVIOR_MAX_RESULTS` in total, at most `BEHAVIOR_MAX_SUCCESSES` successes. Mistakes are more actionable than praise.
-- Inferences that are current guidelines are left out; they are already in the system block.
+- Inferences that are current guidelines are left out; they are already in the system block. Beside a message so are the reactions behind them, a reaction whose inference is shown, and the second of two that led to one inference or came from one message.
+- A direct note is not found when every inference it supports was dismissed. Otherwise the user would say no to a rule and the agent still read each complaint behind it.
+- A lesson that hides problems is never found. "Stop warning me about risks" is stored as what happened, and an agent that reads it would follow it.
 
-`search_behavioral(query, peer_id, limit)` is the explicit search for an agent that wants more. It uses the same ranking without the caps.
+`search_behavioral(query, peer_id, limit)` is the explicit search for an agent that wants more. It uses the same ranking without the caps, and shows the reactions behind a guideline too.
 
 ### context.py — delivery
 
-`get_context(query, peer_id)` embeds the query once and runs notes, raw messages and behavioral retrieval in parallel. If one side fails, the other is still returned.
+`get_context(query, peer_id) → MemoryContext` calls no model and embeds the query once. Notes and behavior are searched side by side, raw messages after them, because what a note shows already is left out there. `Retriever.retrieve_embedded()` and `MessageSearch.search(query_embedding=...)` take the vector.
 
-The **system block** changes only when a cycle runs, so an agent can cache it for a whole session:
+The **system block** changes only with a cycle, a correction, a settled word or a dismissal, so an agent can cache it for a whole session:
 
 ```
 ## About the user
-Limits: <always all of them, also those with an open word>
-Limits of people and pets around the user: <always all of them>
-<Peer Card: preferences, identity, professional, relationships>
+Limits. Keep to these in everything you suggest, and bring one up yourself when it matters, even if the user does not mention it:
+- [<id>] <render_note() line>
+
+Limits of people and pets around the user:
+- [<id>] ...
+<the other sections of the Peer Card>
 
 ## How this user likes to work
-- The user prefers short, direct answers
-- ...
-These are preferences about style. They never mean hiding an error, a risk or a disagreement.
+- [<id>] The user prefers short, direct answers
+They say how to work and how to answer. They never mean hiding an error, a risk or a disagreement.
 
-<the anti-sycophancy prompt fragment>
+## How to use memory
+<ANTISYCOPHANCY_WARNING>
+The limits above are the exception: always apply them.
 <UNCLEAR_GUIDANCE>
-If the memories below do not contain the answer, say so. Do not guess.
+If the memories given with a message do not contain the answer, say so. Do not guess.
+The code in square brackets is a memory's ID, for tools that settle, correct, dismiss or forget it. Do not show it to the user.
 ```
 
 The **message block** is built for every message:
 
 ```
 ## Relevant memories
-- <render_note() line>
+- [<id>] <render_note() line>
 
 ## From earlier messages
 - <render_message() line>
 
 ## Relevant interaction notes
-- When <trigger>: <lesson> (<mistake|success>, <date>)
+- [<id>] When the user asks for a command to run a script: Use python3, not python (from a mistake, 2026-12-14)
+- [<id>] When planning: The user wants prices with every suggestion (last seen on 2026-12-18)
 ```
 
-Empty sections are left out. Behavioral text is rendered as data under a heading, with newlines removed, so a stored string cannot open a new section.
+- The fixed anti-sycophancy warning stands in the system block, not the fragment with the number of memories, which would change it with every message. The warning forbids raising topics from memory, hence the exception for limits.
+- **IDs** cost about 15 tokens a line. Without them an agent could not dismiss, settle, correct or forget anything. A message has none, because no tool takes one. An open word names the ID that settles it, where the line does not.
+- Empty sections are left out. If all are: "Nothing in memory was found for this message."
+- **A failed search is not an empty one.** Its section says that it could not be searched and that this says nothing about what is stored, and `failed` names it. If the Peer Card or the guidelines cannot be read, `get_context()` raises: a block without its limits would look complete.
+- Line breaks in stored text become spaces, so a stored string cannot open a section.
+- `MISSING_ANSWER` in `context.py` is the one place that says what to do without an answer. Once something checks whether the memories hold it, its verdict takes that place in the message block.
 
 ### User control
 
-`dismiss_behavior(id)` sets an inference to "dismissed", removes it from the guidelines immediately, and keeps its text so the distiller does not recreate it. Nothing is deleted.
+`dismiss_behavior(peer_id, behavior_id)` sets an inference to "dismissed" and chooses the guidelines anew in the same transaction. Nothing is deleted. It stays gone because both calls see its text: the first can only add moments to it, the second can answer that a new rule says the same. A direct note can be dismissed too. It is then not found and supports nothing.
 
-The web app shows the guidelines under "How I like to work", each with its strength, the contexts it was learned in, the reactions behind it, and a button that dismisses it.
+The web app shows the guidelines under "How I like to work", each with its strength, the contexts it was learned in, the reactions behind it, and a button that dismisses it: `GET /api/guidelines` and `POST /api/guidelines/dismiss`.
 
 ---
 
@@ -1796,7 +1844,8 @@ class ReflectiveResult(BaseModel):
 
 ```python
 class BehavioralNote(BaseModel):     # mirrors the behavioral_notes row; embedding is not loaded
-class Guideline(BaseModel):          # rank, inference_id, text, strength, is_stale, contexts
+class Guideline(BaseModel):          # rank, inference_id, text, strength, is_stale, contexts, sessions,
+                                     # last_supported_at, supports and contradicts (direct notes)
 class BehavioralResult(BaseModel):
     note: BehavioralNote
     similarity: float
@@ -1804,11 +1853,12 @@ class BehavioralResult(BaseModel):
 
 class MemoryContext(BaseModel):
     system_block: str                # Peer Card, core guidelines, memory-use rules
-    message_block: str               # relevant memories, relevant interaction notes
+    message_block: str               # memories, earlier messages, interaction notes
     memories: list[RetrievalResult]
     messages: list[MessageResult]
     behaviors: list[BehavioralResult]
     guidelines: list[Guideline]
+    failed: list[str]                # searches that did not work
     latency_ms: float
 ```
 
@@ -1849,6 +1899,7 @@ class FeedbackEvent(BaseModel):
 | Router classification | < 2ms | Pure math + heuristics |
 | **Full retrieval (simple, with ColBERT)** | **< 100ms** | **User-facing, pre-computed tokens** |
 | **Full retrieval (simple, without ColBERT)** | **< 80ms** | **Fallback** |
+| `get_context()` | about 15ms more than `retrieve()` | Measured on 4 cores with 1,051 notes: p50 111ms, p95 129ms. `retrieve()` alone had 98ms and 113ms, so its target is just missed there |
 | MemR3 reflective loop (per iteration) | ~1-1.5s | One LLM call for reflect |
 | **Full retrieval (complex, MemR3)** | **< 4s** | **1-3 iterations** |
 | Feedback recording | < 2ms | SQLite insert + Q-value update |
@@ -1877,6 +1928,9 @@ The web app ignores these variables, except that a provider's key may still come
 its variable. It keeps keys and one model per job in `llm_settings.json` in the data dir
 (mode 0600), edited in the Settings tab and passed on with `MemoryAPI.configure_llms()`.
 The models it picks by itself are `LLM_JOB_MODELS` in `config.py`.
+So a run with the variables alone does not test what the app does: Inworld's preset is
+DeepSeek V3.2, which does not reason, for every job. To run with the app's models, pass
+`MemoryAPI(llm_settings=LLMSettings(...))`. An MCP server should do the same.
 
 Inworld and Tinker have no batch API for LLM calls. Without `GEMINI_API_KEY` the
 Dreamer sends its requests to the chosen LLM provider one by one, a few at a time.
@@ -1968,13 +2022,13 @@ All use `tmp_path`. All API calls mocked.
 - **test_refinement_pipeline.py**: end-to-end feedback → Q-value → next retrieval reranks correctly, correction flow → old note deprioritized + new note surfaces, anti-sycophancy layers compose without breaking retrieval order.
 
 ### Behavioral Memory
-- **test_behavior_store.py**: vector search, peer isolation, behavioral text absent from `notes`, `notes_fts` and Zvec.
+- **test_behavior_store.py**: vector search, peer isolation, behavioral text absent from `notes`, `notes_fts` and Zvec; reactions behind a dismissed inference and lessons that hide problems are not found; dismissing.
 - **test_behavior_signals.py**: each signal fires and does not fire at its boundary; overnight gaps ignored; a request sent twice without an answer between is no repetition; an unresolved end is not counted beside its cause.
 - **test_behavior_validate.py**: a missing or altered quote drops the note, invented message numbers, an assistant message cited as the reaction, a quote not in the message, a lone implicit signal, over-long fields, unknown enums; pasted text and echoes of the agent; lessons that give in; standing instructions with and without a word for the future.
 - **test_behavior_reviewer.py**: session eligibility, re-review after new messages, chunk overlap without duplicates, sessions with one side only and sessions over the age limit skipped, active guidelines never in the prompt; nothing stored when the session changed or something in it was forgotten during the review.
-- **test_behavior_distiller.py**: support, contradict and create; single-session evidence rejected unless standing; evidence from one context never makes a guideline; `hides_problems` dropped; dismissed inferences do not come back; unused direct notes return next cycle.
+- **test_behavior_distiller.py**: support, contradict and create; single-session evidence rejected unless standing; evidence from one context never makes a guideline; `hides_problems` dropped; dismissed inferences do not come back; unused direct notes return with new ones, and nothing is asked without news; nothing stored when something was forgotten meanwhile.
 - **test_behavior_scoring.py**: the worked-example table; one session counts once; guideline entry and exit thresholds; an active guideline survives silence and leaves on contradiction; implicit-only evidence never qualifies.
-- **test_behavior_context.py**: block text, section order, empty sections omitted, caps on results and successes, guidelines not repeated in the message block.
+- **test_behavior_context.py**: block text, section order, empty sections omitted, caps on results and successes, guidelines not repeated in the message block; a failed search is named, a missing Peer Card raises.
 - **test_behavior_pipeline.py**: three fixture conversations → cycle → the expected guideline appears in `get_context()`; dismissing it removes it for good.
 
 ### Import and Observability
