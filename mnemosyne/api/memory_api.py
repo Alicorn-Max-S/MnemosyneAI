@@ -55,6 +55,7 @@ from mnemosyne.graph import MAGMAGraph, create_magma_graph
 from mnemosyne.intelligence import create_linker, create_reranker
 from mnemosyne.llm import LLMProvider, LLMSettings, provider_from_env
 from mnemosyne.llm.gate import RequestGate
+from mnemosyne.llm.usage import count_tokens
 from mnemosyne.models import (
     BehavioralNote,
     BehavioralResult,
@@ -501,7 +502,11 @@ class MemoryAPI:
         """
         def _derive(deriver: Deriver | SplitDeriver | VerbatimDeriver) -> HandlerFn:
             async def _handle(task: TaskItem) -> None:
-                await handle_derive(task, self._sqlite, deriver, self._writer)
+                with count_tokens() as used:
+                    try:
+                        await handle_derive(task, self._sqlite, deriver, self._writer)
+                    finally:  # a task that fails was paid for as well
+                        logger.info("Tokens of task %s: %s", task.id, used)
             return _handle
 
         async def _index_message(task: TaskItem) -> None:

@@ -16,6 +16,8 @@ from mnemosyne.config import IMPORT_TASK_PRIORITY, SQLITE_DB_NAME
 from mnemosyne.importer import runner as runner_module
 from mnemosyne.importer.__main__ import main
 from mnemosyne.importer.runner import ImportRunner
+from mnemosyne.llm.usage import add_usage
+from mnemosyne.pipeline.intake import ingest_message
 from mnemosyne.utils.timestamps import to_timestamp
 from tests.fakes import FakeColBERT, FakeEmbedder, extracted
 
@@ -317,3 +319,18 @@ def test_the_default_person_is_the_one_the_app_shows(tmp_path):
     assert main([str(_CLAUDE), "--data-dir", str(tmp_path)]) == 0
     with closing(sqlite3.connect(tmp_path / SQLITE_DB_NAME)) as db:
         assert db.execute("SELECT name FROM peers").fetchall() == [("me",)]
+
+
+async def test_a_message_logs_its_tokens_also_when_it_fails(api, caplog):
+    class _Pays:
+        async def extract(self, source):
+            add_usage("extract", {"usage": {"prompt_tokens": 40, "completion_tokens": 2}})
+            raise RuntimeError("no")
+
+    api._deriver = _Pays()
+    peer = await api.create_peer("me")
+    session = await api.start_session(peer.id)
+    await ingest_message(session.id, peer.id, "user", "I like tea", api._sqlite)
+    with caplog.at_level("INFO", logger="mnemosyne"):
+        await api.create_worker().run_once()
+    assert any(m.startswith("Tokens of task") and m.endswith("extract 1 call 40 in 2 out") for m in caplog.messages)

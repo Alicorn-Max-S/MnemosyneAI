@@ -39,6 +39,7 @@ from mnemosyne.dreamer.task_builder import (
 )
 from mnemosyne.dreamer.verify import Claim, may_try_again, read_verdicts
 from mnemosyne.graph.magma import MAGMAGraph
+from mnemosyne.llm.usage import count_tokens
 from mnemosyne.models import Note
 from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.vectors.embedder import Embedder
@@ -142,6 +143,14 @@ class DreamerOrchestrator:
         Returns:
             Counts, and in `stopped` why there is no point in trying again now.
         """
+        with count_tokens() as used:
+            try:
+                return await self._run_cycle(peer_id, skip)
+            finally:
+                logger.info("Tokens of a Dreamer cycle: %s", used)
+
+    async def _run_cycle(self, peer_id: str, skip: Collection[str]) -> CycleResult:
+        """Do the work of run_cycle()."""
         result = CycleResult()
         self._statements.begin()
         result.notes_deduped = (await self._dedup.run(peer_id)).notes_merged
