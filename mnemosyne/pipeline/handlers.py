@@ -2,9 +2,11 @@
 
 import logging
 import time
+from datetime import UTC, datetime, timedelta
 
 from mnemosyne.config import (
     DEFAULT_EMOTIONAL_WEIGHT,
+    DREAM_SKIP_EPHEMERAL_DAYS,
     DURABILITY_CONTEXTUAL,
     DURABILITY_EPHEMERAL,
     DURABILITY_PERMANENT,
@@ -21,6 +23,7 @@ from mnemosyne.retrieval.scorer import compute_importance
 from mnemosyne.utils.dates import event_in_words, local_time
 from mnemosyne.utils.quotes import is_correction, widen_quote
 from mnemosyne.utils.text import wording
+from mnemosyne.utils.timestamps import to_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +84,13 @@ def _new_note(source: Source, excerpt: Excerpt, labels: dict) -> NewNote:
         fields |= {
             "event_start": event.start, "event_end": event.end, "event_quote": event.quote,
         }
+    # Over long before anybody asks. It is found and compared like any other note, but
+    # nothing is concluded from it. merge() brings it back if it is said again.
+    now = datetime.now(UTC)
+    has_faded = (
+        fields["durability"] == DURABILITY_EPHEMERAL
+        and source.sent_at < now - timedelta(days=DREAM_SKIP_EPHEMERAL_DAYS)
+    )
     # So that a question about either thing finds it, also by its words.
     fields["keywords"] = list(dict.fromkeys(
         [*fields["keywords"], *(m.text for word in excerpt.unclear for m in word.meanings)]
@@ -96,6 +106,7 @@ def _new_note(source: Source, excerpt: Excerpt, labels: dict) -> NewNote:
         clear_text=excerpt.clear,
         unclear=list(excerpt.unclear),
         importance=compute_importance(fields["emotional_weight"]),
+        dreamed_at=to_timestamp(now) if has_faded else None,
         **fields,
     )
 

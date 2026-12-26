@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Hashable
 from dataclasses import dataclass
 
+from mnemosyne.config import DURABILITY_EPHEMERAL
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import Note
 from mnemosyne.retrieval.scorer import compute_importance
@@ -88,6 +89,10 @@ async def merge(db: SQLiteStore, notes: list[Note]) -> None:
         if merged_ids:
             await db.merge_notes(canonical.id, merged_ids)
             logger.info("Merged %d notes into %s", len(merged_ids), canonical.id)
+        # The Dreamer may never have seen a short-lived one from long ago. Said again, by
+        # a note that waits, it is news.
+        if canonical.durability == DURABILITY_EPHEMERAL and any(n.dreamed_at is None for n in notes):
+            await db.update_note(canonical.id, dreamed_at=None)
         # Merged duplicates stay retrievable, so they need a score as well.
         occasions = await db.count_occasions([canonical.id])
         for note in notes:

@@ -302,6 +302,7 @@ RELATION_SAID_BEFORE_CHARS = 300      # of the turn before a note that points at
 
 # Dreamer statements and their verification
 DREAM_NOTES_PER_CYCLE = 200
+DREAM_SKIP_EPHEMERAL_DAYS = 30        # what was over in days is not dreamed about if it was said longer ago
 STATEMENT_NEW_NOTES = 20              # waiting notes per request; each is in exactly one
 STATEMENT_GROUP_NOTES = 40            # with the known notes most like them
 STATEMENT_NEIGHBOR_SIMILARITY = 0.60

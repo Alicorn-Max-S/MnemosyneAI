@@ -241,6 +241,7 @@ class NewNote(BaseModel):
     card_section: str | None = None
     unclear: list[UnclearWord] = Field(default_factory=list)
     zvec_id: str | None = None
+    dreamed_at: str | None = None  # set from the start for one the Dreamer need not see
 
 
 class Link(BaseModel):
