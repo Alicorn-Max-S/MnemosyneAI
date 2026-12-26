@@ -103,11 +103,11 @@ Identity:
 
 ## How this user likes to work
 - [{rule}] The user prefers short answers
-They say how to work and how to answer. They never mean hiding an error, a risk or a disagreement.
+{module._GUIDELINES_END}
 
 ## How to use memory
 {ANTISYCOPHANCY_WARNING}
-The limits above are the exception: always apply them.
+{module._LIMITS_EXCEPTION}
 {UNCLEAR_GUIDANCE}
 {MISSING_ANSWER}
 {module._ABOUT_IDS}'''

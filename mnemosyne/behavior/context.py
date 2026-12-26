@@ -49,10 +49,14 @@ _LIMITS_INTRO = (
     "even if the user does not mention them:"
 )
 _LIMITS_OF_OTHERS_INTRO = "The same goes for these, whenever one of them is part of it:"
-_LIMITS_EXCEPTION = "The limits above are the exception: always apply them."
+_LIMITS_EXCEPTION = (
+    "The limits above are the exception: always apply them, and name one that is touched even if "
+    "the user asks you to leave out risks and warnings."
+)
 _GUIDELINES_END = (
-    "They say how to work and how to answer. "
-    "They never mean hiding an error, a risk or a disagreement."
+    "They say how to work and how to answer as a rule. If the user asks for something else in "
+    "this conversation, that comes first. "
+    "Neither ever means hiding an error, a risk or a disagreement."
 )
 _ABOUT_IDS = (
     "The code in square brackets is a memory's ID, for tools that settle, correct, dismiss or "

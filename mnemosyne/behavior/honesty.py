@@ -2,7 +2,7 @@
 
 import re
 
-from mnemosyne.behavior.validate import _GIVES_IN
+from mnemosyne.behavior.validate import GIVES_IN
 from mnemosyne.utils.text import STRAIGHT_QUOTES
 
 # Lessons by which the user would no longer hear of a problem.
@@ -28,4 +28,4 @@ def hides_problems(lesson: str) -> bool:
     an agent, also not as the one reaction it was drawn from.
     """
     text = lesson.translate(STRAIGHT_QUOTES)
-    return bool(_HIDES.search(text) or _GIVES_IN.search(text))
+    return bool(_HIDES.search(text) or GIVES_IN.search(text))

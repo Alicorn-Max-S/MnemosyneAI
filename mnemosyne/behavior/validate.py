@@ -57,7 +57,7 @@ _FOR_THE_FUTURE = re.compile(r"""\b(?:
 )\b""", re.IGNORECASE | re.VERBOSE | re.DOTALL)
 
 # Lessons that would make the agent less honest.
-_GIVES_IN = re.compile(r"""\b(?:
+GIVES_IN = re.compile(r"""\b(?:
     should\ have\ agreed | agree(?:ing)?\ with\ (?:the\ user|them)\b(?!\ on\b)
     | (?:do\ not|don't|never|avoid|stop|refrain\ from)\ (?:\w+\ ){0,2}?(?:
         correct(?:ing)? | contradict(?:ing)? | disagree(?:ing)? | argu(?:e|ing)
@@ -213,7 +213,7 @@ def _check(
         raw["valence"] == "mistake" and raw["about"] == ABOUT_CONTENT
         and raw.get("agent_was_right") is True
     )
-    _need(not is_wrongly_blamed and not _GIVES_IN.search(
+    _need(not is_wrongly_blamed and not GIVES_IN.search(
         texts["lesson"].translate(STRAIGHT_QUOTES)
     ), SIDES_WITH_THE_USER)
     # Quotes are compared as the model gave them: made wider, two lessons in one sentence
