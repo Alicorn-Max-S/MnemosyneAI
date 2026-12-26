@@ -135,7 +135,7 @@ EMBEDDING_QUERY_PREFIX = "search_query: "
 EMBEDDING_DOC_PREFIX = "search_document: "
 
 RRF_K = 60
-SCHEMA_VERSION = 8                    # one step per entry in db/migrations.py
+SCHEMA_VERSION = 9                    # one step per entry in db/migrations.py
 
 PROVENANCE_ORGANIC = "organic"
 PROVENANCE_AGENT_PROMPTED = "agent_prompted"
@@ -245,6 +245,9 @@ TASK_INDEX_NOTES = "index_notes"            # vectors, tokens, links and entitie
 # Exact quotes
 QUOTE_RETRIES = 1                     # times the Extractor is told which quote failed
 CONTEXT_QUOTE_MAX_CHARS = 300
+REPLY_MAX_CHARS = 3_000               # of the assistant's reply, searched for the outcome of a request
+OUTCOME_QUOTE_MAX_CHARS = 300
+TITLE_MAX_CHARS = 100                 # of a conversation's title, for a model or the user
 UNCLEAR_WORD_MAX_WORDS = 4            # "it", "the other one"
 UNCLEAR_MEANING_MAX_CHARS = 80
 UNCLEAR_ANSWER_MAX_CHARS = 120
@@ -451,6 +454,7 @@ BEHAVIOR_CONTEXTS = ["coding", "research", "writing", "school", "planning", "per
 BEHAVIOR_SESSION_IDLE_HOURS = 6       # a session is reviewable after this much silence
 BEHAVIOR_REVIEW_MAX_AGE_DAYS = 180    # for the cost, and older ones are about older models
 BEHAVIOR_REVIEWS_PER_CYCLE = 20
+BEHAVIOR_RETRY_DAYS = 1               # after a failed review; doubles with each further one
 BEHAVIOR_REVIEW_CHUNK_CHARS = 80_000
 BEHAVIOR_REVIEW_OVERLAP = 6           # messages repeated between chunks, and before new ones
 BEHAVIOR_ASSISTANT_CHARS = 8_000      # of an answer: cut out, what the user means cannot be quoted
@@ -538,12 +542,12 @@ PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;
 
 All PKs are TEXT (ULIDs). Timestamps: `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
 
-**Tables:** config, peers, sessions, messages, notes, links, task_queue, entity_mentions, colbert_tokens, feedback_events, agent_topic_tracker, behavioral_notes, behavioral_evidence, behavioral_guidelines, session_reviews. See `sqlite_store.py` for full DDL. The critical table is **notes**:
+**Tables:** config, peers, sessions, messages, notes, links, task_queue, entity_mentions, colbert_tokens, feedback_events, agent_topic_tracker, behavioral_notes, behavioral_evidence, behavioral_guidelines, session_reviews, review_failures. See `sqlite_store.py` for full DDL. The critical table is **notes**:
 
 | Column group | Columns |
 |---|---|
 | Identity | id, peer_id, session_id, source_message_id |
-| Content | content, clear_text, unclear (JSON), source_start, source_end, passage_start, passage_end, context_message_id, context_quote |
+| Content | content, clear_text, unclear (JSON), source_start, source_end, passage_start, passage_end, context_message_id, context_quote, outcome_message_id, outcome_quote |
 | Search aids | context_description, keywords (JSON), tags (JSON) |
 | Classification | note_type, statement_kind, card_section, provenance, trust, durability |
 | Scoring | emotional_weight, importance, confidence |
@@ -573,6 +577,8 @@ The Extractor's notes have a clear version or open words, never both. While a wo
 
 `context_message_id` and `context_quote` hold the exact earlier words a quote needs to make sense, such as the question that "yeah, the second one" answers. They are context, never a fact about the user by themselves. The context can also be the title or a few words of a text pasted into the same message; `context_message_id` is then the note's own message.
 
+`outcome_message_id` and `outcome_quote` hold what came of a request, in the exact words of the assistant's reply: "Find me a used piano under $900" with "For a small flat I'd take the Yamaha P-45 at $420." It is the assistant's claim, so an agent is told who said it, no statement is drawn from it, and a note is not found by it. Only imported messages have one, because a live message is mostly read before its reply is there.
+
 `context_description` is one line on when the note matters: "Matters when planning meals or choosing a restaurant." It is written by a model and used only for search. When the note has an event, code adds the date in words ("28 December 2026"), so a question about that day can find a note that only says "Monday". It is never shown to a model as something the user said, never quoted from, and never evidence.
 
 **Trust** says who wrote the words: "user", "agent" or "external". Messages and notes both carry it, and a note takes its message's. Pasted or quoted text inside a user's message is external. What each level may do:
@@ -600,7 +606,7 @@ A `supersedes` link counts only while its source note is not invalidated.
 
 **An occasion** is a distinct pair of session and UTC day. Repetition is counted in occasions, because the web app keeps one session open for as long as its container runs.
 
-**messages** and **sessions** also carry `source TEXT` and `source_id TEXT`, null for live data, each with a unique index on `(peer_id, source, source_id) WHERE source IS NOT NULL`. `sessions.metadata` holds the `title` of an imported conversation. Mostly a model wrote it, so it names the conversation in a forget preview and is never searched or shown as the user's words. `messages.metadata` holds `timezone` when the client sent one.
+**messages** and **sessions** also carry `source TEXT` and `source_id TEXT`, null for live data, each with a unique index on `(peer_id, source, source_id) WHERE source IS NOT NULL`. `sessions.metadata` holds the `title` of an imported conversation. Mostly a model wrote it, so it is a hint what a message is about, labelled as the title wherever a model or the user sees it, and never searched or shown as the user's words. Live sessions mostly have none. `messages.metadata` holds `timezone` when the client sent one.
 
 **Migrations** (`db/migrations.py`) are an ordered list of async functions. `initialize()` reads `schema_version`, creates a new database at the current version, and otherwise backs the file up with SQLite's backup API to `mnemosyne.db.v{old}.bak`, then runs each missing step in its own transaction and writes the new version with it. A failed step leaves the database at the version before it and raises. A database newer than the code also raises.
 
@@ -612,6 +618,8 @@ A `supersedes` link counts only while its source note is not invalidated.
 | 5 | `notes.unclear`. Old notes have none and are not sent through a model again |
 | 6 | `source` and `source_id` on sessions and messages with their indexes, and `forgotten_sources`. Text deleted before this version is still in the file, so `initialize()` then runs one `VACUUM`, which cannot be part of the step's transaction, and rebuilds both FTS5 indexes, because it may number rows anew. A flag in `config` repeats this at the next start if it was cut off |
 | 7 | The four behavioral tables |
+| 8 | `behavioral_notes.distilled_at` |
+| 9 | `notes.outcome_message_id` and `notes.outcome_quote`. Old notes have none |
 
 Backups hold everything the database held, so one older than `MIGRATION_BACKUP_DAYS` is deleted at startup, with the `-wal` and `-shm` files that opening it leaves.
 
@@ -706,6 +714,8 @@ No unique index on the reaction message: one message can hold two lessons, about
 **behavioral_guidelines** — the current core guidelines: `peer_id`, `rank`, `inference_id`, `text`, `strength`, `is_stale`, `entered_at`, `updated_at`. Primary key `(peer_id, rank)`. Rewritten in one transaction at the end of each cycle.
 
 **session_reviews** — `session_id` PK, `peer_id`, `message_count`, `reviewed_at`. A session whose message count has grown since its review is reviewed again, and then only the new messages count.
+
+**review_failures** — `session_id` PK, `attempts`, `retry_at`. A conversation whose review failed waits `BEHAVIOR_RETRY_DAYS`, then twice as long after each further failure, so that one no model can answer for is not paid for every day. It is never given up, since the provider may have been down. A review that works removes the row. No foreign key, so that an older program can still delete a session.
 
 Behavioral rows never enter `notes`, `notes_fts`, `links`, `colbert_tokens` or Zvec. Separation is by table, so no factual query needs a filter to stay clean.
 
@@ -812,6 +822,10 @@ Already implemented. See source files for details.
 
 The Extractor chooses what is worth remembering. It never says it in its own words, and neither does the Scorer.
 
+The test for every note is whether somebody who has never seen the conversation knows what it is about. Asked for quotes "as short as they can be", the Extractor returned the likes of "I guess it's the seal." Judging twelve such notes from their own conversations, their user kept four and wrote "not enough context" at most of the others.
+
+Besides the message and the earlier turns, the Extractor gets two hints, where they exist: the conversation's title, and the head and tail of the assistant's reply, up to `REPLY_MAX_CHARS`. The reply serves only for the outcome of a request. No quote is taken from either.
+
 ```json
 {"points": [{"in": "It's rusty", "word": "it", "could_be": {"the sofa": false, "the car": true, "the bike": true}}],
  "pasted": [{"n": 1, "first": "BREAKING: Shares of", "last": "said on Tuesday."}],
@@ -820,11 +834,11 @@ The Extractor chooses what is worth remembering. It never says it in its own wor
             "clear": null,
             "event": {"quote": "on Monday", "start": "2026-12-28", "end": null},
             "context": {"turn": 2, "quote": "How did the history review go?"},
-            "is_confirmation": false}]}
+            "is_confirmation": false, "alone": true, "request": false, "outcome": null}]}
 ```
 
-1. **Choosing.** One fact per quote, as short as it can be while still standing alone. Text the user pasted, forwarded or quoted is not theirs and is skipped: the Extractor names each such block by its first and last words, and code takes no note from it. Fenced code and lines that start with ">" always count as pasted. So is something they take back in the same message.
-2. **Matching.** `find_quote(text, quote)` in `utils/quotes.py` compares exactly after normalizing whitespace, case and quote marks, and only at word boundaries. It returns the position in the original, and the original's own characters are what gets stored. There is no similarity threshold: an edit that turns "can" into "can't" is over 90% similar. "can't", "non-smoker", "$1,400", "9:30" and "5%" are each one word. When a quote stands in several places, each is widened, and every distinct result becomes a note. Quotes that overlap become one, which keeps a date only if theirs agree.
+1. **Choosing.** Whole sentences, one subject per quote. When the sentence next to it says what an "it" or "one" stands for, both are one quote: "The dishwasher leaks again. I guess it's the seal." Two things in one sentence that each have a time of their own are two. Kept besides facts about the user are wishes that hold from now on, and requests that show what they are building, buying, choosing or setting up, with what for and within what limits. Left out are questions about how something is done, needs that end with the conversation, and prices or product facts anybody can look up. A price stays only when it is the user's own: a budget, what they paid, an offer made to them alone. Text the user pasted, forwarded or quoted is not theirs and is skipped: the Extractor names each such block by its first and last words, and code takes no note from it. Fenced code and lines that start with ">" always count as pasted. So is something they take back in the same message.
+2. **Matching.** `find_quote(text, quote)` in `utils/quotes.py` compares exactly after normalizing whitespace, case and quote marks, and only at word boundaries. It returns the position in the original, and the original's own characters are what gets stored. There is no similarity threshold: an edit that turns "can" into "can't" is over 90% similar. "can't", "non-smoker", "$1,400", "9:30" and "5%" are each one word. When a quote stands in several places, each is widened, and every distinct result becomes a note. Quotes that overlap become one, which keeps a date only if theirs agree. So do requests that follow each other with nothing between them, up to `MESSAGE_CHUNK_CHARS`.
 3. **Widening.** A real quote can still mislead. "I'm moving to Austin" is in "I don't think I'm moving to Austin". When the rest of the sentence holds a negation, condition, hedge, attribution or change of mind (a word list in `quotes.py`: not, if, might, think, says, used to, until, kidding, ...), code stores the whole sentence. So it does for a question, and an item of a list takes the words that introduce the list. The list of words is English; a message in another language is stored by whole sentences. When the next sentence opens with a retraction ("Actually no", "jk", "scratch that": `RETRACTION_OPENINGS`, after a filler such as "well"), or the quote's own sentence does, code stores both, without a date from before the retraction. A link at either end of the wider quote is left out if the model did not choose it: it says nothing and can be longer than the words.
 4. **Passage.** Every note also keeps the text around its quote: the sentence it is in, the one before and the one after, and on to a retraction later in the message, at most `PASSAGE_MAX_CHARS`. The word list in step 3 cannot know every way to take something back. Any model that reads the note sees the passage and can judge for itself. The passage is not searched: notes are found by their quote, and raw message search covers the rest. A one-sentence message is its own passage, and what it answers is in the context quote.
 5. **Failing.** If a quote or a pasted block is not found, the Extractor is told which one and asked once more, and may take it back. Quotes that matched are kept. If a quote still fails, the whole message is stored as a note as well, without its pasted blocks and in pieces of `MESSAGE_CHUNK_CHARS` if it is longer than that. If a pasted block still fails, that is not done, because the pasted text would become the user's words. Nothing the model made up is ever stored.
@@ -852,6 +866,9 @@ The Extractor chooses what is worth remembering. It never says it in its own wor
 | says nothing, or names what nobody said | | neither |
 
    When in doubt there is no flag, because an agent that asks about "it's raining" is worse than one that never asks. "They" for things named in one breath, "it" for a whole evening, and a word the next sentence explains are not open. "She called again", when nothing tells who, is not flagged either, but it can be settled. In a test of 40 messages, 14 of 20 ambiguous ones were flagged, each with every meaning, and none of 20 that only looked ambiguous. In four of the six missed the model quietly picked one. None of 40 ordinary messages was flagged. In long technical messages it sometimes flags a word where the answer hardly matters ("He'll look at it": the router or its port forwarding).
+
+11. **Outcome.** For a request, the Extractor also copies the one or two sentences of the reply that say what was recommended or found, at most `OUTCOME_QUOTE_MAX_CHARS`. A reply that only announces something, asks back or lists without choosing has none. The words have to be in the reply, or the outcome is dropped and the note kept.
+12. **Standing alone.** The Extractor says of each note whether a stranger would know what it is about. If not, and there is neither a clear version nor an open word, the note is dropped. A message of at most `SHORT_REPLY_MAX_WORDS` words that answers something is kept, because the question says it. The message itself stays, and raw message search still finds it.
 
 In a message over `EXTRACT_MAX_CHARS` the models see only its head and tail, and if a quote fails only those are stored. Quotes are still matched against the whole stored message, and the middle can be found through raw message search.
 
@@ -978,7 +995,7 @@ Scores cannot reveal that a question has no answer. The best match for a questio
 
 ### render.py — text for a model
 
-`render_note(result)` and `render_message(result)` are used wherever memory reaches an LLM: the reflect prompt, the Dreamer and `get_context()`. The user's words are always in quotation marks and dated. The clear version follows as the meaning, and the passage whenever it says more than the quote. A passage next to a clear version stays, because it is the only thing that shows a word filled in wrongly. A context the user said themselves is "about what the user said before", never something they were answering. If part of a passage was since corrected or replaced, that is noted after it. The Dreamer's statements are not in quotation marks. Up to `EVIDENCE_SHOWN` quotes they rest on follow, first those the search found itself, then the newest, and then whatever the user said against them.
+`render_note(result)` and `render_message(result)` are used wherever memory reaches an LLM: the reflect prompt, the Dreamer and `get_context()`. The user's words are always in quotation marks and dated. The clear version follows as the meaning, and the passage whenever it says more than the quote. A passage next to a clear version stays, because it is the only thing that shows a word filled in wrongly. A context the user said themselves is "about what the user said before", never something they were answering. If part of a passage was since corrected or replaced, that is noted after it. What came of a request and the conversation's title follow, labelled as the assistant's answer and as a title. The Dreamer's prompts get neither (`note_fields()`): a model wrote both, and nothing is to be concluded from them. The Dreamer's statements are not in quotation marks. Up to `EVIDENCE_SHOWN` quotes they rest on follow, first those the search found itself, then the newest, and then whatever the user said against them.
 
 ```
 2026-06-10, user: "my rent's $1400 now"
@@ -989,6 +1006,7 @@ Scores cannot reveal that a question has no answer. The best match for a questio
 2026-12-26, user: "It's rusty" (unclear: "it" could be the car or the bike)
 2026-12-26, user: "It's rusty" (meaning: The bike's rusty) (the user said on 2026-12-27 that "it" is the bike)
 Either prawns or walnuts made the user's throat swell up. (from 2026-12-25: "it made my throat swell up", unclear: "it" could be prawns or walnuts)
+2026-11-12, user: "Find me a used piano under $900. It has to fit a small flat." (the assistant answered: "For a small flat I'd take the Yamaha P-45 at $420.") (title of the conversation: "Used piano for a flat")
 2026-11-20, user: "I hate the gym" (passage: "I hate the gym. At least the one on 5th.")
 2026-12-20, user: "yeah, the second one" (answering: "Lisbon in March, or Kyoto in April?")
 2026-11-01, user: "peanuts are fine" (conflicts with a note from 2026-08-14)
@@ -1212,7 +1230,7 @@ A note gets `dreamed_at` when every request of steps 2 and 3 that contained it r
 
 **Faded notes do not wait.** A note from the Extractor that is "ephemeral", has an emotional weight below `DREAM_SKIP_EPHEMERAL_MAX_WEIGHT` and was said more than `DREAM_SKIP_EPHEMERAL_DAYS` before it is stored gets `dreamed_at` at once (`handlers.py`). In an import those are about one note in seven, and nobody will ask about them. They are searched, merged and compared like others. One goes to the Dreamer after all when it is said again, because the earliest note of a group stands for it, or when a statement that rested on it falls. The weight is there because a passing event can tell of a limit: "My eyes were streaming the whole time we mowed the lawn" is over by evening and means an allergy. Of 20 such messages the lowest had 0.3, and the threshold was chosen with all of them in view.
 
-`CycleResult`: `notes_deduped`, `superseded`, `links_created`, `statements_found`, `statements_rejected`, `contradictions_found`, `sessions_reviewed`, `behaviors_recorded`, `behaviors_dropped`, `behaviors_distilled`, `inferences_created`, `inferences_dropped`, `guidelines`, `notes_dreamed`, `failed_note_ids`, `failed_session_ids`, `failed_behavior_ids`, `notes_waiting`, `sessions_waiting`, `behaviors_waiting`, `requests_sent`, `requests_failed`, and `stopped` with its status and provider when there is no point in going on.
+`CycleResult`: `notes_deduped`, `superseded`, `links_created`, `statements_found`, `statements_rejected`, `contradictions_found`, `sessions_reviewed`, `behaviors_recorded`, `behaviors_without_words` (those that rest on signals alone), `behaviors_dropped`, `behaviors_distilled`, `inferences_created`, `inferences_dropped`, `guidelines`, `notes_dreamed`, `failed_note_ids`, `failed_session_ids`, `failed_behavior_ids`, `notes_waiting`, `sessions_waiting`, `behaviors_waiting`, `requests_sent`, `requests_failed`, and `stopped` with its status and provider when there is no point in going on.
 
 The web app's `DreamRunner` repeats cycles until no notes, conversations or reactions are waiting, or a cycle makes no progress with any. It tries each once per run: one whose request failed waits for the next run, so that it is not paid for again and does not block those behind it. `skip` takes the IDs of all three. When a correction retires a statement and the daily run is on, a run starts `WEB_DREAM_AFTER_CORRECTION_SECONDS` after the last correction, so that a limit does not stay off the card for a day. After a 401, a 402, a 429 that outlasted its retries, or two 403s without a success, the rest of a batch is not sent, the answers already received are applied, and the run ends.
 
@@ -1513,7 +1531,7 @@ Only user messages are embedded, up to `SIGNAL_EMBED_CHARS` characters. Signals 
 
 **`SessionReviewer.review(session_ids, send, check) → ReviewResult`**. `send` shows conversations to the model and returns a reply for each, and `check` does the same with the notes that came of it (see recheck.py). The orchestrator passes both in, so that `behavior/` does not depend on `dreamer/`.
 
-A session is reviewable when it has at least one assistant message and two user messages, was ended or has been idle for `BEHAVIOR_SESSION_IDLE_HOURS`, and has new messages since its last review. Sessions whose last message is older than `BEHAVIOR_REVIEW_MAX_AGE_DAYS` are skipped, for the cost, and because older complaints are about older models. Sessions in which something was forgotten are left out as well. Each cycle takes the newest `BEHAVIOR_REVIEWS_PER_CYCLE`.
+A session is reviewable when it has at least one assistant message and two user messages, was ended or has been idle for `BEHAVIOR_SESSION_IDLE_HOURS`, and has new messages since its last review. Sessions whose last message is older than `BEHAVIOR_REVIEW_MAX_AGE_DAYS` are skipped, for the cost, and because older complaints are about older models. Sessions in which something was forgotten are left out as well. Each cycle takes the newest `BEHAVIOR_REVIEWS_PER_CYCLE`, without those whose review failed not long ago (`review_failures`). They still count in `sessions_waiting`. An account the provider refused says nothing about a conversation, so none is put off for it.
 
 The model gets the date and the numbered messages as JSON, each with its role, the time since the previous one and the signals that fired on it. Assistant turns keep their head and tail up to `BEHAVIOR_ASSISTANT_CHARS`, and user turns up to `BEHAVIOR_USER_CHARS`. At 1,500 characters most answers were cut, and when the passage a user meant was in the part left out, the model quoted something nearby. Longer sessions are split at `BEHAVIOR_REVIEW_CHUNK_CHARS`. Every message is new in exactly one part. The `BEHAVIOR_REVIEW_OVERLAP` messages before it are shown as "seen", and so are those of an earlier review: they help to understand the rest, and a reaction in them is not reported again.
 
@@ -1521,7 +1539,7 @@ A session counts as reviewed when every part of it got a usable answer, also if 
 
 Reasoning is off. On the same 20 real conversations, reviewed once each way, 12 of 23 notes were right without it and 15 of 27 with it, by the judgement of another model, and it cost three times as much.
 
-The prompt asks what the agent did well and badly, judged by the user's reaction, and returns:
+The prompt asks what the agent did well and badly, judged by the user's reaction, and how the user says they like an agent to work, also when nothing was wrong. Praise and such wishes are worth as much as complaints. It returns:
 
 ```json
 {"pasted": [{"message": 5, "first": "Traceback (most recent", "last": "No such file"}],
@@ -1574,7 +1592,7 @@ It answers questions, and code decides. A note goes if
 
 | Rule | The answer was |
 |---|---|
-| `no_reaction` | the user does not object (mistake) or praise (success), but clarifies, asks, agrees or something else |
+| `no_reaction` | the user does not object (mistake), praise (success) or say how they like it (either), but clarifies, asks, agrees or something else |
 | `not_the_agents_doing` | the user had left out or worded unclearly what they wanted, or it cannot be told |
 | `misses_the_point` | the lesson takes a side detail |
 | `lesson_says_more` | the lesson asks for something the user's words do not say |
@@ -1843,6 +1861,7 @@ class RetrievalResult(BaseModel):
     conflict_days: list[str] = []
     said_on: str | None = None            # the day, in the message's timezone
     passage: str | None = None            # read from the stored message
+    title: str | None = None              # of its conversation; mostly written by a model
     passage_corrected_on: str | None = None
     passage_replaced_on: str | None = None
     context_role: str | None = None       # who wrote the words in context_quote
@@ -2015,7 +2034,7 @@ All use `tmp_path`. All API calls mocked.
 ### Write Pipeline
 - **test_worker.py**: run_once, empty queue, exception handling, dead-letter.
 - **test_intake.py**: user enqueues, assistant doesn't, preceding context, FTS5 findable.
-- **test_deriver.py**: extraction, confirmation, empty, scorer fields, retry on 429, garbage JSON raises.
+- **test_deriver.py**: extraction, confirmation, empty, scorer fields, retry on 429, garbage JSON raises; the title and the reply are shown and never quoted as the user's; an outcome only for a request and only if it is in the reply; requests side by side become one note; a note nobody could understand is dropped.
 - **test_task_retry.py**: failed LLM calls keep the message, retry delays, dead-letter requeue.
 - **test_web.py**, **test_web_settings.py**: the web app over real stores; keys, model per job, and the daily Dreamer run against a local fake provider.
 - **test_llm_providers.py**: provider selection, request format per provider, Dreamer backend choice.
@@ -2071,7 +2090,7 @@ All use `tmp_path`. All API calls mocked.
 - **test_behavior_signals.py**: each signal fires and does not fire at its boundary; overnight gaps ignored; a request sent twice without an answer between is no repetition; an unresolved end is not counted beside its cause.
 - **test_behavior_validate.py**: a missing or altered quote drops the note, invented message numbers, an assistant message cited as the reaction, a quote not in the message, a lone implicit signal, over-long fields, unknown enums; pasted text and echoes of the agent; lessons that give in; standing instructions with and without a word for the future.
 - **test_behavior_recheck.py**: each reason to drop a note, praise that stays, a better passage only if it is found in an answer before the reaction, a reply that leaves out a note, nothing rewritten.
-- **test_behavior_reviewer.py**: session eligibility, re-review after new messages, chunk overlap without duplicates, sessions with one side only and sessions over the age limit skipped, active guidelines never in the prompt; nothing stored when the session changed or something in it was forgotten during the review.
+- **test_behavior_reviewer.py**: session eligibility, re-review after new messages, chunk overlap without duplicates, sessions with one side only and sessions over the age limit skipped, active guidelines never in the prompt; nothing stored when the session changed or something in it was forgotten during the review; one that always fails is tried on days 0, 1, 3, 7, 15 and 31, does not hold up the others, and is not put off for a refused account.
 - **test_behavior_distiller.py**: support, contradict and create; single-session evidence rejected unless standing; evidence from one context never makes a guideline; `hides_problems` dropped; dismissed inferences do not come back; unused direct notes return with new ones, and nothing is asked without news; nothing stored when something was forgotten meanwhile.
 - **test_behavior_scoring.py**: the worked-example table; one session counts once; guideline entry and exit thresholds; an active guideline survives silence and leaves on contradiction; implicit-only evidence never qualifies.
 - **test_behavior_context.py**: block text, section order, empty sections omitted, caps on results and successes, guidelines not repeated in the message block; a failed search is named, a missing Peer Card raises.
