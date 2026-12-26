@@ -6,6 +6,8 @@ from pathlib import Path
 
 from mnemosyne.db.sqlite_store import SQLiteStore
 from mnemosyne.models import NewNote
+from mnemosyne.vectors.notes import when_vector_id
+from mnemosyne.vectors.zvec_store import ZvecStore
 
 SCRIPT = Path(__file__).parent.parent / "scripts" / "redo_statements.py"
 
@@ -35,6 +37,10 @@ async def test_only_what_the_user_did_not_correct_is_written_again(tmp_path):
     corrected = [s.id for s, _ in await store.get_corrected_statements(peer.id)]
     assert corrected == [wrong.id]
     await store.close()
+    vectors = ZvecStore(str(tmp_path))
+    ids = [said.id, wrong.id, plain.id, when_vector_id(plain.id)]
+    vectors.insert_batch([(i, [1.0] + [0.0] * 383) for i in ids])
+    vectors.close()
 
     def _run(*args: str) -> str:
         return subprocess.run([sys.executable, str(SCRIPT), str(tmp_path), *args],
@@ -53,3 +59,8 @@ async def test_only_what_the_user_did_not_correct_is_written_again(tmp_path):
     assert kept[said.id].content == "nuts are out"
     assert [s.id for s, _ in await store.get_corrected_statements(peer.id)] == [wrong.id]
     await store.close()
+
+    vectors = ZvecStore(str(tmp_path))
+    found = set(vectors.fetch(ids))
+    vectors.close()
+    assert found == {said.id, wrong.id}
