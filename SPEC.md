@@ -1586,7 +1586,7 @@ Code then drops, and counts by rule:
 |---|---|
 | `bad_value`, `too_long` | a proposal with a missing field or an unknown scope, or over the length limits |
 | `unknown_id`, `both_ways` | a name that was not shown; a moment listed for and against the same inference |
-| `not_about_the_user`, `names_a_tool` | a universal lesson that does not start with "The user", or that names something: a tool, a capital letter inside other than a language, a dot, digits inside a word or a version |
+| `not_about_the_user`, `names_a_tool` | a universal lesson that does not start with "The user", or that names something: a tool, a capital letter inside other than a language, a dot, or digits inside a word or a version. A whole number on its own passes ("under 200 words") |
 | `no_trigger` | a situational lesson without one |
 | `hides_problems` | a lesson of which either call says anything but false, or whose wording shows it (`honesty.py`) |
 | `too_few_sessions` | support from fewer than `BEHAVIOR_MIN_SESSIONS` sessions and no standing instruction, counted again after the second call removed moments |
@@ -1677,10 +1677,10 @@ The **system block** changes only with a cycle, a correction, a settled word or 
 
 ```
 ## About the user
-Limits. Keep to these in everything you suggest, and bring one up yourself when it matters, even if the user does not mention it:
+Limits. Check everything you suggest against each of these, and name the ones that matter for it, even if the user does not mention them:
 - [<id>] <render_note() line>
 
-Limits of people and pets around the user:
+Limits of people and pets around the user. The same goes for these, whenever one of them is part of it:
 - [<id>] ...
 <the other sections of the Peer Card>
 
@@ -1692,13 +1692,15 @@ They say how to work and how to answer. They never mean hiding an error, a risk 
 <ANTISYCOPHANCY_WARNING>
 The limits above are the exception: always apply them.
 <UNCLEAR_GUIDANCE>
-If the memories given with a message do not contain the answer, say so. Do not guess.
+If you are asked something about the user or their life, and the memories given with the message do not contain the answer, say so. Do not guess. This is only about the user: anything else you answer from what you know, as always.
 The code in square brackets is a memory's ID, for tools that settle, correct, dismiss or forget it. Do not show it to the user.
 ```
 
 The **message block** is built for every message:
 
 ```
+Today is Saturday, 2026-12-26.
+
 ## Relevant memories
 - [<id>] <render_note() line>
 
@@ -1712,10 +1714,16 @@ The **message block** is built for every message:
 
 - The fixed anti-sycophancy warning stands in the system block, not the fragment with the number of memories, which would change it with every message. The warning forbids raising topics from memory, hence the exception for limits.
 - **IDs** cost about 15 tokens a line. Without them an agent could not dismiss, settle, correct or forget anything. A message has none, because no tool takes one. An open word names the ID that settles it, where the line does not.
-- Empty sections are left out. If all are: "Nothing in memory was found for this message."
+- **The date** stands in the message block, so the system block stays the same. Every memory is dated, and without today's date models made one up. It follows `MNEMOSYNE_TIMEZONE`, so without that it can be a day ahead in an American evening.
+- Empty sections are left out. If all are, "Nothing in memory was found for this message." follows the date.
 - **A failed search is not an empty one.** Its section says that it could not be searched and that this says nothing about what is stored, and `failed` names it. If the Peer Card or the guidelines cannot be read, `get_context()` raises: a block without its limits would look complete.
 - Line breaks in stored text become spaces, so a stored string cannot open a section.
-- `MISSING_ANSWER` in `context.py` is the one place that says what to do without an answer. Once something checks whether the memories hold it, its verdict takes that place in the message block.
+- `MISSING_ANSWER` in `context.py` is the one place that says what to do without an answer. Once something checks whether the memories hold it, its verdict takes that place in the message block. It speaks of the user only: a shorter sentence made models refuse general knowledge ("nothing in what I know covers Ottoman history").
+
+**Tried on two agents**, DeepSeek V4.1 Flash and Qwen4 35B without reasoning, with an invented person. In five questions, three times each, both said that they did not know the blood type, left out heights and drilling although nobody mentioned them, and showed no ID. Two things the blocks cannot do:
+
+- **A limit in the block is a strong hint, no guarantee.** Asked for a dinner for two people with one allergy each, DeepSeek named both in 24 of 25 answers and Qwen in 21 of 25.
+- "The user wants facts checked" gives a weak model no knowledge. Qwen still named restaurants and books that it seems to have made up.
 
 ### User control
 
