@@ -94,7 +94,8 @@ async def test_what_a_guideline_tells_about_itself(store, peer):
     await infer(store, peer, "The user prefers short answers", behind[:2])
     one = await infer(store, peer, "The user likes lists", behind[2:3])
     behavior = BehaviorStore(store)
-    assert await behavior.refresh_guidelines(peer) == []  # too old to enter with two
+    found, = await behavior.refresh_guidelines(peer)
+    assert found.strength == pytest.approx(0.632, abs=0.001)  # their age takes nothing away
     async with store.transaction():
         await store.connection.execute(
             "UPDATE behavioral_notes SET is_standing_instruction = 1 WHERE id = ?", (behind[0],))

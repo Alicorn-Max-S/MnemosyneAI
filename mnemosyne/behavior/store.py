@@ -354,7 +354,7 @@ class BehaviorStore:
         return True
 
     async def refresh_guidelines(self, peer_id: str, now: datetime | None = None) -> list[Guideline]:
-        """Weigh every active inference as of now, and choose the guidelines anew.
+        """Weigh every active inference, and choose the guidelines anew.
 
         Needs no model. An inference seen in one context only is marked with it.
         """
@@ -376,8 +376,7 @@ class BehaviorStore:
                 Candidate(n.id, *sides[n.id], n.id in entered)
                 for n in active if n.scope == SCOPE_UNIVERSAL
             ], now)
-            weights = {i: strength(*reactions, now) for i, reactions in sides.items()}
-            weights |= {c.id: c.strength for c in chosen}
+            weights = {i: strength(*reactions) for i, reactions in sides.items()}
             for note in active:
                 supports = evidence[note.id].supports
                 contexts = {n.context for n in supports}
