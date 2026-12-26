@@ -184,3 +184,35 @@ def test_a_long_text_keeps_its_head_and_tail():
     assert len(short) <= 300 and "[…]" in short and set(short.split()) - {"[…]"} <= set(text.split())
     assert shorten(short, 300) == short and shorten("abc", 300) == "abc"
     assert len(shorten("x" * 500, 300)) <= 300
+
+
+# ── Links at the edges of a widened quote ───────────────────────────
+
+_URL = "https://shop.example/item?id=1&hash=" + "x" * 80
+
+
+@pytest.mark.parametrize(("text", "quote", "kept"), [
+    # "maybe" widens each of them to its sentence.
+    (f"Maybe this lamp is mine {_URL}", "this lamp is mine", "Maybe this lamp is mine"),
+    (f"Maybe this lamp is mine {_URL} www.b.example/2.", "this lamp is mine", "Maybe this lamp is mine"),
+    (f"{_URL} maybe this lamp is mine", "this lamp is mine", "maybe this lamp is mine"),
+    (f"Maybe this lamp is mine ({_URL}).", "this lamp is mine", "Maybe this lamp is mine"),
+    (f"Maybe this lamp is mine <{_URL}>", "this lamp is mine", "Maybe this lamp is mine"),
+    # The bracket opened before the link, and the note would end in an open one.
+    (f"Maybe this lamp is mine (see {_URL})", "this lamp is mine", f"Maybe this lamp is mine (see {_URL})"),
+    # A note is one piece of the message, so a link in the middle stays.
+    (f"This lamp {_URL} is maybe mine", "This lamp", f"This lamp {_URL} is maybe mine"),
+    # The model chose it.
+    (f"Maybe my shop is {_URL}", f"my shop is {_URL}", f"Maybe my shop is {_URL}"),
+    # What changes the meaning stays, on either side of the link.
+    (f"This lamp is mine {_URL} not", "This lamp is mine", f"This lamp is mine {_URL} not"),
+    (f"This lamp is mine, not {_URL}", "This lamp is mine", "This lamp is mine, not"),
+    (f"Not {_URL} this lamp is mine", "this lamp is mine", f"Not {_URL} this lamp is mine"),
+    (f"{_URL} not this lamp, the other is mine", "the other is mine", "not this lamp, the other is mine"),
+    # Nothing was widened, so nothing is cut.
+    (f"I have a lamp at home and I like it {_URL}", "I have a lamp", "I have a lamp"),
+])
+def test_a_link_at_the_edge_is_left_out(text, quote, kept):
+    assert _widened(text, quote) == kept
+    # Widening what was kept changes nothing: a note is not taken for outdated later.
+    assert _widened(text, kept) == kept

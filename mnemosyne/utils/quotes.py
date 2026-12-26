@@ -253,7 +253,8 @@ def widen_quote(text: str, start: int, end: int) -> Span:
     becomes the whole sentence when the rest of it can change the meaning, when
     it is a question, and when it is not in English, because MARKERS is. The next
     sentences are added for as long as they take something back. Of a sentence that
-    never ends, only the part around the quote is taken.
+    never ends, only the part around the quote is taken. A link at either end that the
+    quote does not hold is left out: it says nothing and can be longer than the rest.
     """
     sentences = split_sentences(text)
     first, last = _own_sentences(sentences, start, end)
@@ -274,7 +275,31 @@ def widen_quote(text: str, start: int, end: int) -> Span:
         is_wide = True
     if not is_wide:
         return start, end
-    return _window(text, start, end, left, sentences[last][1], MESSAGE_CHUNK_CHARS)
+    left, right = _without_links(text, start, end, left, sentences[last][1])
+    return _window(text, start, end, left, right, MESSAGE_CHUNK_CHARS)
+
+
+_LINK = r"(?:https?://|www\.)\S+"
+_LINK_FIRST = re.compile(rf"\s*(?:\({_LINK}\)|<{_LINK}>|{_LINK})\s+")
+_LINK_LAST = re.compile(rf"\s+(?:\({_LINK}\)|<{_LINK}>|{_LINK})[.,;:!?]*\s*$")
+
+
+def _without_links(text: str, start: int, end: int, left: int, right: int) -> Span:
+    """Move the ends of a span inwards past links, as far as the quote in it."""
+    while (link := _LINK_FIRST.match(text, left, start)) is not None:
+        if _closes_nothing(link[0]):
+            break
+        left = link.end()
+    while (link := _LINK_LAST.search(text, end, right)) is not None:
+        if _closes_nothing(link[0]):
+            break
+        right = link.start()
+    return left, right
+
+
+def _closes_nothing(link: str) -> bool:
+    """Whether a link ends with a bracket that opened before it: "(see https://a.b)"."""
+    return link.count(")") > link.count("(")
 
 
 def _word_start(text: str, at: int, limit: int) -> int:
