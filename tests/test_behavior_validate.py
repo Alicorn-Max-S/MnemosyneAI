@@ -114,6 +114,19 @@ def test_a_quote_never_loses_its_not():
     assert found.reaction_quote.startswith("That was not")
 
 
+@pytest.mark.parametrize(("answer", "quote", "stored"), [
+    ("**No.** Use `uv sync` *first*, then run it.", "No. Use uv sync first", "**No.** Use `uv sync` *first"),
+    ("The [old guide](https://example.org/a) says one litre.", "The old guide says one",
+     "The [old guide](https://example.org/a) says one"),
+    ("[Old guides](https://example.org/a) say so.", "Old guides say", "[Old guides](https://example.org/a) say"),
+    ("Take 2*3 of them for the first try.", "Take 23 of them", None),
+    ("**No.** Use pip.", "No. Use uv", None),
+])
+def test_bold_and_code_marks_do_not_hide_the_agents_words(answer, quote, stored):
+    checked = check(seen(behavior_quote=quote), on=shown("Go", answer, USER_3))
+    assert [o.behavior_quote for o in checked.observations] == ([stored] if stored else [])
+
+
 # ── Pasted text ─────────────────────────────────────────────────────
 
 PASTED = "My boss wrote this:\nYour report is far too long and boring.\nBest, Kim\nCan you fix it?"

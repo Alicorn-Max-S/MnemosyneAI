@@ -3,11 +3,17 @@
 import json
 import logging
 
-from mnemosyne.behavior.prompts import CHECK_PROMPT, DISTILL_PROMPT, REVIEW_PROMPT
+from mnemosyne.behavior.prompts import (
+    CHECK_PROMPT,
+    DISTILL_PROMPT,
+    REACTION_CHECK_PROMPT,
+    REVIEW_PROMPT,
+)
 from mnemosyne.config import (
     BEHAVIOR_CHECK_TEMPERATURE,
     BEHAVIOR_CHECKS_PER_REQUEST,
     BEHAVIOR_DISTILL_TEMPERATURE,
+    BEHAVIOR_REACTION_CHECK_TEMPERATURE,
     BEHAVIOR_REVIEW_TEMPERATURE,
     DREAMER_LINK_TEMPERATURE,
     DREAMER_MAX_OUTPUT_TOKENS,
@@ -193,6 +199,21 @@ def build_review_requests(conversations: list[dict]) -> list[dict]:
             REVIEW_PROMPT, BEHAVIOR_REVIEW_TEMPERATURE, reason=False,
         )
         for conversation in conversations
+    ]
+
+
+def build_reaction_check_requests(payloads: list[dict]) -> list[dict]:
+    """Build a request per conversation that asks whether its notes read the user right.
+
+    Reasoning is off: with it the answers were no better, and cost five times as much.
+    """
+    logger.info("Built %d requests to check reactions", len(payloads))
+    return [
+        _build_request(
+            json.dumps(payload, ensure_ascii=False),
+            REACTION_CHECK_PROMPT, BEHAVIOR_REACTION_CHECK_TEMPERATURE, reason=False,
+        )
+        for payload in payloads
     ]
 
 
