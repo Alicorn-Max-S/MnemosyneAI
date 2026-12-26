@@ -1247,6 +1247,8 @@ No statement is stored because a model said so.
 
 In a test with 60 messages and prompts fixed before, all six important things (an allergy, a fear, a budget, a promise, a house rule, an injury) reached the card. Of ten statements made slightly too strong, three passed, such as "is deaf in the left ear" for "my left ear has been useless". That is why the quotes are always shown.
 
+In a later test, 35 limits were hidden among 109 notes, most of them in the middle of something else. Over three runs one of 105 was lost, a promise, and no "body", "fear" or "diet". Before the second look for passed-over limits and the note that names a thing it was six. The second look goes over about two of three notes again and names four to six per run, for less than $0.001 per 100 notes.
+
 The same `find_quote` guards every other place a model cites someone: extraction, relations and behavioral notes. When a quote fails, the Extractor falls back to the whole message. Everything else is dropped.
 
 ### Orchestrator (orchestrator.py)
