@@ -355,3 +355,26 @@ def test_upgrade_without_a_key_then_with_one(make_client, tmp_path, monkeypatch)
         live = _live(client)
         assert {"I moved to Oslo", "I adopted a cat"} <= live
         assert "User lives in Oslo" not in live
+
+
+def test_recall_says_what_was_replaced_and_that_nothing_answers(make_client, monkeypatch):
+    with make_client() as client:
+        old = _remember(client, "My rent is $900")["notes"][0]
+        new = _remember(client, "My rent is $1400")["notes"][0]
+        api = client.app.state.api
+        client.portal.call(api._sqlite.supersede_note, old["id"], new["id"], "My rent is $900")
+        out = client.post("/api/recall", json={"query": "rent $900"}).json()
+        assert [r["note"]["id"] for r in out["results"]] == [new["id"], old["id"]]
+        assert out["results"][1]["replaced_on"] and not out["results"][0]["replaced_on"]
+        assert out["results"][1]["conflict_days"] == out["results"][1]["replaced_parts"] == []
+        assert all(not isinstance(v, (list, str)) for v in out["results"][1]["scores"].values())
+        assert out["not_found"] is False
+
+        retrieve = api._reflective.retrieve
+
+        async def _nothing(*args, **kwargs):
+            found = await retrieve(*args, **kwargs)
+            return found.model_copy(update={"not_found": True, "is_complex": True})
+
+        monkeypatch.setattr(api._reflective, "retrieve", _nothing)
+        assert client.post("/api/recall", json={"query": "rent"}).json()["not_found"] is True

@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import AbstractAsyncContextManager
 from functools import partial
 
@@ -304,6 +304,7 @@ class MemoryAPI:
             router=self._router,
             deriver_client=reflect_client,
             embedder=self._embedder,
+            message_search=self._message_search,
         )
         self._dreamer_backend = dreamer_backend
         self._dreamer = None
@@ -578,8 +579,13 @@ class MemoryAPI:
         """Whether the Dreamer has a provider to run on."""
         return self._dreamer is not None
 
-    async def run_dreamer_cycle(self, peer_id: str) -> CycleResult:
+    async def run_dreamer_cycle(
+        self, peer_id: str, skip: Collection[str] = ()
+    ) -> CycleResult:
         """Run a Dreamer background processing cycle for a peer.
+
+        One cycle takes a limited number of notes. `notes_waiting` tells how many
+        are left. `skip` holds notes to leave out, such as those that just failed.
 
         Raises:
             RuntimeError: If no Dreamer provider had an API key at initialization.
@@ -589,7 +595,7 @@ class MemoryAPI:
                 "Dreamer not available (GEMINI_API_KEY not set, and no API key for "
                 "the configured LLM provider)"
             )
-        return await self._dreamer.run_cycle(peer_id)
+        return await self._dreamer.run_cycle(peer_id, skip)
 
     async def get_entity_graph(self, peer_id: str) -> dict:
         """Return entity graph data for a peer.

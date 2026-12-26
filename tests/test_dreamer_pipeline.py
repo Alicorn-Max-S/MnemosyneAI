@@ -180,8 +180,6 @@ class TestDreamerPipeline:
                     }
                 ]
             },
-            # Contradiction result (empty — no real contradictions)
-            {"contradictions": []},
             # Profile result
             {
                 "profile": {
@@ -192,7 +190,13 @@ class TestDreamerPipeline:
                 }
             },
         ]
-        mock_gemini.get_results = AsyncMock(return_value=gemini_results)
+        # The notes are paired first, in a batch of its own.
+        separate = {"relations": [{"pair": n, "relation": "separate"} for n in range(1, 16)]}
+        batches = []
+        mock_gemini.submit_batch.side_effect = lambda requests, name: batches.append(requests)
+        mock_gemini.get_results = AsyncMock(side_effect=lambda job: (
+            gemini_results if len(batches) == 2 else [separate] * len(batches[0])
+        ))
 
         # Run dreamer cycle
         orch = DreamerOrchestrator(
@@ -201,6 +205,7 @@ class TestDreamerPipeline:
         result = await orch.run_cycle(peer.id)
 
         # Verify dreamer completed
+        assert len(batches) == 2
         assert result.profile_updated is True
 
         # Verify profile stored on peer
@@ -280,11 +285,13 @@ class TestDreamerPipeline:
             store, embedder, zvec, mock_gemini, MagicMock()
         )
 
-        mock_gemini.get_results.return_value = [
-            {"links": []}, {"patterns": []}, {"profile": {}},
+        mock_gemini.get_results.side_effect = [
+            [{"relations": [{"pair": 1, "relation": "same", "quote_a": "golden retriever",
+                             "quote_b": "golden retriever"}]}],
+            [{"links": []}, {"patterns": []}, {"profile": {}}],
         ]
 
-        # First cycle dedup-merges the similar notes and processes batch
+        # The first cycle merges the two notes, because the model says they are the same
         await orch.run_cycle(peer.id)
 
         # Reset mock to track second call

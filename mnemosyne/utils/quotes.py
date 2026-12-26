@@ -149,6 +149,24 @@ def takes_back(sentence: str) -> bool:
     return opens_like_a_correction(sentence) or bool(_KIDDING.search(sentence.lower()))
 
 
+# Words by which people say that something is over, or not as they said before.
+_CHANGED = re.compile(r"""\b(?:
+    left | leaving | quit(?:s|ting)? | resign(?:ed|ing)? | retired | fired | laid\ off | sold
+    | swapped | switch(?:ed|ing)? | traded | replaced | chang(?:e|ed|es|ing) | moved | cancel\w*
+    | postponed | delayed | rescheduled | lost | broke | died | dead | gone | ended | over
+    | finished | used\ to | no\ longer | any\ ?more | stop(?:ped)? | g[ai]ve(?:n)?\ up | dropped
+    | instead | now | nowadays | these\ days | back\ to | not | never | don't | doesn't | isn't
+    | aren't | wasn't | didn't | haven't | hasn't | won't | kidding | joking | jk | sorry
+    | wrong | mistake | correction | meant
+)\b""", re.IGNORECASE | re.VERBOSE)
+
+
+def says_it_changed(text: str) -> bool:
+    """Whether a text says in so many words that something is over or was wrong."""
+    plain = text.translate(STRAIGHT_QUOTES)
+    return opens_like_a_correction(text) or _CHANGED.search(plain) is not None
+
+
 def trim(text: str, start: int, end: int) -> Span:
     """Leave out the whitespace at both ends of a span."""
     while start < end and text[start].isspace():

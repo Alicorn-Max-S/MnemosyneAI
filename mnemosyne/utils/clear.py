@@ -7,7 +7,7 @@ clear version is dropped. The quote is the evidence either way.
 
 import re
 
-from mnemosyne.utils.quotes import MARKERS, after_retraction
+from mnemosyne.utils.quotes import MARKERS, after_retraction, find_quote
 from mnemosyne.utils.text import STRAIGHT_QUOTES
 
 _WORD = re.compile(r"[\w$€£%]+(?:['.,:/-][\w%]+)*")
@@ -64,9 +64,23 @@ def _base(word: str) -> str:
     return word
 
 
-def _numbers(text: str) -> set[str]:
+def numbers(text: str) -> set[str]:
     """Return the numbers of a text, in digits and in words."""
     return {w for w in _words(text) if w in _NUMBERS or any(c.isdigit() for c in w)}
+
+
+def is_covered(text: str, parts: list[str]) -> bool:
+    """Whether some quotes from a text leave nothing of it that means anything.
+
+    "and we" is left of "I live in Berlin and we love it" without its two facts,
+    and says nothing.
+    """
+    spans = [span for part in parts if (span := find_quote(text, part))]
+    left = "".join(
+        " " if any(start <= i < end for start, end in spans) else char
+        for i, char in enumerate(text)
+    )
+    return bool(spans) and not _words(left) - _GRAMMAR - _POINTERS - _TURNS - {"now", "but"}
 
 
 def _markers(text: str) -> tuple[int, set[str]]:
@@ -196,10 +210,10 @@ def clear_problem(
     if {w for w in _words(clear) if not {_base(w), _base(w.removesuffix("'s"))} & known}:
         return "a new word"
 
-    kept = _numbers(settled)
-    if not kept <= _numbers(clear):
+    kept = numbers(settled)
+    if not kept <= numbers(clear):
         return "a number is missing"
-    if (_numbers(quote) - kept) & _numbers(clear):
+    if (numbers(quote) - kept) & numbers(clear):
         return "a number that was taken back"
 
     negated, changed = _markers(clear)

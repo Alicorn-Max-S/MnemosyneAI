@@ -9,7 +9,7 @@ from mnemosyne.config import (
     ROUTER_COMPLEX,
     ROUTER_SIMPLE,
 )
-from mnemosyne.models import Note, ReflectiveResult, RetrievalResult
+from mnemosyne.models import MessageResult, Note, ReflectiveResult, RetrievalResult
 from mnemosyne.refinement.reflective import ReflectiveRetriever
 
 _TS = "2026-01-01T00:00:00.000Z"
@@ -48,6 +48,11 @@ class _StubRetriever:
         self.queries.append(query)
         index = min(len(self.queries) - 1, len(self._batches) - 1)
         return self._batches[index][:limit]
+
+    async def arrange(
+        self, results: list[RetrievalResult], limit: int | None = None
+    ) -> list[RetrievalResult]:
+        return results[:limit]
 
     @property
     def call_count(self) -> int:
@@ -529,3 +534,80 @@ class TestFailureHandling:
         assert result.results == []
         assert result.is_complex is True
         assert result.evidence == {}
+
+
+# ── Nothing answers it ──────────────────────────────────────────────
+
+
+def _not_found(evidence: dict | None = None, refined: str | None = "other words") -> dict:
+    """A reflect payload saying that nothing answers the question."""
+    return {"evidence": evidence or {}, "gaps": [], "action": "not_found", "refined_query": refined}
+
+
+class TestNotFound:
+    async def test_takes_two_searches(self):
+        batches = [[_result("n1", "a")], [_result("n2", "b")]]
+        reflective, retriever, _, client = _build(batches, payloads=[_not_found(), _not_found()])
+        result = await reflective.retrieve("q", "p")
+        assert result.not_found and result.iterations == 2
+        assert retriever.queries == ["q", "other words"]
+        assert {r.note.id for r in result.results} == {"n1", "n2"}  # still listed
+
+    async def test_the_second_search_can_find_the_answer(self):
+        batches = [[_result("n1", "a")], [_result("n2", "b")]]
+        reflective, *_ = _build(batches, payloads=[_not_found(), _ANSWER_NOW])
+        assert not (await reflective.retrieve("q", "p")).not_found
+
+    async def test_not_when_the_reply_names_an_answer(self):
+        reflective, *_ = _build(
+            [[_result("n1", "a")]], payloads=[_not_found({"n1": "a fact"})]
+        )
+        result = await reflective.retrieve("q", "p")
+        assert not result.not_found and result.iterations == 1
+
+    async def test_an_invented_id_is_no_answer(self):
+        payload = _not_found({"made-up": "a fact"})
+        reflective, *_ = _build([[_result("n1", "a")]], payloads=[payload, payload])
+        assert (await reflective.retrieve("q", "p")).not_found
+
+    async def test_not_when_the_searches_found_nothing_at_all(self):
+        reflective, *_ = _build([[]], payloads=[_not_found(refined=None)] * 3)
+        assert not (await reflective.retrieve("q", "p")).not_found
+
+    async def test_not_for_a_simple_question_or_after_a_failure(self):
+        reflective, *_ = _build([[_result("n1", "a")]], verdict=ROUTER_SIMPLE)
+        assert not (await reflective.retrieve("q", "p")).not_found
+        reflective, *_ = _build([[_result("n1", "a")]], payloads=[_not_found(), RuntimeError()])
+        assert not (await reflective.retrieve("q", "p")).not_found
+
+    async def test_the_last_round_is_told_that_it_is(self):
+        reflective, _, _, client = _build(
+            [[_result("n1", "a")]], payloads=[_retrieve_more("x"), _retrieve_more("y")]
+        )
+        await reflective.retrieve("q", "p")
+        prompts = [c["messages"][1]["content"] for c in client.calls]
+        assert ["No search is left" in p for p in prompts] == [False, False, True]
+        assert "- q\n- x\n- y" in prompts[2]
+
+
+class TestMessages:
+    async def test_messages_are_a_list_of_their_own_with_the_cited_ones_first(self):
+        reflective, _, _, client = _build(
+            [[_result("n1", "a")]],
+            payloads=[_retrieve_more("x"), {**_ANSWER_NOW, "evidence": {"m5": "it"}}],
+        )
+
+        class _Search:
+            """Finds three more messages each time."""
+
+            async def search(self, query, peer_id, limit, exclude):
+                assert [n.id for n in exclude] == ["n1"]
+                return [MessageResult(message_id=f"m{i}", created_at="2026-01-01T00:00:00Z",
+                                      trust="user", excerpt=f"text {i}", score=1)
+                        for i in range(limit)]
+
+        reflective._messages = _Search()
+        result = await reflective.retrieve("q", "p")
+        assert [m.message_id for m in result.messages] == ["m5", "m0", "m1"]
+        prompt = client.calls[1]["messages"][1]["content"]
+        assert 'Messages:\n- m0: 2026-01-01, message: "text 0"' in prompt and "- m5: " in prompt

@@ -18,6 +18,7 @@ from mnemosyne.config import (
     TASK_INDEX_NOTES,
     TRUST_AGENT,
     TRUST_USER,
+    UNEXPANDED_LINK_TYPES,
 )
 from mnemosyne.db.migrations import (
     delete_old_backups,
@@ -34,10 +35,12 @@ from mnemosyne.models import (
     Note,
     Peer,
     PeerProfile,
+    Replacement,
     Session,
     TaskItem,
 )
 from mnemosyne.utils.ids import generate_id
+from mnemosyne.utils.order import Place
 from mnemosyne.utils.timestamps import to_timestamp
 
 logger = logging.getLogger(__name__)
@@ -607,6 +610,19 @@ class SQLiteStore:
         rows = await cursor.fetchall()
         return [Message.from_row(dict(r)) for r in rows]
 
+    async def get_messages_before(
+        self, message: Message, limit: int, role: str | None = None
+    ) -> list[Message]:
+        """Get what was said just before a message in its session, latest first."""
+        cursor = await self._db.execute(
+            """SELECT * FROM messages
+               WHERE session_id = ? AND (? IS NULL OR role = ?)
+                 AND rowid < (SELECT rowid FROM messages WHERE id = ?)
+               ORDER BY rowid DESC LIMIT ?""",
+            (message.session_id, role, role, message.id, limit),
+        )
+        return [Message.from_row(dict(r)) for r in await cursor.fetchall()]
+
     async def get_next_user_messages(self, message: Message, limit: int) -> list[Message]:
         """Get what the user said next in the same session, oldest first."""
         cursor = await self._db.execute(
@@ -792,11 +808,20 @@ class SQLiteStore:
         """Delete a note with its links, ColBERT tokens and entity mentions.
 
         Inferences drawn from it are retired. Copies that were merged into it
-        return to dedup and the Dreamer, which knew only this one. Its vector is
-        removed by MemoryAPI.delete_note().
+        return to dedup and the Dreamer, which knew only this one. What it had
+        replaced returns to the Dreamer too, because it counts again. Its vector
+        is removed by MemoryAPI.delete_note().
         """
         async with self.transaction():
             await self.retire_dependents([note_id])  # follows links, so it goes first
+            await self._db.execute(
+                """UPDATE notes SET dreamed_at = NULL WHERE id IN (
+                       SELECT COALESCE(old.canonical_note_id, old.id)
+                       FROM links JOIN notes AS old ON old.id = target_note_id
+                       WHERE link_type = 'supersedes' AND source_note_id = ?
+                   )""",
+                (note_id,),
+            )
             await self._db.execute(
                 "DELETE FROM links WHERE source_note_id = ? OR target_note_id = ?",
                 (note_id, note_id),
@@ -1001,7 +1026,8 @@ class SQLiteStore:
         """Get live notes linked to the given seed IDs, excluding the seeds themselves.
 
         Traverses the link graph up to `depth` hops, returning at most
-        `max_per_seed` neighbors per seed note. Results are deduplicated.
+        `max_per_seed` neighbors per seed note. Results are deduplicated. Links of
+        UNEXPANDED_LINK_TYPES are not followed.
         """
         if not note_ids:
             return []
@@ -1009,6 +1035,7 @@ class SQLiteStore:
         seen_ids = set(note_ids)
         frontier = list(note_ids)
         all_neighbor_ids: set[str] = set()
+        skipped = ", ".join("?" for _ in UNEXPANDED_LINK_TYPES)
 
         for _ in range(depth):
             if not frontier:
@@ -1020,11 +1047,12 @@ class SQLiteStore:
                     FROM links
                     JOIN notes AS source ON source.id = source_note_id
                     JOIN notes AS target ON target.id = target_note_id
-                    WHERE (source_note_id IN ({placeholders})
-                           AND target.is_invalidated = 0)
-                       OR (target_note_id IN ({placeholders})
-                           AND source.is_invalidated = 0)""",
-                frontier + frontier,
+                    WHERE link_type NOT IN ({skipped})
+                      AND ((source_note_id IN ({placeholders})
+                            AND target.is_invalidated = 0)
+                        OR (target_note_id IN ({placeholders})
+                            AND source.is_invalidated = 0))""",
+                UNEXPANDED_LINK_TYPES + frontier + frontier,
             )
             rows = await cursor.fetchall()
 
@@ -1594,8 +1622,26 @@ class SQLiteStore:
                    WHERE id = ?""",
                 [(invalidated_by, now, nid) for nid in note_ids],
             )
+            if invalidated_by is not None:
+                await self._take_over_links(note_ids, invalidated_by)
             await self.retire_dependents(note_ids)
         return await self.get_note(note_id)
+
+    async def _take_over_links(self, note_ids: list[str], new_id: str) -> None:
+        """Let a correction replace whatever the corrected notes had replaced.
+
+        Not the other way round: a correction is newer than anything that may
+        have replaced the note it corrects.
+        """
+        placeholders = ", ".join("?" for _ in note_ids)
+        cursor = await self._db.execute(
+            f"""SELECT target_note_id, metadata FROM links
+                WHERE link_type = 'supersedes' AND source_note_id IN ({placeholders})""",
+            note_ids,
+        )
+        for row in await cursor.fetchall():
+            old_quote = json.loads(row["metadata"]).get("old_quote")
+            await self.supersede_note(row["target_note_id"], new_id, old_quote)
 
     async def replace_rewritten(self, note_ids: list[str]) -> None:
         """Invalidate notes in a model's wording once the exact words are saved.
@@ -1634,6 +1680,230 @@ class SQLiteStore:
             )
             await self.retire_dependents(note_ids)
 
+    # ── Notes that replace or contradict each other ──────────────
+
+    async def get_groups(self, note_ids: list[str]) -> dict[str, list[Note]]:
+        """Return each note's live group: itself, what it was merged with, all copies.
+
+        A group says one thing, and it is as new as its latest copy.
+        """
+        if not note_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in note_ids)
+        cursor = await self._db.execute(
+            f"""WITH root(id) AS (
+                    SELECT COALESCE(canonical_note_id, id) FROM notes
+                    WHERE id IN ({placeholders})
+                )
+                SELECT * FROM notes
+                WHERE id IN (SELECT id FROM root)
+                   OR canonical_note_id IN (SELECT id FROM root)
+                ORDER BY created_at, id""",
+            note_ids,
+        )
+        members: dict[str, list[Note]] = {}
+        root_of: dict[str, str] = {}
+        for row in await cursor.fetchall():
+            note = Note.from_row(dict(row))
+            root_of[note.id] = note.canonical_note_id or note.id
+            if not note.is_invalidated:
+                members.setdefault(root_of[note.id], []).append(note)
+        return {i: members.get(root_of[i], []) for i in note_ids if i in root_of}
+
+    async def get_places(self, notes: list[Note]) -> dict[str, Place]:
+        """Return where in time each note was said. See said_before()."""
+        message_ids = list({n.source_message_id for n in notes if n.source_message_id})
+        placeholders = ", ".join("?" for _ in message_ids)
+        cursor = await self._db.execute(
+            f"SELECT id, rowid AS number FROM messages WHERE id IN ({placeholders})",
+            message_ids,
+        )
+        numbers = {row["id"]: row["number"] for row in await cursor.fetchall()}
+        return {
+            n.id: Place(
+                n.created_at, n.session_id, numbers.get(n.source_message_id, 0),
+                n.source_start or 0, n.id,
+            )
+            for n in notes
+        }
+
+    async def supersede_note(
+        self, old_id: str, new_id: str, old_quote: str | None = None,
+        new_quote: str | None = None,
+    ) -> bool:
+        """Record that a note, or the part of it in `old_quote`, no longer holds.
+
+        Nothing is deleted. Retires the inferences drawn from the old note and its
+        copies. Returns False, and changes nothing, if the new one was itself
+        replaced by the old, however indirectly.
+        """
+        async with self.transaction():
+            groups = await self.get_groups([old_id, new_id])
+            old_group = {n.id for n in groups.get(old_id, [])} | {old_id}
+            new_group = {n.id for n in groups.get(new_id, [])} | {new_id}
+            reached: set[str] = set()
+            found = old_group
+            while found:
+                if found & new_group:
+                    logger.warning("Not letting %s replace %s: it is a circle", new_id, old_id)
+                    return False
+                reached |= found
+                placeholders = ", ".join("?" for _ in found)
+                cursor = await self._db.execute(
+                    f"""SELECT target_note_id FROM links
+                        WHERE link_type = 'supersedes' AND source_note_id IN ({placeholders})""",
+                    list(found),
+                )
+                targets = [row["target_note_id"] for row in await cursor.fetchall()]
+                further = await self.get_groups(targets)
+                found = {n.id for group in further.values() for n in group} - reached
+            await self._db.execute(
+                """INSERT OR IGNORE INTO links
+                   (id, source_note_id, target_note_id, link_type, strength, metadata)
+                   VALUES (?, ?, ?, 'supersedes', 1.0, ?)""",
+                (generate_id(), new_id, old_id,
+                 json.dumps({"old_quote": old_quote, "new_quote": new_quote})),
+            )
+            await self.retire_dependents(list(old_group))
+        return True
+
+    async def get_replacements(self, note_ids: list[str]) -> dict[str, Replacement]:
+        """Return what replaced each of these notes, for those that were replaced.
+
+        Being replaced is a property of the whole group: a merged copy is as
+        outdated as the note it was merged into.
+        """
+        found: dict[str, Replacement] = {}
+        roots: dict[str, str] = {}
+        by_root: dict[str, Replacement] = {}
+        latest: dict[str, Note] = {}
+        wanted = list(dict.fromkeys(note_ids))
+        # Upwards from each note to what replaced it, until nothing did.
+        while wanted:
+            for note_id, group in (await self.get_groups(wanted)).items():
+                if group:
+                    roots[note_id] = group[0].canonical_note_id or group[0].id
+                    places = await self.get_places(group)
+                    latest[roots[note_id]] = max(group, key=lambda n: places[n.id].sort_key)
+            open_roots = [r for r in {roots[i] for i in wanted if i in roots} if r not in by_root]
+            placeholders = ", ".join("?" for _ in open_roots)
+            cursor = await self._db.execute(
+                f"""SELECT COALESCE(old.canonical_note_id, old.id) AS root,
+                           old.content, links.metadata, links.source_note_id
+                    FROM links
+                    JOIN notes AS old ON old.id = links.target_note_id
+                    JOIN notes AS new ON new.id = links.source_note_id
+                    WHERE links.link_type = 'supersedes' AND new.is_invalidated = 0
+                      AND COALESCE(old.canonical_note_id, old.id) IN ({placeholders})
+                    ORDER BY new.created_at, new.id""",
+                open_roots,
+            )
+            rows = await cursor.fetchall()
+            sources = await self.get_notes_by_ids(list({r["source_note_id"] for r in rows}))
+            for row in rows:
+                by_root.setdefault(row["root"], Replacement()).add(
+                    row["content"], json.loads(row["metadata"]).get("old_quote"),
+                    sources[row["source_note_id"]],
+                )
+            wanted = [i for i in sources if i not in roots]
+
+        def _newest(note: Note) -> Note:
+            """Follow a replacement to the last one, as long as all of it was replaced."""
+            passed: set[str] = set()
+            while (
+                (root := roots.get(note.id)) is not None and root not in passed
+                and root in by_root and by_root[root].is_whole
+            ):
+                passed.add(root)
+                note = by_root[root].parts[-1].note
+            return latest.get(roots.get(note.id, ""), note)
+
+        for replacement in by_root.values():
+            newest = {n.id: n for n in (_newest(part.note) for part in replacement.parts)}
+            replacement.newest = sorted(
+                newest.values(), key=lambda n: (n.created_at, n.id), reverse=True
+            )
+        for note_id in note_ids:
+            if roots.get(note_id) in by_root:
+                found[note_id] = by_root[roots[note_id]]
+        return found
+
+    async def get_superseded_notes(self, peer_id: str) -> list[Note]:
+        """Return a peer's live notes that a later one replaced, in whole or in part."""
+        cursor = await self._db.execute(
+            """SELECT * FROM notes
+               WHERE peer_id = ? AND is_invalidated = 0
+                 AND COALESCE(canonical_note_id, id) IN (
+                     SELECT COALESCE(old.canonical_note_id, old.id)
+                     FROM links
+                     JOIN notes AS old ON old.id = links.target_note_id
+                     JOIN notes AS new ON new.id = links.source_note_id
+                     WHERE links.link_type = 'supersedes' AND new.is_invalidated = 0
+                 )""",
+            (peer_id,),
+        )
+        return [Note.from_row(dict(r)) for r in await cursor.fetchall()]
+
+    async def get_conflicts(self, note_ids: list[str]) -> list[tuple[str, str]]:
+        """Return the pairs among these notes that contradict each other, both ways round.
+
+        Only links that carry checked quotes count: before there were any, a model
+        created such links on its word alone.
+        """
+        groups = await self.get_groups(note_ids)
+        roots = {i: g[0].canonical_note_id or g[0].id for i, g in groups.items() if g}
+        placeholders = ", ".join("?" for _ in roots)
+        cursor = await self._db.execute(
+            f"""SELECT COALESCE(a.canonical_note_id, a.id) AS a,
+                       COALESCE(b.canonical_note_id, b.id) AS b
+                FROM links
+                JOIN notes AS a ON a.id = links.source_note_id
+                JOIN notes AS b ON b.id = links.target_note_id
+                WHERE links.link_type = 'contradicts'
+                  AND json_extract(links.metadata, '$.old_quote') IS NOT NULL
+                  AND a.is_invalidated = 0 AND b.is_invalidated = 0
+                  AND COALESCE(a.canonical_note_id, a.id) IN ({placeholders})
+                  AND COALESCE(b.canonical_note_id, b.id) IN ({placeholders})""",
+            [*roots.values(), *roots.values()],
+        )
+        linked = {frozenset((row["a"], row["b"])) for row in await cursor.fetchall()}
+        if not linked:
+            return []
+        replaced = await self.get_replacements(note_ids)
+        open_ids = [i for i in roots if i not in replaced or not replaced[i].is_whole]
+        return [
+            (a, b) for a in open_ids for b in open_ids
+            if frozenset((roots[a], roots[b])) in linked
+        ]
+
+    async def get_related_pairs(self, note_ids: list[str]) -> set[frozenset[str]]:
+        """Return the pairs of canonical notes that have been compared and related."""
+        placeholders = ", ".join("?" for _ in note_ids)
+        cursor = await self._db.execute(
+            f"""SELECT COALESCE(a.canonical_note_id, a.id) AS a,
+                       COALESCE(b.canonical_note_id, b.id) AS b
+                FROM links
+                JOIN notes AS a ON a.id = links.source_note_id
+                JOIN notes AS b ON b.id = links.target_note_id
+                WHERE (links.link_type = 'supersedes' OR (
+                          links.link_type = 'contradicts'
+                          AND json_extract(links.metadata, '$.old_quote') IS NOT NULL))
+                  AND COALESCE(a.canonical_note_id, a.id) IN ({placeholders})
+                  AND COALESCE(b.canonical_note_id, b.id) IN ({placeholders})""",
+            [*note_ids, *note_ids],
+        )
+        return {frozenset((row["a"], row["b"])) for row in await cursor.fetchall()}
+
+    async def count_waiting_notes(self, peer_id: str) -> int:
+        """Count the live notes that dedup or the Dreamer has yet to process."""
+        cursor = await self._db.execute(
+            """SELECT COUNT(*) FROM notes
+               WHERE peer_id = ? AND is_invalidated = 0 AND note_type != 'inference'
+                 AND canonical_note_id IS NULL AND (is_buffered = 1 OR dreamed_at IS NULL)""",
+            (peer_id,),
+        )
+        return (await cursor.fetchone())[0]
+
     async def get_corrected_notes(self, peer_id: str) -> list[Note]:
         """Return a peer's invalidated notes that another note replaced."""
         cursor = await self._db.execute(
@@ -1647,7 +1917,8 @@ class SQLiteStore:
         """Invalidate the inferences that rest on any of the given notes.
 
         The other notes they rested on go back to the Dreamer, which can then
-        conclude again from what is left. Returns the retired inferences.
+        conclude again from what is left. So does a note of which a part still
+        holds. Returns the retired inferences.
 
         Only inferences are followed: the Dreamer may also put a `derived_from`
         link between two things the user said, and those stand on their own.
@@ -1672,17 +1943,22 @@ class SQLiteStore:
 
             if retired:
                 sources = ", ".join("?" for _ in retired)
-                excluded = ", ".join("?" for _ in note_ids)
                 # The Dreamer sees a merged note only through its canonical one.
-                await self._db.execute(
-                    f"""UPDATE notes SET dreamed_at = NULL
-                        WHERE is_invalidated = 0 AND id NOT IN ({excluded}) AND id IN (
+                cursor = await self._db.execute(
+                    f"""SELECT id FROM notes
+                        WHERE is_invalidated = 0 AND id IN (
                             SELECT COALESCE(notes.canonical_note_id, notes.id)
                             FROM links JOIN notes ON notes.id = links.target_note_id
                             WHERE links.link_type = 'derived_from'
                               AND links.source_note_id IN ({sources})
                         )""",
-                    [*note_ids, *retired],
+                    retired,
+                )
+                evidence = [row["id"] for row in await cursor.fetchall()]
+                replaced = await self.get_replacements(evidence)
+                await self._db.executemany(
+                    "UPDATE notes SET dreamed_at = NULL WHERE id = ?",
+                    [(i,) for i in evidence if i not in replaced or not replaced[i].is_whole],
                 )
                 logger.info("Retired %d inferences with their evidence", len(retired))
         return retired

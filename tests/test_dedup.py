@@ -177,3 +177,18 @@ class TestDedupProcessor:
         assert result.notes_processed == 3
         assert result.clusters_found == 0
         assert result.notes_merged == 0
+
+    @pytest.mark.parametrize("fields", [
+        {"context_quote": "Lisbon in March, or Kyoto in April?"},
+        {"event_quote": "Monday", "event_start": "2026-12-28"},
+        {"clear_text": "I'd like Kyoto"},
+    ])
+    async def test_the_same_words_with_another_meaning_are_no_repeat(self, store, fields):
+        peer = await store.create_peer("me")
+        same = {"context_quote": "Tea or coffee?"} if "context_quote" in fields else {}
+        await store.create_notes(peer.id, [
+            NewNote(content="the second one", **same),
+            NewNote(content="the second one", **fields),
+            NewNote(content="The second one.", **fields),
+        ])
+        assert (await DedupProcessor(store).run(peer.id)).notes_merged == 1

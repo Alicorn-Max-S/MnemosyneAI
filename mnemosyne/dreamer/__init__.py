@@ -12,10 +12,10 @@ from mnemosyne.dreamer.gemini_client import (
 from mnemosyne.dreamer.orchestrator import CycleResult, DreamerOrchestrator
 from mnemosyne.dreamer.processor import DreamerProcessor
 from mnemosyne.dreamer.task_builder import (
-    build_contradiction_requests,
     build_link_requests,
     build_pattern_requests,
     build_profile_request,
+    build_relation_requests,
 )
 
 __all__ = [
@@ -29,10 +29,10 @@ __all__ = [
     "GeminiClient",
     "GeminiError",
     "GeminiTimeoutError",
-    "build_contradiction_requests",
     "build_link_requests",
     "build_pattern_requests",
     "build_profile_request",
+    "build_relation_requests",
     "create_dreamer",
     "create_dreamer_backend",
 ]

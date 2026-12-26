@@ -27,6 +27,7 @@ from mnemosyne.config import (
     TINKER_MAX_CONCURRENCY,
     TINKER_MODEL,
     TINKER_REASONING_EFFORT,
+    TINKER_REASONING_SUBSTITUTES,
 )
 
 
@@ -91,6 +92,22 @@ PROVIDERS: dict[str, LLMProvider] = {
         extra_body={"reasoning_effort": TINKER_REASONING_EFFORT},
     ),
 }
+
+
+def usable_effort(name: str, model: str, effort: str) -> str:
+    """Return a reasoning level the model has. Tinker answers 400 to any other."""
+    if name == PROVIDER_TINKER:
+        for prefix, substitutes in TINKER_REASONING_SUBSTITUTES.items():
+            if model.startswith(prefix):
+                return substitutes.get(effort, effort)
+    return effort
+
+
+def least_effort(name: str | None, model: str) -> str | None:
+    """Return the level for as little reasoning as possible, None if there is no telling."""
+    if name not in (PROVIDER_INWORLD, PROVIDER_TINKER):
+        return None
+    return usable_effort(name, model, "none")
 
 
 def get_provider(

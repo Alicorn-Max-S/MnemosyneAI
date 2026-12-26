@@ -1,6 +1,7 @@
 """Reading note vectors: the stored ones of known notes, and the nearest notes."""
 
 import asyncio
+from collections.abc import Callable
 
 from mnemosyne.config import WHEN_VECTOR_SUFFIX
 from mnemosyne.db.sqlite_store import SQLiteStore
@@ -39,12 +40,15 @@ async def search_live_notes(
     peer_id: str,
     limit: int,
     text_only: bool = False,
+    keep: Callable[[Note], bool] = lambda note: True,
+    min_score: float = -1.0,
 ) -> list[tuple[Note, float]]:
     """Return the peer's nearest notes that are not invalidated, best first.
 
     A note counts with the better of its two vectors. With `text_only` just its
     text counts, which is how notes are compared with each other: two unrelated
-    notes that matter in the same situation have lines that look alike.
+    notes that matter in the same situation have lines that look alike. `keep`
+    rules out further notes, and none below `min_score` is returned.
 
     Zvec knows neither peers nor corrections, so notes that cannot be shown take
     places in its answer. It is asked for more until `limit` are left or it has
@@ -65,7 +69,11 @@ async def search_live_notes(
             if (note := notes.get(note_id)) is not None
             and note.peer_id == peer_id
             and not note.is_invalidated
+            and score >= min_score
+            and keep(note)
         ][:limit]
+        if hits and hits[-1]["score"] < min_score:
+            return found
         if len(found) == limit or len(hits) < top_k or len(hits) <= seen:
             return found
         seen, top_k = len(hits), top_k * 4

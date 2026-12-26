@@ -94,11 +94,16 @@ nav button[aria-current=page] { color: var(--accent); border-top-color: var(--ac
       <button class="main">Recall</button>
     </form>
     <div class="msg" role="status"></div>
-    <div class="list"></div>
-    <div id="from-messages" hidden>
-      <h2>From your messages</h2>
-      <div class="meta">Your own words, exactly as you wrote them.</div>
-      <div id="message-list"></div>
+    <details id="closest" hidden>
+      <summary>Show the closest memories. They don't answer it.</summary>
+    </details>
+    <div id="found">
+      <div class="list"></div>
+      <div id="from-messages" hidden>
+        <h2>From your messages</h2>
+        <div class="meta">Your own words, exactly as you wrote them.</div>
+        <div id="message-list"></div>
+      </div>
     </div>
   </section>
 
@@ -120,7 +125,7 @@ nav button[aria-current=page] { color: var(--accent); border-top-color: var(--ac
     <div id="jobs"></div>
     <h2>Daily tidy-up</h2>
     <div class="note">
-      <p>Merges duplicates, links related memories, spots contradictions and updates your profile.</p>
+      <p>Merges duplicates, marks what a newer memory replaced, links related memories, spots contradictions and updates your profile.</p>
       <label class="check"><input type="checkbox" id="nightly"> Run once a day</label>
       <div class="row"><button id="dream">Run it now</button></div>
       <div class="meta" id="dream-status" role="status"></div>
@@ -210,7 +215,11 @@ function noteCard(note, hit) {
     if (hit.about_pasted) around.push("About text you pasted: “" + hit.about_pasted + "”");
     if (hit.passage) around.push("In full: “" + hit.passage + "”");
     if (hit.passage_corrected_on) around.push("Part of that was corrected on " + hit.passage_corrected_on + ".");
+    if (hit.passage_replaced_on) around.push("Part of that was replaced on " + hit.passage_replaced_on + ".");
     if (hit.event) around.push("When: " + hit.event);
+    if (hit.replaced_on) around.push("Replaced on " + hit.replaced_on + " by the newer memory above.");
+    for (const part of hit.replaced_parts) around.push("“" + part.quote + "” was replaced on " + part.on + " by the newer memory above.");
+    for (const day of hit.conflict_days) around.push("Conflicts with a memory from " + day + ".");
   }
   const card = el("article", { className: "note" + (note.is_invalidated ? " old" : "") },
     el("p", { textContent: note.clear_text || note.content }),
@@ -274,12 +283,12 @@ function messageCards(m, label) {
   if (label) bits.unshift(label);
   if (m.trust === "external") bits.push("pasted text");
   if (m.is_excerpt) bits.push("part of a longer message");
-  if (m.replaced_by.length) bits.push("corrected on " + day(m.replaced_by[0].created_at));
+  if (m.change) bits.push((m.is_partly_changed ? "part of it was " : "") + m.change + " on " + m.changed_on);
   const card = (text, meta) => el("article", { className: "note" },
     el("p", { textContent: text }), el("div", { className: "meta", textContent: meta }));
   return [
     ...(m.followed_by ? messageCards(m.followed_by, "You said afterwards") : []),
-    ...m.replaced_by.map(n => card(n.content, "Your correction · " + day(n.created_at))),
+    ...m.replaced_by.map(n => card(n.clear_text || n.content, (n.correction_of ? "Your correction · " : "You said later · ") + day(n.created_at))),
     card(m.excerpt, bits.join(" · ")),
   ];
 }
@@ -361,17 +370,26 @@ onSubmit("recall", async () => {
   if (!query) return;
   $("#query").blur();
   $("#recall .list").replaceChildren();
-  $("#from-messages").hidden = true;
+  $("#from-messages").hidden = $("#closest").hidden = true;
+  $("#recall").append($("#found"));
   say("recall", "Searching…");
   const out = await call("/recall", { query });
   const n = out.results.length;
-  const how = out.is_complex ? `complex question, ${out.iterations} ${out.iterations === 1 ? "pass" : "passes"}` : "simple question";
-  say("recall", n ? `${n} ${n === 1 ? "memory" : "memories"} in ${(out.latency_ms / 1000).toFixed(1)} s (${how})`
+  const seconds = (out.latency_ms / 1000).toFixed(1) + " s", memories = n === 1 ? "memory" : "memories";
+  // No model reads the results of a simple question, so nobody knows if they answer it.
+  say("recall", out.not_found ? "Nothing in your memory answers this."
+    : n && !out.is_complex ? `The ${n === 1 ? "" : n + " "}${memories} closest to your question, in ${seconds}. ${n === 1 ? "It" : "They"} may not answer it.`
+    : n ? `${n} ${memories} in ${seconds} (${out.iterations} ${out.iterations === 1 ? "search" : "searches"})`
     : out.messages.length ? "No memories found, but your messages mention it."
     : "Nothing found. Save a few memories first, then ask about them.");
   $("#recall .list").replaceChildren(...out.results.map(r => noteCard(r.note, { ...r, query })));
   $("#message-list").replaceChildren(...out.messages.flatMap(m => messageCards(m)));
   $("#from-messages").hidden = !out.messages.length;
+  if (out.not_found) {
+    $("#closest").append($("#found"));
+    $("#closest").open = false;
+    $("#closest").hidden = false;
+  }
 });
 
 async function loadNotes() {
@@ -467,10 +485,17 @@ function dreamText({ running, last }) {
   if (!last) return "It hasn't run yet.";
   const when = new Date(last.finished_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
   if (last.error) return `${when}: failed. ${last.error}`;
+  const left = last.notes_waiting || 0;
+  if (last.stopped) {
+    const name = PROVIDERS[last.stopped_provider]?.name || "The model provider";
+    const why = PAUSE_REASONS[last.stopped_status]?.(name) || "The model calls failed.";
+    return `${when}: stopped early. ${why} ${left} ${left === 1 ? "memory still waits" : "memories still wait"}, and the next run goes on from there.`;
+  }
   if (last.requests_sent && last.requests_failed === last.requests_sent) return `${when}: every model call failed. The next run tries again.`;
   if (!last.requests_sent && !last.notes_deduped) return `${when}: nothing new to tidy.`;
   const failed = last.requests_failed ? ` ${last.requests_failed} of ${last.requests_sent} model calls failed.` : "";
-  return `${when}: duplicates merged ${last.notes_deduped}, links ${last.links_created}, patterns ${last.patterns_found}, contradictions ${last.contradictions_found}.${failed}`;
+  const waits = left ? ` ${left} ${left === 1 ? "memory waits" : "memories wait"} for the next run.` : "";
+  return `${when}: duplicates merged ${last.notes_deduped}, replaced by newer ones ${last.superseded || 0}, links ${last.links_created}, patterns ${last.patterns_found}, contradictions ${last.contradictions_found}.${failed}${waits}`;
 }
 
 function drawDream(dream) {

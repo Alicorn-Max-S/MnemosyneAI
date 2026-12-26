@@ -23,6 +23,7 @@ from mnemosyne.refinement.antisycophancy import (
 from mnemosyne.retrieval.fusion import mmr_dedup, prefer_newer, rrf_fuse
 from mnemosyne.retrieval.keywords import build_fts_query
 from mnemosyne.retrieval.render import add_sources
+from mnemosyne.retrieval.replacements import arrange
 from mnemosyne.retrieval.scorer import (
     compute_agent_topic_penalty,
     compute_composite_score,
@@ -107,6 +108,12 @@ class Retriever:
             return {}
         # The reranker reports notes it could not score as 0.0.
         return {nid: score for nid, score in reranked if score > 0.0}
+
+    async def arrange(
+        self, results: list[RetrievalResult], limit: int | None = None
+    ) -> list[RetrievalResult]:
+        """Place replaced notes after what replaced them, and mark conflicts."""
+        return await arrange(self._db, results, limit)
 
     async def retrieve(
         self,
@@ -347,13 +354,19 @@ class Retriever:
             except Exception:
                 logger.warning("Epsilon exploration failed, skipping it")
 
-        # 14. Date them, and read the words around each quote.
+        # 14. What holds now goes before what it replaced.
+        try:
+            results = await self.arrange(results, limit)
+        except Exception:
+            logger.warning("Finding replacements failed, returning the results without them")
+
+        # 15. Date them, and read the words around each quote.
         try:
             results = await add_sources(self._db, results)
         except Exception:
             logger.warning("Reading passages failed, returning the notes without them")
 
-        # 15. Record access
+        # 16. Record access
         returned_ids = [r.note.id for r in results]
         if returned_ids:
             await self._db.record_access(returned_ids)

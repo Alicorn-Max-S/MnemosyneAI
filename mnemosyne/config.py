@@ -30,7 +30,14 @@ TRUST_USER = "user"                   # typed by the user
 TRUST_AGENT = "agent"                 # written by an agent on their behalf
 TRUST_EXTERNAL = "external"           # documents, web pages, pasted text
 
-LINK_TYPES = ["semantic", "causal", "temporal", "contradicts", "supports", "derived_from"]
+LINK_TYPES = [
+    "semantic", "causal", "temporal", "contradicts", "supports", "derived_from", "supersedes",
+]
+# The ones a model may choose. The others are created by code that has checked them.
+OFFERED_LINK_TYPES = ["semantic", "causal", "temporal", "supports"]
+# Expansion brings in related notes. What these lead to is not that: it is shown for
+# its own reason or not at all.
+UNEXPANDED_LINK_TYPES = ["contradicts", "supersedes", "derived_from"]
 
 DEFAULT_CONFIDENCE_OBSERVATION = 0.8
 DEFAULT_CONFIDENCE_INFERENCE = 0.6
@@ -230,6 +237,16 @@ PROFILE_REGENERATE_INTERVAL_HOURS = 24
 # ColBERT token dimensions
 COLBERT_TOKEN_DIM = 96
 
+# Relations between similar notes
+RELATION_SIMILARITY_FLOOR = 0.70
+RELATION_MAX_NEIGHBORS = 5
+RELATION_PRECEDING_MESSAGES = 3       # a short correction rarely resembles what it corrects
+RELATION_MAX_RECENT = 6               # the most similar notes from around the message, no floor
+RELATION_PAIRS_PER_REQUEST = 15
+RELATION_SAID_BEFORE_CHARS = 300      # of the turn before a note that points at something
+
+DREAM_NOTES_PER_CYCLE = 200
+
 # Importance = emotional weight and how often it came up
 IMPORTANCE_EMOTIONAL_WEIGHT = 0.6
 IMPORTANCE_FREQUENCY_WEIGHT = 0.4
@@ -243,8 +260,10 @@ DREAMER_TEMPERATURE = 0.3
 DREAMER_POLL_INTERVAL = 30.0
 DREAMER_MAX_POLL_TIME = 86400
 DREAMER_LINK_TEMPERATURE = 0.3
+LINK_NOTES_PER_REQUEST = 20
+THINKING_MINIMAL = "minimal"          # Gemini's name for hardly any reasoning
 DREAMER_PATTERN_TEMPERATURE = 0.3
-DREAMER_CONTRADICTION_TEMPERATURE = 0.1
+DREAMER_RELATION_TEMPERATURE = 0.1
 DREAMER_PROFILE_TEMPERATURE = 0.1
 
 # MAGMA graph names
@@ -319,6 +338,8 @@ MEMR3_REFLECT_MAX_RETRIES = 2
 MEMR3_REFLECT_RETRY_DELAYS = [1.0, 2.0]
 MEMR3_ACTION_RETRIEVE = "retrieve"
 MEMR3_ACTION_ANSWER = "answer"
+MEMR3_ACTION_NOT_FOUND = "not_found"
+MEMR3_NOT_FOUND_MIN_SEARCHES = 2      # one search can simply have missed it
 
 # Anti-sycophancy — agent-topic decay flagging
 ANTISYC_TOPIC_CLUSTER_CAP = 0.4

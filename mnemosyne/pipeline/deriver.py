@@ -26,7 +26,7 @@ from mnemosyne.config import (
     NOUSRESEARCH_MODEL,
     QUOTE_RETRIES,
 )
-from mnemosyne.llm.providers import LLMProvider, provider_from_env
+from mnemosyne.llm.providers import LLMProvider, least_effort, provider_from_env
 from mnemosyne.pipeline.extraction import (
     Excerpt,
     Extraction,
@@ -346,6 +346,7 @@ class Deriver:
         self._json_mode = json_mode
         self._slot = slot or nullcontext
         self._extra_body = dict(extra_body or {})
+        self._least_effort = least_effort(name, model)
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(timeout))
         self._headers = {
             "Content-Type": "application/json",
@@ -385,6 +386,7 @@ class Deriver:
         temperature: float,
         max_retries: int = DERIVER_MAX_RETRIES,
         retry_delays: list[float] = DERIVER_RETRY_DELAYS,
+        reason: bool = True,
     ) -> dict:
         """Send a chat completion request with retry logic. Returns parsed JSON content."""
         body = {
@@ -393,6 +395,8 @@ class Deriver:
             "temperature": temperature,
             **self._extra_body,
         }
+        if not reason and self._least_effort is not None:
+            body["reasoning_effort"] = self._least_effort
         if self._json_mode:
             body["response_format"] = {"type": "json_object"}
         parse_failures = 0
@@ -461,20 +465,23 @@ class Deriver:
         temperature: float,
         max_retries: int = DERIVER_MAX_RETRIES,
         retry_delays: list[float] = DERIVER_RETRY_DELAYS,
+        reason: bool = True,
     ) -> dict:
         """Run a JSON-mode chat completion against the configured endpoint.
 
         The public entry point for callers outside the write pipeline (the MemR3
         reflect step) that need this client's request shape and retry behaviour
         without standing up a second HTTP client. `max_retries` and
-        `retry_delays` let a caller impose its own retry budget.
+        `retry_delays` let a caller impose its own retry budget. With `reason`
+        off, the model reasons as little as it can, whatever the job's level is.
 
         Raises:
             DeriverAPIError: On unrecoverable API errors or exhausted retries.
             DeriverParseError: If the response content is not valid JSON.
         """
         return await self._call_api(
-            messages, temperature, max_retries=max_retries, retry_delays=retry_delays
+            messages, temperature, max_retries=max_retries, retry_delays=retry_delays,
+            reason=reason,
         )
 
     async def extract(self, source: Source) -> Extraction:

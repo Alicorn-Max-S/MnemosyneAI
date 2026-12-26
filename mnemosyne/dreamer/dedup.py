@@ -2,6 +2,7 @@
 
 import logging
 from collections import defaultdict
+from collections.abc import Hashable
 from dataclasses import dataclass
 
 from mnemosyne.db.sqlite_store import SQLiteStore
@@ -25,7 +26,8 @@ class DedupProcessor:
     """Merges a peer's word-for-word repeats and scores every buffered note.
 
     Similar wording is not enough: "my sister is a vet" and "my brother is a vet"
-    are closer to each other than many pairs that do say the same thing.
+    are closer to each other than many pairs that do say the same thing. Nor are
+    the same words, if they answer something else or are about another day.
     """
 
     def __init__(self, db: SQLiteStore) -> None:
@@ -47,34 +49,47 @@ class DedupProcessor:
             if not buffered:
                 return DedupResult(notes_processed=0, clusters_found=0, notes_merged=0)
 
-            clusters: dict[str, list[Note]] = defaultdict(list)
-            for note in buffered + await self._db.get_canonical_notes(peer_id):
-                # Without a single word left to compare, a note is only itself.
-                clusters[wording(note.search_text) or note.id].append(note)
+            notes = buffered + await self._db.get_canonical_notes(peer_id)
+            # Said again after it was replaced, a thing is true again.
+            replaced = await self._db.get_replacements([n.id for n in notes])
+            clusters: dict[Hashable, list[Note]] = defaultdict(list)
+            for note in notes:
+                clusters[note.id if note.id in replaced else _meaning(note)].append(note)
 
             result = DedupResult(len(buffered), clusters_found=0, notes_merged=0)
-            for notes in clusters.values():
-                if any(n.is_buffered for n in notes):
-                    await self._settle(notes, result)
+            for cluster in clusters.values():
+                if any(n.is_buffered for n in cluster):
+                    await merge(self._db, cluster)
+                    if len(cluster) > 1:
+                        result.clusters_found += 1
+                        result.notes_merged += len(cluster) - 1
         return result
 
-    async def _settle(self, notes: list[Note], result: DedupResult) -> None:
-        """Merge notes that say the same words, and set their importance."""
-        # The user's own correction stands for the others, otherwise the earliest.
-        canonical = min(notes, key=lambda n: (n.correction_of is None, n.created_at, n.id))
-        merged_ids = [n.id for n in notes if n.id != canonical.id]
-        if merged_ids:
-            await self._db.merge_notes(canonical.id, merged_ids)
-            result.clusters_found += 1
-            result.notes_merged += len(merged_ids)
-            logger.info(
-                "Dedup cluster: canonical=%s, merged=%d notes", canonical.id, len(merged_ids)
-            )
 
+def _meaning(note: Note) -> Hashable:
+    """Return what must be equal for two notes to be a repeat, word for word."""
+    words = wording(note.content)
+    if not words:  # without a single word left to compare, a note is only itself
+        return note.id
+    return (
+        words, wording(note.clear_text or ""), wording(note.context_quote or ""),
+        note.event_start, note.event_end,
+    )
+
+
+async def merge(db: SQLiteStore, notes: list[Note]) -> None:
+    """Merge notes that say the same thing, and set their importance."""
+    # The user's own correction stands for the others, otherwise the earliest.
+    canonical = min(notes, key=lambda n: (n.correction_of is None, n.created_at, n.id))
+    merged_ids = [n.id for n in notes if n.id != canonical.id]
+    async with db.transaction():
+        if merged_ids:
+            await db.merge_notes(canonical.id, merged_ids)
+            logger.info("Merged %d notes into %s", len(merged_ids), canonical.id)
         # Merged duplicates stay retrievable, so they need a score as well.
-        occasions = await self._db.count_occasions([canonical.id])
+        occasions = await db.count_occasions([canonical.id])
         for note in notes:
-            await self._db.update_note(
+            await db.update_note(
                 note.id,
                 importance=compute_importance(note.emotional_weight, occasions),
                 is_buffered=False,

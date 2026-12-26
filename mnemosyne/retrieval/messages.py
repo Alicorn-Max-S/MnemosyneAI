@@ -8,6 +8,7 @@ looked up for each message found and placed directly above it.
 import asyncio
 import logging
 import re
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -25,6 +26,9 @@ from mnemosyne.models import Message, MessageResult, Note
 from mnemosyne.pipeline.message_index import chunk_id, chunk_spans
 from mnemosyne.retrieval.fusion import rrf_fuse
 from mnemosyne.retrieval.keywords import build_fts_query
+from mnemosyne.retrieval.render import days_of
+from mnemosyne.utils.dates import local_time
+from mnemosyne.utils.clear import is_covered
 from mnemosyne.utils.quotes import opens_like_a_correction
 from mnemosyne.utils.text import wording
 from mnemosyne.vectors.embedder import Embedder
@@ -33,6 +37,18 @@ from mnemosyne.vectors.zvec_store import ZvecStore
 logger = logging.getLogger(__name__)
 
 _Chunk = tuple[str, int, int]  # message ID, start, end
+
+
+@dataclass(frozen=True)
+class _Outdated:
+    """Words from a note that were corrected or replaced."""
+
+    note: Note
+    words: str
+    first: Note         # what first said otherwise
+    newest: list[Note]  # what holds now, newest first
+    change: str         # "corrected" or "replaced"
+    day: str = ""
 
 
 def _holds(text: str, words: str) -> bool:
@@ -162,17 +178,15 @@ class MessageSearch:
         limit: int,
     ) -> list[MessageResult]:
         """Attach to each result what corrected it, and keep the first `limit`."""
-        corrected = await self._db.get_corrected_notes(peer_id)
-        replacements = await self._replacements(corrected)
+        outdated = await self._corrected(peer_id) + await self._superseded(peer_id)
 
         results: list[MessageResult] = []
         attached: set[str] = set()
 
         async def annotate(result: MessageResult, message: Message, depth: int) -> MessageResult:
             """Add the notes that replaced it, or else the message that may correct it."""
-            replaced_by = _replaced_by(message, corrected, replacements)
-            if replaced_by:
-                return result.model_copy(update={"replaced_by": replaced_by})
+            if change := _change(message, result.excerpt, outdated):
+                return result.model_copy(update=change)
             if depth == 0:
                 return result
             following = await self._db.get_next_user_messages(message, FOLLOW_UP_WINDOW)
@@ -210,12 +224,13 @@ class MessageSearch:
                 break
         return results
 
-    async def _replacements(self, corrected: list[Note]) -> dict[str, tuple[Note, Note]]:
-        """Return {corrected note: (what replaced it, the newest live version of that)}."""
+    async def _corrected(self, peer_id: str) -> list[_Outdated]:
+        """Return what the user corrected, with the newest live version of each."""
+        corrected = await self._db.get_corrected_notes(peer_id)
         by_id = {note.id: note for note in corrected}
         wanted = {n.invalidated_by for n in corrected} - set(by_id)
         by_id |= await self._db.get_notes_by_ids(list(wanted))
-        found: dict[str, tuple[Note, Note]] = {}
+        found: list[_Outdated] = []
         for note in corrected:
             first = latest = by_id.get(note.invalidated_by)
             passed = {note.id}
@@ -223,8 +238,31 @@ class MessageSearch:
                 passed.add(latest.id)
                 latest = by_id.get(latest.invalidated_by)
             if first is not None and latest is not None and not latest.is_invalidated:
-                found[note.id] = (first, latest)
-        return found
+                found.append(_Outdated(note, note.content, first, [latest], "corrected"))
+        return await self._with_days(found)
+
+    async def _superseded(self, peer_id: str) -> list[_Outdated]:
+        """Return what the user said otherwise later, whole notes or parts of them."""
+        notes = await self._db.get_superseded_notes(peer_id)
+        replacements = await self._db.get_replacements([n.id for n in notes])
+        found: list[_Outdated] = []
+        for note in notes:
+            replacement = replacements[note.id]
+            if replacement.is_whole:
+                found.append(_Outdated(
+                    note, note.content, replacement.ended_by, replacement.newest, "replaced"
+                ))
+            else:
+                found += [
+                    _Outdated(note, part.quote, part.note, replacement.newest, "replaced")
+                    for part in replacement.parts
+                ]
+        return await self._with_days(found)
+
+    async def _with_days(self, found: list[_Outdated]) -> list[_Outdated]:
+        """Add the day on which each was replaced."""
+        days = await days_of(self._db, [o.first for o in found])
+        return [replace(o, day=days[o.first.id]) for o in found]
 
 
 # ── Helpers ─────────────────────────────────────────────────────────
@@ -240,6 +278,9 @@ def _result(message: Message, score: float, chunk: _Chunk) -> MessageResult:
         excerpt=excerpt,
         is_excerpt=excerpt != message.content.strip(),
         score=score,
+        said_on=local_time(
+            message.created_at, message.metadata.get("timezone")
+        ).date().isoformat(),
     )
 
 
@@ -260,29 +301,39 @@ def _match_positions(marked: str) -> list[int]:
     return positions
 
 
-def _replaced_by(
-    message: Message,
-    corrected: list[Note],
-    replacements: dict[str, tuple[Note, Note]],
-) -> list[Note]:
-    """Return the notes that corrected something this message says, newest first.
+def _change(message: Message, excerpt: str, outdated: list[_Outdated]) -> dict[str, object]:
+    """Return what later notes changed about a message, or {} if nothing.
 
-    A corrected note belongs to the message it came from, and to any other that
-    says the same words. Said again after the correction, the words stand.
+    Outdated words belong to the message they came from, and to any other that says
+    the same. Said again after the change, they stand. What a message itself changed
+    its mind about is in plain sight.
     """
-    found: dict[str, Note] = {}
-    for note in corrected:
-        if note.id not in replacements:
-            continue
-        first, latest = replacements[note.id]
-        words = wording(note.content)
-        if note.source_message_id == message.id or (
-            len(words.split()) >= CORRECTED_MIN_WORDS
-            and message.created_at < first.created_at
-            and _holds(message.content, words)
+    newest: dict[str, Note] = {}
+    applied: list[_Outdated] = []
+    for old in outdated:
+        words = wording(old.words)
+        if old.first.source_message_id == message.id or not (
+            old.note.source_message_id == message.id or (
+                len(words.split()) >= CORRECTED_MIN_WORDS
+                and message.created_at < old.first.created_at
+                and _holds(message.content, words)
+            )
         ):
-            found[latest.id] = latest
-    return sorted(found.values(), key=lambda n: (n.created_at, n.id), reverse=True)
+            continue
+        applied.append(old)
+        newest |= {n.id: n for n in old.newest if n.source_message_id != message.id}
+    if not newest:
+        return {}
+    is_correction = any(old.change == "corrected" for old in applied)
+    kind = "corrected" if is_correction else "replaced"
+    return {
+        "replaced_by": sorted(
+            newest.values(), key=lambda n: (n.created_at, n.id), reverse=True
+        ),
+        "change": kind,
+        "changed_on": max(old.day for old in applied if old.change == kind),
+        "is_partly_changed": not is_covered(excerpt, [old.words for old in applied]),
+    }
 
 
 def _newest_first(

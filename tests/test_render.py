@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from mnemosyne.models import NewNote, Note, RetrievalResult
+from mnemosyne.models import MessageResult, NewNote, Note, RetrievalResult
 from mnemosyne.refinement.reflective import _format_reflect_input
 from mnemosyne.retrieval.render import add_sources, describe, render_note
 from mnemosyne.utils.dates import describe_day
@@ -39,6 +39,11 @@ def _result(note: Note | None = None, **fields) -> RetrievalResult:
      '2026-06-10, user: "I hate the gym" (meaning: I hate the gym on 5th)'
      ' (passage: "I hate the gym. The one on 5th.")'),
     ({"note_type": "inference"}, {}, "I hate the gym (concluded on 2026-06-10)"),
+    ({}, {"replaced_on": "2026-07-01"}, '2026-06-10, user: "I hate the gym" (replaced on 2026-07-01)'),
+    ({}, {"replaced_parts": [{"quote": "the gym", "on": "2026-07-01"}]},
+     '2026-06-10, user: "I hate the gym" ("the gym" was replaced on 2026-07-01)'),
+    ({}, {"conflict_days": ["2026-07-01"]},
+     '2026-06-10, user: "I hate the gym" (conflicts with a note from 2026-07-01)'),
 ])
 def test_a_line_per_note(fields, extra, line):
     result = _result(**fields).model_copy(update=extra)
@@ -83,7 +88,12 @@ async def test_words_about_the_users_own_turn_answer_nothing(system: _System):  
 
 
 def test_the_reflect_prompt_is_dated_and_shows_the_words_as_said():
-    text = _format_reflect_input("Do I like the gym?", {"n": _result()}, ["why"])
+    message = MessageResult(message_id="m", created_at=_DAY, trust="external", excerpt="Gym closed", score=1)
+    text = _format_reflect_input(
+        "Do I like the gym?", {"n": _result()}, ["why"], {"m": message}, ["gym"]
+    )
     assert text.startswith(f"Today is {describe_day(datetime.now(UTC).date())}.\nQuestion: Do I")
-    assert '- n: 2026-06-10, user: "I hate the gym"' in text
+    assert 'Notes:\n- n: 2026-06-10, user: "I hate the gym"' in text
+    assert 'Messages:\n- m: 2026-06-10, message, text the user pasted: "Gym closed"' in text
+    assert "Search 1 of 3" in text and "No search is left" not in text
     assert "SECRET LINE" not in text

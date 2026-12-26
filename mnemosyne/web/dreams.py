@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 class DreamRunner:
-    """At most one Dreamer cycle at a time, for one peer."""
+    """At most one Dreamer run at a time, for one peer. A run is as many cycles as it takes."""
 
     def __init__(self, api: MemoryAPI, peer_id: str, state_file: Path) -> None:
         """Initialize, reading the outcome of the last run from `state_file`."""
@@ -30,11 +30,11 @@ class DreamRunner:
 
     @property
     def running(self) -> bool:
-        """Whether a cycle is under way."""
+        """Whether a run is under way."""
         return self._task is not None and not self._task.done()
 
     def start(self) -> bool:
-        """Start a cycle in the background. Returns False if one is already running."""
+        """Start a run in the background. Returns False if one is already under way."""
         if self.running:
             return False
         self._task = asyncio.create_task(self._run())
@@ -48,26 +48,53 @@ class DreamRunner:
         return age >= timedelta(hours=WEB_DREAM_INTERVAL_HOURS)
 
     async def run_daily(self, enabled: Callable[[], bool]) -> None:
-        """Start a cycle whenever one is due, until cancelled."""
+        """Start a run whenever one is due, until cancelled."""
         while True:
             if enabled() and self._api.can_dream and self.is_due():
                 self.start()
             await asyncio.sleep(WEB_DREAM_CHECK_SECONDS)
 
     async def stop(self) -> None:
-        """Cancel a running cycle. The next one takes up its notes again."""
+        """Cancel a run. The next one takes up its notes again."""
         if self.running:
             self._task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._task
 
     async def _run(self) -> None:
-        """Run one cycle and store its outcome."""
+        """Run cycles until nothing is left to do, and store the outcome."""
         try:
-            result = await self._api.run_dreamer_cycle(self._peer_id)
-            outcome = asdict(result)
+            outcome = await self._run_cycles()
         except Exception as exc:
             logger.exception("Dreamer cycle failed")
             outcome = {"error": str(exc) or type(exc).__name__}
         self.last = {"finished_at": datetime.now(UTC).isoformat(), **outcome}
         self._state_file.write_text(json.dumps(self.last))
+
+    async def _run_cycles(self) -> dict:
+        """Repeat cycles while each gets something done. Returns the totals.
+
+        A note is tried once per run. One whose request failed is left out of the
+        cycles that follow: it would be paid for again and again, and as the oldest
+        it would stand in the way of the rest. A run ends at once when the provider
+        refuses the account or a whole batch fails.
+        """
+        total: dict = {}
+        failed: set[str] = set()
+        while True:
+            result = await self._api.run_dreamer_cycle(self._peer_id, skip=failed)
+            for name, value in asdict(result).items():
+                if name == "failed_note_ids":
+                    continue
+                if name in ("notes_waiting", "stopped", "stopped_status", "stopped_provider"):
+                    total[name] = value  # as it is now
+                elif isinstance(value, bool):
+                    total[name] = total.get(name, False) or value
+                else:
+                    total[name] = total.get(name, 0) + value
+            newly_failed = set(result.failed_note_ids) - failed
+            failed |= newly_failed
+            is_done = result.notes_waiting <= len(failed)
+            if result.stopped or is_done or not (result.notes_dreamed or newly_failed):
+                return total
+            logger.info("Dreamer goes on: %d notes wait", result.notes_waiting)

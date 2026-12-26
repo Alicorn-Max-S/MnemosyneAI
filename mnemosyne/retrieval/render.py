@@ -1,8 +1,8 @@
 """How a note is shown: to a model as one dated line, to the user as a card."""
 
-from mnemosyne.config import NOTE_TYPE_INFERENCE
+from mnemosyne.config import NOTE_TYPE_INFERENCE, TRUST_EXTERNAL
 from mnemosyne.db.sqlite_store import SQLiteStore
-from mnemosyne.models import Message, Note, RetrievalResult
+from mnemosyne.models import Message, MessageResult, Note, RetrievalResult
 from mnemosyne.utils.dates import local_time
 from mnemosyne.utils.text import wording
 
@@ -13,6 +13,36 @@ def _day(note: Note, message: Message | None) -> str:
     return local_time(note.created_at, zone).date().isoformat()
 
 
+def unscored(note: Note, source: str = "note") -> RetrievalResult:
+    """Wrap a note that no search has scored, to show it like the others."""
+    return RetrievalResult(
+        note=note, score=0.0, rrf_score=0.0, decay_strength=1.0, provenance_weight=1.0,
+        fatigue_factor=1.0, inference_discount=1.0, source=source,
+    )
+
+
+async def days_of(db: SQLiteStore, notes: list[Note]) -> dict[str, str]:
+    """Return the day each note was said, where the user was if that is known."""
+    messages = await db.get_messages_by_ids(
+        list({n.source_message_id for n in notes if n.source_message_id})
+    )
+    return {n.id: _day(n, messages.get(n.source_message_id)) for n in notes}
+
+
+async def _outdated_in(
+    db: SQLiteStore, peer_id: str, message_ids: set[str]
+) -> list[tuple[Note, Note]]:
+    """Return the notes from these messages that a later one replaced, each with that one."""
+    old = [
+        n for n in await db.get_superseded_notes(peer_id)
+        if n.source_message_id in message_ids and n.source_start is not None
+    ]
+    replacements = await db.get_replacements([n.id for n in old])
+    return [
+        (n, (replacements[n.id].ended_by or replacements[n.id].parts[-1].note)) for n in old
+    ]
+
+
 async def add_sources(db: SQLiteStore, results: list[RetrievalResult]) -> list[RetrievalResult]:
     """Give results their date and passage, read from the stored messages."""
     notes = [r.note for r in results]
@@ -20,10 +50,13 @@ async def add_sources(db: SQLiteStore, results: list[RetrievalResult]) -> list[R
         ({n.source_message_id for n in notes} | {n.context_message_id for n in notes}) - {None}
     ))
     corrected: dict[str, list[Note]] = {}
+    outdated: list[tuple[Note, Note]] = []
     if any(n.passage_start is not None for n in notes):
         for old in await db.get_corrected_notes(notes[0].peer_id):
             if old.source_message_id in messages and old.source_start is not None:
                 corrected.setdefault(old.source_message_id, []).append(old)
+        outdated = await _outdated_in(db, notes[0].peer_id, set(messages))
+    replaced_on = await days_of(db, [new for _, new in outdated])
     replacements = await db.get_notes_by_ids(
         [old.invalidated_by for olds in corrected.values() for old in olds]
     )
@@ -43,11 +76,17 @@ async def add_sources(db: SQLiteStore, results: list[RetrievalResult]) -> list[R
                 if old.source_start < note.passage_end and note.passage_start < old.source_end
                 and old.invalidated_by in replacements
             ), default=None)
+            # The note itself and what it replaced are marked on their own.
+            fields["passage_replaced_on"] = max((
+                replaced_on[new.id] for old, new in outdated
+                if old.source_message_id == message.id and note.id not in (old.id, new.id)
+                and old.source_start < note.passage_end and note.passage_start < old.source_end
+            ), default=None)
         complete.append(result.model_copy(update=fields))
     return complete
 
 
-def describe(result: RetrievalResult) -> dict[str, str | None]:
+def describe(result: RetrievalResult) -> dict[str, object]:
     """Return what belongs next to a note's own words, None where there is nothing.
 
     The "when it matters" line is not among it: a model wrote that, for search.
@@ -69,6 +108,10 @@ def describe(result: RetrievalResult) -> dict[str, str | None]:
         "meaning": note.clear_text,
         "passage": result.passage if said_more else None,
         "passage_corrected_on": result.passage_corrected_on if said_more else None,
+        "passage_replaced_on": result.passage_replaced_on if said_more else None,
+        "replaced_on": result.replaced_on,
+        "replaced_parts": result.replaced_parts,
+        "conflict_days": result.conflict_days,
         "answering": None if is_pasted or is_own else note.context_quote,
         "about": note.context_quote if is_own and not is_pasted else None,
         "about_pasted": note.context_quote if is_pasted else None,
@@ -79,7 +122,7 @@ def render_note(result: RetrievalResult) -> str:
     """Return a note for a model, dated, with the user's words in quotation marks."""
     note, parts = result.note, describe(result)
     if note.note_type == NOTE_TYPE_INFERENCE:
-        return f"{note.content} (concluded on {parts['said_on']})"
+        return f"{note.content} (concluded on {parts['said_on']})" + _marks(parts)
     line = f'{parts["said_on"]}, {note.trust}: "{note.content}"'
     if parts["meaning"]:
         line += f" (meaning: {parts['meaning']})"
@@ -95,4 +138,40 @@ def render_note(result: RetrievalResult) -> str:
         line += f' (passage: "{parts["passage"]}")'
     if parts["passage_corrected_on"]:
         line += f" (part of the passage was corrected on {parts['passage_corrected_on']})"
-    return line
+    if parts["passage_replaced_on"]:
+        line += f" (part of the passage was replaced on {parts['passage_replaced_on']})"
+    return line + _marks(parts)
+
+
+def _marks(parts: dict[str, object]) -> str:
+    """Return whether a note still holds, for the end of its line."""
+    marks = [f' ("{p["quote"]}" was replaced on {p["on"]})' for p in parts["replaced_parts"]]
+    if parts["replaced_on"]:
+        marks.append(f" (replaced on {parts['replaced_on']})")
+    marks += [f" (conflicts with a note from {day})" for day in parts["conflict_days"]]
+    return "".join(marks)
+
+
+def render_message(result: MessageResult, is_follow_up: bool = False) -> str:
+    """Return a found message for a model, below whatever corrects it, a line each.
+
+    `is_follow_up` marks one that is shown because it may correct the next.
+    """
+    lines = []
+    if result.followed_by is not None:
+        lines.append(render_message(result.followed_by, is_follow_up=True))
+    part = "part of " if result.is_partly_changed else ""
+    verb = "corrects" if result.change == "corrected" else "replaces"
+    for note in result.replaced_by:
+        lines.append(f'{_day(note, None)}, {note.trust}, {verb} {part}the message below: "{note.content}"'
+                     + (f" (meaning: {note.clear_text})" if note.clear_text else ""))
+    day = result.said_on or local_time(result.created_at).date().isoformat()
+    kind = ", text the user pasted" if result.trust == TRUST_EXTERNAL else ""
+    if is_follow_up:
+        kind += ", said afterwards and may correct the one below"
+    line = f'{day}, message{kind}: "{result.excerpt}"'
+    if result.is_excerpt:
+        line += " (part of a longer message)"
+    if result.change:
+        line += f" ({'part of it was ' if part else ''}{result.change} on {result.changed_on})"
+    return "\n".join([*lines, line])

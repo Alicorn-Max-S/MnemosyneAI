@@ -109,7 +109,7 @@ def _note_json(note: Note) -> dict:
     """Return the note fields the page shows."""
     return note.model_dump(
         include={
-            "id", "content", "clear_text", "keywords", "tags", "provenance", "durability",
+            "id", "content", "clear_text", "correction_of", "keywords", "tags", "provenance", "durability",
             "q_value", "is_invalidated", "created_at",
         }
     )
@@ -302,17 +302,11 @@ def create_app(
         outcome = await state.api.retrieve_reflective(
             body.query, state.peer_id, limit=body.limit
         )
-        try:
-            messages = await state.api.search_messages(
-                body.query, state.peer_id, exclude=[r.note for r in outcome.results]
-            )
-        except Exception:
-            logger.exception("Message search failed, returning notes only")
-            messages = []
         return {
             "is_complex": outcome.is_complex,
             "iterations": outcome.iterations,
             "gaps": outcome.gaps,
+            "not_found": outcome.not_found,
             "latency_ms": outcome.latency_ms,
             "results": [
                 {
@@ -320,13 +314,14 @@ def create_app(
                     "source": r.source,
                     "scores": r.model_dump(exclude={
                         "note", "source", "said_on", "passage", "passage_corrected_on",
-                        "context_role",
+                        "passage_replaced_on", "context_role", "replaced_by", "replaced_on",
+                        "replaced_parts", "conflicts_with", "conflict_days",
                     }),
                     **describe(r),
                 }
                 for r in outcome.results
             ],
-            "messages": [_message_json(m) for m in messages],
+            "messages": [_message_json(m) for m in outcome.messages],
         }
 
     @router.post("/feedback")

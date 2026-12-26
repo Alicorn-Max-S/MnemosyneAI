@@ -7,12 +7,14 @@ import pytest
 from google.genai import types
 
 from mnemosyne.config import (
-    DREAMER_CONTRADICTION_TEMPERATURE,
-    DREAMER_LINK_TEMPERATURE,
+        DREAMER_LINK_TEMPERATURE,
     DREAMER_PATTERN_TEMPERATURE,
     DREAMER_PROFILE_TEMPERATURE,
+    DREAMER_RELATION_TEMPERATURE,
+    LINK_NOTES_PER_REQUEST,
     GEMINI_MODEL,
     PROFILE_SECTIONS,
+    RELATION_PAIRS_PER_REQUEST,
 )
 from mnemosyne.dreamer.gemini_client import (
     GeminiBatchError,
@@ -20,18 +22,17 @@ from mnemosyne.dreamer.gemini_client import (
     GeminiTimeoutError,
 )
 from mnemosyne.dreamer.prompts import (
-    CONTRADICTION_DETECTION_PROMPT,
     LINK_GENERATION_PROMPT,
     PATTERN_DETECTION_PROMPT,
     PROFILE_UPDATE_PROMPT,
+    RELATION_PROMPT,
 )
+from mnemosyne.dreamer.relations import Pair
 from mnemosyne.dreamer.task_builder import (
-    _CONTRADICTION_BATCH_SIZE,
-    _LINK_BATCH_SIZE,
-    build_contradiction_requests,
     build_link_requests,
     build_pattern_requests,
     build_profile_request,
+    build_relation_requests,
 )
 from mnemosyne.models import Link, Note, Session
 
@@ -261,15 +262,13 @@ class TestPrompts:
         assert "keywords" in PATTERN_DETECTION_PROMPT
         assert "supporting_note_ids" in PATTERN_DETECTION_PROMPT
 
-    def test_contradiction_prompt_is_nonempty(self):
-        assert isinstance(CONTRADICTION_DETECTION_PROMPT, str)
-        assert len(CONTRADICTION_DETECTION_PROMPT) > 50
+    def test_relation_prompt_names_every_answer(self):
+        for word in ("same", "update", "conflict", "separate", "quote_a", "quote_b", "still"):
+            assert f'"{word}"' in RELATION_PROMPT
 
-    def test_contradiction_prompt_specifies_json_format(self):
-        assert "contradictions" in CONTRADICTION_DETECTION_PROMPT
-        assert "note_id_a" in CONTRADICTION_DETECTION_PROMPT
-        assert "note_id_b" in CONTRADICTION_DETECTION_PROMPT
-        assert "description" in CONTRADICTION_DETECTION_PROMPT
+    def test_only_checked_code_creates_replacements_and_conflicts(self):
+        assert "contradicts" not in LINK_GENERATION_PROMPT
+        assert "supersedes" not in LINK_GENERATION_PROMPT
 
     def test_profile_prompt_is_nonempty(self):
         assert isinstance(PROFILE_UPDATE_PROMPT, str)
@@ -363,32 +362,31 @@ class TestBuildPatternRequests:
         assert payload["sessions"][0]["started_at"] == "2026-01-01T00:00:00.000Z"
 
 
-class TestBuildContradictionRequests:
+class TestBuildRelationRequests:
+    @staticmethod
+    def _pairs(count: int) -> list[Pair]:
+        return [
+            Pair(_make_note(f"a{i}"), _make_note(f"b{i}"),
+                 older_text={"words": f"fact {i}"}, newer_text={"words": "é"})
+            for i in range(count)
+        ]
+
     def test_structure(self):
-        pairs = [(_make_note("n1"), _make_note("n2"))]
-        requests = build_contradiction_requests(pairs)
+        request, = build_relation_requests(self._pairs(1))
+        # Both backends know what to make of it; see ChatBatchClient.
+        assert request["config"].pop("thinking_config") == {"thinking_level": "minimal"}
+        _assert_request_structure(request, DREAMER_RELATION_TEMPERATURE)
 
-        assert len(requests) == 1
-        _assert_request_structure(requests[0], DREAMER_CONTRADICTION_TEMPERATURE)
-
-    def test_batching(self):
-        pairs = [(_make_note(f"a{i}"), _make_note(f"b{i}")) for i in range(15)]
-        requests = build_contradiction_requests(pairs)
-
-        assert len(requests) == 2
-
-    def test_pair_content_included(self):
-        pairs = [(_make_note("n1", content="fact A"), _make_note("n2", content="fact B"))]
-        requests = build_contradiction_requests(pairs)
-
-        user_text = requests[0]["contents"][0]["parts"][0]["text"]
-        payload = json.loads(user_text)
-        assert payload["pairs"][0]["note_a"]["content"] == "fact A"
-        assert payload["pairs"][0]["note_b"]["content"] == "fact B"
+    def test_batches_are_numbered_from_one(self):
+        requests = build_relation_requests(self._pairs(RELATION_PAIRS_PER_REQUEST + 1))
+        texts = [r["contents"][0]["parts"][0]["text"] for r in requests]
+        assert json.loads(texts[1])["pairs"] == [
+            {"pair": 1, "a": {"words": f"fact {RELATION_PAIRS_PER_REQUEST}"}, "b": {"words": "é"}}
+        ]
+        assert len(json.loads(texts[0])["pairs"]) == RELATION_PAIRS_PER_REQUEST
 
     def test_empty_pairs(self):
-        requests = build_contradiction_requests([])
-        assert requests == []
+        assert build_relation_requests([]) == []
 
 
 class TestBuildProfileRequest:

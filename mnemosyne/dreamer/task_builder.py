@@ -4,23 +4,24 @@ import json
 import logging
 
 from mnemosyne.config import (
-    DREAMER_CONTRADICTION_TEMPERATURE,
     DREAMER_LINK_TEMPERATURE,
     DREAMER_PATTERN_TEMPERATURE,
     DREAMER_PROFILE_TEMPERATURE,
+    DREAMER_RELATION_TEMPERATURE,
+    LINK_NOTES_PER_REQUEST,
+    RELATION_PAIRS_PER_REQUEST,
+    THINKING_MINIMAL,
 )
 from mnemosyne.dreamer.prompts import (
-    CONTRADICTION_DETECTION_PROMPT,
     LINK_GENERATION_PROMPT,
     PATTERN_DETECTION_PROMPT,
     PROFILE_UPDATE_PROMPT,
+    RELATION_PROMPT,
 )
+from mnemosyne.dreamer.relations import Pair
 from mnemosyne.models import Link, Note, Session
 
 logger = logging.getLogger(__name__)
-
-_LINK_BATCH_SIZE = 20
-_CONTRADICTION_BATCH_SIZE = 10
 
 
 def _build_request(user_text: str, system_prompt: str, temperature: float) -> dict:
@@ -71,8 +72,8 @@ def build_link_requests(notes: list[Note], existing_links: list[Link]) -> list[d
     ]
 
     requests: list[dict] = []
-    for i in range(0, len(note_dicts), _LINK_BATCH_SIZE):
-        batch = note_dicts[i : i + _LINK_BATCH_SIZE]
+    for i in range(0, len(note_dicts), LINK_NOTES_PER_REQUEST):
+        batch = note_dicts[i : i + LINK_NOTES_PER_REQUEST]
         batch_ids = {nd["id"] for nd in batch}
 
         relevant_existing = [
@@ -129,35 +130,31 @@ def build_pattern_requests(notes: list[Note], sessions: list[Session]) -> list[d
     return requests
 
 
-def build_contradiction_requests(
-    candidate_pairs: list[tuple[Note, Note]],
-) -> list[dict]:
-    """Build batch requests for contradiction detection.
+def build_relation_requests(pairs: list[Pair]) -> list[dict]:
+    """Build requests that ask how the two notes of each pair relate.
 
-    Groups note pairs into batches of ~10 for evaluation.
+    Each holds RELATION_PAIRS_PER_REQUEST pairs, numbered from 1. Comparing two short
+    quotes needs no reasoning, and reasoning costs several times as much.
 
     Args:
-        candidate_pairs: Pairs of notes with high cosine similarity to evaluate.
+        pairs: The pairs to ask about, in order.
 
     Returns:
         List of request dicts for the batch API.
     """
-    requests: list[dict] = []
-    for i in range(0, len(candidate_pairs), _CONTRADICTION_BATCH_SIZE):
-        batch = candidate_pairs[i : i + _CONTRADICTION_BATCH_SIZE]
-        pairs_data = [
-            {
-                "note_a": {"id": a.id, "content": a.search_text},
-                "note_b": {"id": b.id, "content": b.search_text},
-            }
-            for a, b in batch
+    requests = []
+    for i in range(0, len(pairs), RELATION_PAIRS_PER_REQUEST):
+        shown = [
+            {"pair": n, "a": pair.older_text, "b": pair.newer_text}
+            for n, pair in enumerate(pairs[i:i + RELATION_PAIRS_PER_REQUEST], start=1)
         ]
-        user_text = json.dumps({"pairs": pairs_data})
-        requests.append(_build_request(
-            user_text, CONTRADICTION_DETECTION_PROMPT, DREAMER_CONTRADICTION_TEMPERATURE,
-        ))
-
-    logger.info("Built %d contradiction requests from %d pairs", len(requests), len(candidate_pairs))
+        request = _build_request(
+            json.dumps({"pairs": shown}, ensure_ascii=False),
+            RELATION_PROMPT, DREAMER_RELATION_TEMPERATURE,
+        )
+        request["config"]["thinking_config"] = {"thinking_level": THINKING_MINIMAL}
+        requests.append(request)
+    logger.info("Built %d relation requests from %d pairs", len(requests), len(pairs))
     return requests
 
 

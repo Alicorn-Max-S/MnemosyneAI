@@ -45,7 +45,7 @@ def create_router(embedder=None, zvec=None) -> RetrievalRouter:
 
 
 def create_reflective_retriever(
-    retriever, router=None, deriver_client=None, embedder=None
+    retriever, router=None, deriver_client=None, embedder=None, message_search=None
 ) -> ReflectiveRetriever:
     """Factory to create a ReflectiveRetriever, building a router if none is given."""
     return ReflectiveRetriever(
@@ -53,6 +53,7 @@ def create_reflective_retriever(
         router=router if router is not None else create_router(embedder),
         deriver_client=deriver_client,
         embedder=embedder,
+        message_search=message_search,
     )
 
 

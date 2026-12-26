@@ -211,38 +211,14 @@ class TestProcessPatterns:
         assert count == 0
 
 
-class TestProcessContradictions:
-    async def test_creates_contradiction_links(self, store, embedder, zvec):
-        peer = await store.create_peer("Alice")
-        n1 = await store.create_note(peer.id, "Likes coffee")
-        n2 = await store.create_note(peer.id, "Hates coffee")
-
-        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
-        results = [
-            {
-                "contradictions": [
-                    {
-                        "note_id_a": n1.id,
-                        "note_id_b": n2.id,
-                        "description": "Contradictory coffee preference",
-                    }
-                ]
-            }
-        ]
-
-        count = await processor.process_contradictions(results)
-
-        assert count == 1
-        links = await store.get_links(n1.id)
-        contradicts = [l for l in links if l.link_type == "contradicts"]
-        assert len(contradicts) == 1
-        assert contradicts[0].strength == 1.0
-
-    async def test_skips_missing_note_ids(self, store, embedder, zvec):
-        processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
-        results = [{"contradictions": [{"note_id_a": "x", "description": "d"}]}]
-        count = await processor.process_contradictions(results)
-        assert count == 0
+async def test_a_model_cannot_create_a_replacement_or_conflict_as_a_link(store, embedder, zvec):
+    peer = await store.create_peer("Alice")
+    a, b = [await store.create_note(peer.id, f"Fact {n}") for n in "ab"]
+    processor = DreamerProcessor(store, NoteWriter(store, embedder, zvec))
+    assert await processor.process_links([{"links": [
+        {"source_id": a.id, "target_id": b.id, "link_type": kind}
+        for kind in ("contradicts", "supersedes", "derived_from")
+    ]}]) == 0
 
 
 class TestProcessProfile:

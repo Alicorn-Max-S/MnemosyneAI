@@ -1,21 +1,25 @@
-"""Coordinates a full Dreamer cycle: dedup → batch → process → graph."""
+"""Coordinates a Dreamer cycle: dedup → relations → links and patterns → graph."""
 
-import asyncio
 import logging
+from collections.abc import Collection
 from dataclasses import dataclass, field
 
-import numpy as np
-
+from mnemosyne.config import (
+    DREAM_NOTES_PER_CYCLE,
+    LINK_NOTES_PER_REQUEST,
+    RELATION_PAIRS_PER_REQUEST,
+)
 from mnemosyne.db.sqlite_store import SQLiteStore
-from mnemosyne.dreamer.chat_client import ChatBatchClient
+from mnemosyne.dreamer.chat_client import ChatBatchClient, Refusal
 from mnemosyne.dreamer.dedup import DedupProcessor
 from mnemosyne.dreamer.gemini_client import GeminiClient, GeminiError
 from mnemosyne.dreamer.processor import DreamerProcessor
+from mnemosyne.dreamer.relations import RelationFinder, read_relations
 from mnemosyne.dreamer.task_builder import (
-    build_contradiction_requests,
     build_link_requests,
     build_pattern_requests,
     build_profile_request,
+    build_relation_requests,
 )
 from mnemosyne.graph.magma import MAGMAGraph
 from mnemosyne.models import Note
@@ -25,21 +29,29 @@ from mnemosyne.vectors.zvec_store import ZvecStore
 
 logger = logging.getLogger(__name__)
 
-_CONTRADICTION_COSINE_THRESHOLD = 0.80
-
 
 @dataclass
 class CycleResult:
     """Summary of a single Dreamer cycle."""
 
     notes_deduped: int = 0
+    superseded: int = 0
     links_created: int = 0
     patterns_found: int = 0
     contradictions_found: int = 0
     profile_updated: bool = False
+    # Notes that are done, and those left for this or a later cycle.
+    notes_dreamed: int = 0
+    notes_waiting: int = 0
+    # Notes of this cycle that a request failed for. They wait like the others.
+    failed_note_ids: list[str] = field(default_factory=list)
     # Batch requests that returned nothing usable, out of those sent.
     requests_sent: int = 0
     requests_failed: int = 0
+    # Why another cycle would fail as well, and the HTTP status if there was one.
+    stopped: str | None = None
+    stopped_status: int | None = None
+    stopped_provider: str | None = None
 
 
 class DreamerOrchestrator:
@@ -73,201 +85,169 @@ class DreamerOrchestrator:
         self._processor = DreamerProcessor(
             db, note_writer or NoteWriter(db, embedder, zvec)
         )
+        self._relations = RelationFinder(db, embedder, zvec)
         self._graph = MAGMAGraph(db)
 
-    async def run_cycle(self, peer_id: str) -> CycleResult:
-        """Run one full Dreamer cycle for a peer.
+    async def run_cycle(self, peer_id: str, skip: Collection[str] = ()) -> CycleResult:
+        """Run one Dreamer cycle for a peer, on the oldest notes that wait.
 
-        Steps: dedup → find contradictions → build batch → submit →
-        poll → process results → MAGMA update.
+        Each step is a batch of its own, because the next needs its results. What a
+        step has done stays done when a later one fails. A note is done when every
+        request about its relations and links that contained it was answered. The
+        others wait for another cycle. Never raises for a failed batch.
 
-        Returns a CycleResult with counts. If the batch fails, returns a partial
-        result with dedup counts only, and the next cycle sends its notes again.
+        Args:
+            peer_id: Whose notes to process.
+            skip: Notes to leave out, such as those that just failed.
+
+        Returns:
+            Counts, and in `stopped` why there is no point in trying again now.
         """
         result = CycleResult()
+        result.notes_deduped = (await self._dedup.run(peer_id)).notes_merged
 
-        # Step 1: Get buffered notes before dedup (need IDs to re-fetch after)
-        pre_dedup_notes = await self._db.get_buffered_notes(peer_id)
-        pre_dedup_ids = [n.id for n in pre_dedup_notes]
-
-        # Step 2: Run dedup
-        dedup_result = await self._dedup.run(peer_id)
-        result.notes_deduped = dedup_result.notes_merged
-        logger.info(
-            "Dedup complete for peer %s: %d processed, %d merged",
-            peer_id,
-            dedup_result.notes_processed,
-            dedup_result.notes_merged,
-        )
-
-        # Step 3: Collect the notes to send. Dedup empties the buffer, so notes
-        # whose earlier batch failed are found by their missing dreamed_at.
-        pending = await self._db.get_canonical_notes(peer_id, undreamed_only=True)
-        if not pending:
-            logger.info("Nothing to dream about for peer %s, returning early", peer_id)
-            return result
-
-        # Steps 4-6: Batch (wrapped for graceful failure)
-        try:
-            await self._run_batch(peer_id, pending, result)
-            await self._db.mark_notes_dreamed([n.id for n in pending])
-        except GeminiError as exc:
-            logger.warning(
-                "Dreamer batch failed for peer %s, will retry its %d notes next cycle: %s",
-                peer_id, len(pending), exc,
-            )
-        except Exception:
-            logger.warning(
-                "Unexpected error in batch processing for peer %s",
-                peer_id,
-                exc_info=True,
-            )
-
-        # Step 7: MAGMA entity graph update
-        try:
-            await self._graph.load(peer_id)
-            newly_deduped = set(pre_dedup_ids)
-            for note in pending:
-                if note.id not in newly_deduped:
-                    continue  # its entities were added in an earlier cycle
-                entities = self._graph.extract_entities(note.search_text)
-                if entities:
-                    await self._graph.add_note_entities(note, entities)
-            logger.info("MAGMA graph updated for peer %s", peer_id)
-        except Exception:
-            logger.warning(
-                "MAGMA graph update failed for peer %s", peer_id, exc_info=True
-            )
-
+        skipped = set(skip)
+        waiting = await self._db.get_canonical_notes(peer_id, undreamed_only=True)
+        notes = [n for n in waiting if n.id not in skipped][:DREAM_NOTES_PER_CYCLE]
+        if notes:
+            try:
+                failed = await self._compare(notes, result)
+                if result.stopped is None:
+                    failed |= await self._conclude(peer_id, notes, result)
+                if result.stopped is None:
+                    done = [n.id for n in notes if n.id not in failed]
+                    await self._db.mark_notes_dreamed(done)
+                    result.notes_dreamed = len(done)
+                    result.failed_note_ids = [n.id for n in notes if n.id in failed]
+            except GeminiError as exc:
+                logger.warning("Dreamer batch failed, %d notes wait: %s", len(notes), exc)
+                result.stopped = str(exc)
+            except Exception as exc:
+                logger.warning("Unexpected error in a Dreamer batch", exc_info=True)
+                result.stopped = str(exc) or type(exc).__name__
+            await self._update_graph(peer_id, notes)
+        else:
+            logger.info("Nothing to dream about for peer %s", peer_id)
+        result.notes_waiting = await self._db.count_waiting_notes(peer_id)
         return result
 
-    async def _run_batch(
-        self, peer_id: str, notes: list[Note], result: CycleResult
-    ) -> None:
-        """Build, submit, poll, and process a batch job.
+    async def _send(
+        self, requests: list[dict], name: str, result: CycleResult
+    ) -> list[dict | None]:
+        """Run one batch. Returns a reply per request, None where there is none.
 
         Raises:
-            GeminiError: If the job fails or not one request returned a result.
+            GeminiError: If the batch fails, or if none of several requests got a reply.
         """
-        # Find contradiction candidates (cosine > 0.80), also against notes that
-        # earlier cycles already processed
-        new_ids = {n.id for n in notes}
-        earlier = [
-            n for n in await self._db.get_canonical_notes(peer_id) if n.id not in new_ids
-        ]
-        candidate_pairs = await self._find_contradiction_candidates(notes, earlier)
-
-        # Gather existing links for link generation
-        existing_links = []
-        for note in notes:
-            existing_links.extend(await self._db.get_links(note.id))
-
-        # Build all batch requests
-        link_requests = build_link_requests(notes, existing_links)
-        sessions = await self._db.list_sessions(peer_id)
-        pattern_requests = build_pattern_requests(notes, sessions)
-        contradiction_requests = build_contradiction_requests(candidate_pairs)
-        permanent_notes = await self._db.get_permanent_notes(peer_id)
-        peer = await self._db.get_peer(peer_id)
-        current_profile = peer.static_profile if peer else None
-        profile_request = build_profile_request(permanent_notes, current_profile)
-
-        # Combine into single batch with index tracking
-        all_requests = (
-            link_requests
-            + pattern_requests
-            + contradiction_requests
-            + [profile_request]
+        job = await self._gemini.poll_until_done(
+            await self._gemini.submit_batch(requests, name)
         )
+        replies = [
+            reply if isinstance(reply, dict) else None
+            for reply in await self._gemini.get_results(job)
+        ][:len(requests)]
+        replies += [None] * (len(requests) - len(replies))
 
-        n_link = len(link_requests)
-        n_pattern = len(pattern_requests)
-        n_contradiction = len(contradiction_requests)
+        refusal = getattr(job, "refusal", None)
+        refusal = refusal if isinstance(refusal, Refusal) else None
+        failed = replies.count(None) - (refusal.unsent if refusal else 0)
+        result.requests_sent += len(requests) - (refusal.unsent if refusal else 0)
+        result.requests_failed += failed
+        if refusal is not None:
+            result.stopped = refusal.message
+            result.stopped_status = refusal.status
+            result.stopped_provider = refusal.provider
+        elif failed == len(requests) > 1:
+            raise GeminiError(f"None of the {len(requests)} requests returned a result")
+        elif failed:
+            logger.warning("%d of %d requests of %s failed", failed, len(requests), name)
+        return replies
 
-        # Submit and poll
-        job_name = await self._gemini.submit_batch(
-            all_requests, f"dreamer-{peer_id}"
-        )
-        job = await self._gemini.poll_until_done(job_name)
-        all_results = await self._gemini.get_results(job)
+    async def _compare(self, notes: list[Note], result: CycleResult) -> set[str]:
+        """Find out which notes repeat, replace or contradict each other.
 
-        result.requests_sent = len(all_requests)
-        result.requests_failed = len(all_requests) - sum(
-            isinstance(r, dict) for r in all_results
-        )
-        if result.requests_failed == len(all_requests):
-            raise GeminiError(f"None of the {len(all_requests)} requests returned a result")
-        if result.requests_failed:
-            logger.warning(
-                "%d of %d Dreamer requests returned no usable result",
-                result.requests_failed, len(all_requests),
-            )
+        Returns the notes of which a comparison failed.
+        """
+        pairs = await self._relations.find_pairs(notes)
+        requests = build_relation_requests(pairs)
+        if not requests:
+            return set()
+        replies = await self._send(requests, f"relations-{notes[0].peer_id}", result)
+        # Also when the provider stopped halfway: these answers are paid for.
+        counts = await self._processor.process_relations(replies, pairs)
+        result.superseded = counts.superseded
+        result.contradictions_found = counts.conflicts
+        result.notes_deduped += counts.merged
+        size = RELATION_PAIRS_PER_REQUEST
+        return {
+            root for i, reply in enumerate(replies) if read_relations(reply) is None
+            for pair in pairs[i * size:(i + 1) * size] for root in pair.roots
+        }
 
-        def _usable(results: list[dict | None]) -> list[dict]:
-            """Drop the slots of failed requests."""
-            return [r for r in results if isinstance(r, dict)]
+    async def _conclude(
+        self, peer_id: str, notes: list[Note], result: CycleResult
+    ) -> set[str]:
+        """Link the notes that still hold, and look for patterns and the profile in them.
 
-        # Route results to processors by index boundaries
-        link_results = _usable(all_results[:n_link])
-        pattern_results = _usable(all_results[n_link : n_link + n_pattern])
-        contradiction_results = _usable(all_results[
-            n_link + n_pattern : n_link + n_pattern + n_contradiction
+        Returns the notes whose links failed. Patterns and the profile see all notes
+        at once, so a failure there does not count: everything would be paid twice.
+        """
+        fresh = await self._db.get_notes_by_ids([n.id for n in notes])
+        current = await self._current([
+            fresh[n.id] for n in notes
+            if n.id in fresh and fresh[n.id].canonical_note_id is None
+            and not fresh[n.id].is_invalidated
         ])
-        profile_idx = n_link + n_pattern + n_contradiction
-        profile_result = all_results[profile_idx] if profile_idx < len(all_results) else None
-
-        # Process each result type (best-effort per type)
-        try:
-            result.links_created = await self._processor.process_links(link_results)
-        except Exception:
-            logger.warning("Link processing failed", exc_info=True)
-
-        try:
-            result.patterns_found = await self._processor.process_patterns(
-                pattern_results, peer_id
-            )
-        except Exception:
-            logger.warning("Pattern processing failed", exc_info=True)
-
-        try:
-            result.contradictions_found = await self._processor.process_contradictions(
-                contradiction_results
-            )
-        except Exception:
-            logger.warning("Contradiction processing failed", exc_info=True)
-
-        if isinstance(profile_result, dict):
-            try:
-                await self._processor.process_profile(profile_result, peer_id)
-                result.profile_updated = True
-            except Exception:
-                logger.warning("Profile processing failed", exc_info=True)
-
-    async def _find_contradiction_candidates(
-        self, notes: list[Note], earlier: list[Note]
-    ) -> list[tuple[Note, Note]]:
-        """Find similar note pairs (cosine > 0.80) to check for contradictions.
-
-        Pairs each new note with the other new notes and with `earlier` ones.
-        """
-        pool = notes + earlier
-        if len(pool) < 2:
-            return []
-
-        contents = [n.search_text for n in pool]
-        embeddings = await asyncio.to_thread(
-            self._embedder.embed_documents, contents
-        )
-        emb_matrix = np.array(embeddings)
-
-        # Cosine similarity (embeddings are L2-normalized)
-        similarity = emb_matrix[:len(notes)] @ emb_matrix.T
-
-        pairs = [
-            (pool[i], pool[j])
-            for i, j in np.argwhere(similarity > _CONTRADICTION_COSINE_THRESHOLD)
-            if i < j
+        if not current:
+            return set()
+        existing_links = [
+            link for note in current for link in await self._db.get_links(note.id)
         ]
+        link_requests = build_link_requests(current, existing_links)
+        pattern_requests = build_pattern_requests(
+            current, await self._db.list_sessions(peer_id)
+        )
+        peer = await self._db.get_peer(peer_id)
+        profile_request = build_profile_request(
+            await self._current(await self._db.get_permanent_notes(peer_id)),
+            peer.static_profile if peer else None,
+        )
+        replies = await self._send(
+            link_requests + pattern_requests + [profile_request],
+            f"dreamer-{peer_id}", result,
+        )
+        n_link = len(link_requests)
+        links, patterns = replies[:n_link], replies[n_link:-1]
 
-        logger.info("Found %d contradiction candidate pairs", len(pairs))
-        return pairs
+        result.links_created = await self._processor.process_links(
+            [r for r in links if r is not None]
+        )
+        result.patterns_found = await self._processor.process_patterns(
+            [r for r in patterns if r is not None], peer_id
+        )
+        if replies[-1] is not None:
+            await self._processor.process_profile(replies[-1], peer_id)
+            result.profile_updated = True
+        size = LINK_NOTES_PER_REQUEST
+        return {
+            note.id for i, reply in enumerate(links)
+            if reply is None or not isinstance(reply.get("links"), list)
+            for note in current[i * size:(i + 1) * size]
+        }
+
+    async def _current(self, notes: list[Note]) -> list[Note]:
+        """Leave out the notes of which nothing holds any more."""
+        replaced = await self._db.get_replacements([n.id for n in notes])
+        return [n for n in notes if n.id not in replaced or not replaced[n.id].is_whole]
+
+    async def _update_graph(self, peer_id: str, notes: list[Note]) -> None:
+        """Add the entities of notes that have none yet to the graph. Best-effort."""
+        try:
+            await self._graph.load(peer_id)
+            done = await self._db.get_note_ids_with_entities([n.id for n in notes])
+            for note in notes:
+                entities = self._graph.extract_entities(note.search_text)
+                if entities and note.id not in done:
+                    await self._graph.add_note_entities(note, entities)
+        except Exception:
+            logger.warning("Updating the entity graph failed", exc_info=True)

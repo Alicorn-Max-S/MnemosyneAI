@@ -12,6 +12,9 @@ from google.genai import types
 
 from mnemosyne.config import DREAMER_POLL_MAX_ERRORS
 from mnemosyne.dreamer import DreamerOrchestrator, GeminiBatchError, GeminiClient, GeminiError
+from mnemosyne.dreamer.relations import Pair
+from mnemosyne.dreamer.task_builder import build_relation_requests
+from mnemosyne.models import NewNote, Note
 from mnemosyne.pipeline.note_writer import NoteWriter
 from tests.fakes import FakeColBERT, FakeEmbedder, FakeZvec
 
@@ -228,17 +231,20 @@ class TestCycles:
         backend.submit_batch.assert_not_called()
 
     async def test_new_note_is_checked_against_earlier_ones(self, store):
-        """Contradictions must be found between notes from different cycles."""
+        """Conflicts must be found between notes from different cycles."""
         peer = await store.create_peer("Max")
-        old = await store.create_note(peer.id, "I always eat red meat daily")
         backend = self._backend([{"links": []}, {"patterns": []}, None])
         orchestrator = _orchestrator(store, backend)
+        writer = orchestrator._processor._writer
+        await writer.save(peer.id, [NewNote(content="I always eat red meat daily")])
         await orchestrator.run_cycle(peer.id)
 
-        new = await store.create_note(peer.id, "I never eat red meat daily")
-        backend.get_results.return_value = [
-            {"links": []}, {"patterns": []},
-            {"contradictions": [{"note_id_a": new.id, "note_id_b": old.id}]}, None,
+        await writer.save(peer.id, [NewNote(content="I never eat red meat daily")])
+        backend.get_results.return_value = None
+        backend.get_results.side_effect = [
+            [{"relations": [{"pair": 1, "relation": "conflict", "quote_a": "always eat red meat",
+                             "quote_b": "never eat red meat"}]}],
+            [{"links": []}, {"patterns": []}, None],
         ]
         result = await orchestrator.run_cycle(peer.id)
         assert result.contradictions_found == 1
@@ -253,3 +259,10 @@ class TestCycles:
         ])
         result = await _orchestrator(store, backend).run_cycle(peer.id)
         assert (result.links_created, result.patterns_found) == (1, 1)
+
+
+async def test_the_real_sdk_takes_a_relation_request(server, gemini):
+    pair = Pair(*[Note(id=i, peer_id="p", content=i, created_at="x", updated_at="x") for i in "ab"])
+    await gemini.submit_batch(build_relation_requests([pair]), "relations")
+    request = server.submitted[0]["batch"]["inputConfig"]["requests"]["requests"][0]["request"]
+    assert request["generationConfig"]["thinkingConfig"] == {"thinking_level": "MINIMAL"}

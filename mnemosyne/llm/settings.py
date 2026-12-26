@@ -11,9 +11,8 @@ from mnemosyne.config import (
     LLM_JOB_REASONING,
     PROVIDER_INWORLD,
     PROVIDER_TINKER,
-    TINKER_REASONING_SUBSTITUTES,
 )
-from mnemosyne.llm.providers import LLMConfigError, LLMProvider, get_provider
+from mnemosyne.llm.providers import LLMConfigError, LLMProvider, get_provider, usable_effort
 
 # The providers offered for choosing, in the order they are picked automatically.
 CHOOSABLE_PROVIDERS = (PROVIDER_INWORLD, PROVIDER_TINKER)
@@ -35,11 +34,7 @@ def provider_for_job(job: str, name: str, model: str | None = None) -> LLMProvid
     if job not in LLM_JOB_MODELS or name not in CHOOSABLE_PROVIDERS:
         raise LLMConfigError(f"Unknown job or provider: {job!r}, {name!r}")
     model = model or LLM_JOB_MODELS[job][name]
-    effort = LLM_JOB_REASONING[job]
-    if name == PROVIDER_TINKER:
-        for prefix, substitutes in TINKER_REASONING_SUBSTITUTES.items():
-            if model.startswith(prefix):
-                effort = substitutes.get(effort, effort)
+    effort = usable_effort(name, model, LLM_JOB_REASONING[job])
     provider = get_provider(name)
     return replace(provider, model=model, extra_body={"reasoning_effort": effort})
 

@@ -1,8 +1,11 @@
-"""Pydantic data models for Mnemosyne."""
+"""Data models for Mnemosyne."""
 
 import json
+from dataclasses import dataclass, field
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from mnemosyne.utils.clear import is_covered
 
 
 class Peer(BaseModel):
@@ -190,6 +193,40 @@ class Link(BaseModel):
         return cls(**data)
 
 
+@dataclass
+class ReplacedPart:
+    """The words of a note that no longer hold, or None for all, and what replaced them."""
+
+    quote: str | None
+    note: Note
+
+
+@dataclass
+class Replacement:
+    """What replaced a note. Its parts are in the order in which they were replaced."""
+
+    parts: list[ReplacedPart] = field(default_factory=list)
+    # Where each part led in the end: the note that holds now, newest first.
+    newest: list[Note] = field(default_factory=list)
+    # The note after which nothing of the old one was left, or None while a part holds.
+    ended_by: Note | None = None
+    _quotes: dict[str, list[str]] = field(default_factory=dict)  # by the text they are from
+
+    def add(self, content: str, quote: str | None, note: Note) -> None:
+        """Add the next replacement of a note, or of a copy with other words."""
+        self.parts.append(ReplacedPart(quote, note))
+        quotes = self._quotes.setdefault(content, [])
+        if quote is not None:
+            quotes.append(quote)
+        if self.ended_by is None and (quote is None or is_covered(content, quotes)):
+            self.ended_by = note
+
+    @property
+    def is_whole(self) -> bool:
+        """Whether nothing of the note still holds."""
+        return self.ended_by is not None
+
+
 class PeerProfile(BaseModel):
     """A static profile (Peer Card) generated from permanent notes."""
 
@@ -250,10 +287,17 @@ class RetrievalResult(BaseModel):
     q_value_boost: float = 0.0
     agent_topic_penalty: float = 1.0
     source: str
+    # Set by retrieval/replacements.py. Days are ISO dates where the user was.
+    replaced_by: str | None = None   # ID of the newest note that replaced it
+    replaced_on: str | None = None   # None while a part of it still holds
+    replaced_parts: list[dict[str, str]] = Field(default_factory=list)  # {"quote", "on"}
+    conflicts_with: list[str] = Field(default_factory=list)  # IDs of other results
+    conflict_days: list[str] = Field(default_factory=list)
     # Read from the source message; see retrieval/render.py.
     said_on: str | None = None
     passage: str | None = None
     passage_corrected_on: str | None = None
+    passage_replaced_on: str | None = None
     context_role: str | None = None  # who wrote the words in the note's context quote
 
 
@@ -269,6 +313,10 @@ class MessageResult(BaseModel):
     # What to read first: notes that corrected it, newest first, or else a later
     # message that opens like a correction. The second is only a guess.
     replaced_by: list[Note] = Field(default_factory=list)
+    change: str | None = None        # "corrected" or "replaced"
+    changed_on: str | None = None
+    is_partly_changed: bool = False  # the excerpt says more than what was changed
+    said_on: str | None = None
     followed_by: "MessageResult | None" = None
 
 
@@ -280,6 +328,8 @@ class ReflectiveResult(BaseModel):
     iterations: int = 0
     evidence: dict[str, str] = Field(default_factory=dict)
     gaps: list[str] = Field(default_factory=list)
+    messages: list[MessageResult] = Field(default_factory=list)
+    not_found: bool = False  # the reflect step found no answer to any part of the question
     latency_ms: float = 0.0
 
 
