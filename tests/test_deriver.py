@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from mnemosyne.config import EXTRACT_MAX_CHARS, FORGOTTEN_CHAR, REPLY_MAX_CHARS
+from mnemosyne.llm.usage import count_tokens
 from mnemosyne.pipeline.deriver import Deriver, DeriverAPIError, DeriverParseError, SplitDeriver, VerbatimDeriver
 from mnemosyne.pipeline.extraction import Extraction, Source, Turn
 from tests.fakes import extracted
@@ -395,9 +396,66 @@ async def test_code_keeps_its_veto(quote, clear):
     assert asked == [] and result.excerpts == [] and result.dropped_refused == 1
 
 
-@pytest.mark.parametrize("answers", [
-    [httpx.Response(400, json={"error": "mock"})], [{"checks": []}], [{"checks": [{"n": 2, **_YES}]}], [{}],
-])
-async def test_a_failed_check_is_no_no(answers):
-    with pytest.raises((DeriverAPIError, DeriverParseError)):
-        await _checked("it is Zyrtec", _ZYRTEC, *answers)
+async def test_a_failed_check_is_no_no():
+    with pytest.raises(DeriverAPIError):
+        await _checked("it is Zyrtec", _ZYRTEC, httpx.Response(400, json={"error": "mock"}))
+
+
+_THREE = [
+    *_ZYRTEC, _quote(2, "it is a kayak", alone=False, clear="My boat is a kayak"), _quote(3, "I like tea"),
+]
+
+
+async def test_a_version_left_out_is_asked_about_once_more():
+    text = "it is Zyrtec. it is a kayak. I like tea."
+    result, asked = await _checked(
+        text, _THREE, {"checks": [{"n": 1, **_YES}]}, {"checks": [{"n": 1, **_YES}]},
+    )
+    assert _texts(_source(text), result) == ["it is Zyrtec", "it is a kayak", "I like tea"]
+    assert "My medication" not in asked[1]["messages"][1]["content"]  # that one has its answer
+
+
+@pytest.mark.parametrize("useless", [{"checks": [{"n": 7, **_YES}]}, {"checks": "yes"}, {}, {"checks": []}])
+async def test_without_any_answer_only_that_note_is_lost(useless):
+    text = "it is Zyrtec. it is a kayak. I like tea."
+    result, asked = await _checked(text, _THREE, {"checks": [{"n": 1, **_YES}]}, useless)
+    assert len(asked) == 2 and result.dropped_refused == 1
+    assert _texts(_source(text), result) == ["it is Zyrtec", "I like tea"]
+    result, asked = await _checked(text, _THREE, useless, useless)
+    assert _texts(_source(text), result) == ["I like tea"] and result.dropped_refused == 2
+
+
+# ── What it costs ───────────────────────────────────────────────────
+
+
+def _paid(content: object, sent: object, received: object) -> httpx.Response:
+    """A reply with what the provider says it used."""
+    text = content if isinstance(content, str) else json.dumps(content)
+    return httpx.Response(200, json={
+        "choices": [{"message": {"content": text}}],
+        "usage": {"prompt_tokens": sent, "completion_tokens": received},
+    })
+
+
+async def test_tokens_are_counted_per_job_also_of_a_useless_reply(monkeypatch):
+    monkeypatch.setattr("mnemosyne.pipeline.deriver.asyncio.sleep", AsyncMock())
+    one = Deriver(api_key="k", base_url="https://test.example.com/v1")
+    one._client.post = AsyncMock(side_effect=[
+        _paid("no JSON", 100, 7), _paid({"notes": _ZYRTEC}, 100, 20),
+        _paid({"checks": [{"n": 1, **_YES}]}, 50, 5), _paid({"labels": [{"n": 1}]}, None, 9),
+    ])
+    both, source = SplitDeriver(one, one), _source("it is Zyrtec")
+    with count_tokens() as used:
+        await both.score(source, (await both.extract(source)).excerpts)
+    assert used.jobs == {"extract": [2, 200, 27], "check": [1, 50, 5], "score": [1, 0, 9]}
+    assert str(used).startswith("extract 2 calls 200 in 27 out, check 1 call 50 in 5 out")
+
+
+async def test_messages_read_at_once_are_counted_apart():
+    async def _one(tokens: int) -> dict:
+        client = Deriver(api_key="k", base_url="https://test.example.com/v1")
+        client._client.post = AsyncMock(return_value=_paid({"notes": []}, tokens, 1))
+        with count_tokens() as used:
+            await asyncio.gather(client.extract(_source("a")), client.extract(_source("b")))
+            return used.jobs
+    assert await asyncio.gather(_one(1), _one(5)) == [{"extract": [2, 2, 2]}, {"extract": [2, 10, 2]}]

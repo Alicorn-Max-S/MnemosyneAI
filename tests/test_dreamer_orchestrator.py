@@ -280,3 +280,11 @@ class TestDreamerOrchestrator:
 
         # The two repeats should have been merged
         assert result.notes_deduped == 1
+
+
+async def test_a_cycle_logs_its_tokens(store, embedder, zvec, mock_gemini, mock_deriver, caplog):
+    peer = await store.create_peer("me")
+    orch = DreamerOrchestrator(store, embedder, zvec, mock_gemini, mock_deriver)
+    with caplog.at_level("INFO", logger="mnemosyne"):
+        await orch.run_cycle(peer.id)
+    assert "Tokens of a Dreamer cycle: none" in caplog.messages

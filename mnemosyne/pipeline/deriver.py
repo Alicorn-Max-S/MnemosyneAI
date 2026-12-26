@@ -14,6 +14,7 @@ from dataclasses import replace
 import httpx
 
 from mnemosyne.config import (
+    CLEAR_CHECK_RETRIES,
     CLEAR_CHECK_TEMPERATURE,
     CONTEXT_TURN_MAX_CHARS,
     REPLY_MAX_CHARS,
@@ -30,6 +31,7 @@ from mnemosyne.config import (
     QUOTE_RETRIES,
 )
 from mnemosyne.llm.providers import LLMProvider, least_effort, provider_from_env
+from mnemosyne.llm.usage import add_usage
 from mnemosyne.pipeline.clear_check import CLEAR_CHECK_PROMPT, is_right, to_check
 from mnemosyne.pipeline.extraction import (
     Excerpt,
@@ -466,8 +468,12 @@ class Deriver:
         retry_delays: list[float] = DERIVER_RETRY_DELAYS,
         reason: bool = True,
         max_tokens: int | None = None,
+        job: str = "other",
     ) -> dict:
-        """Send a chat completion request with retry logic. Returns parsed JSON content."""
+        """Send a chat completion request with retry logic. Returns parsed JSON content.
+
+        `job` is the name under which its tokens are counted.
+        """
         body = {
             "model": self._model,
             "messages": messages,
@@ -525,7 +531,11 @@ class Deriver:
                     self._name,
                 )
 
-            # 2xx — parse the response
+            # 2xx — parse the response. One that cannot be read was paid for as well.
+            try:
+                add_usage(job, response.json())
+            except ValueError:
+                add_usage(job, None)
             try:
                 return _parse_reply(response)
             except ValueError as exc:
@@ -550,6 +560,7 @@ class Deriver:
         retry_delays: list[float] = DERIVER_RETRY_DELAYS,
         reason: bool = True,
         max_tokens: int | None = None,
+        job: str = "other",
     ) -> dict:
         """Run a JSON-mode chat completion against the configured endpoint.
 
@@ -558,7 +569,7 @@ class Deriver:
         without standing up a second HTTP client. `max_retries` and
         `retry_delays` let a caller impose its own retry budget. With `reason`
         off, the model reasons as little as it can, whatever the job's level is.
-        `max_tokens` cuts a reply off that does not end.
+        `max_tokens` cuts a reply off that does not end. Tokens are counted under `job`.
 
         Raises:
             DeriverAPIError: On unrecoverable API errors or exhausted retries.
@@ -566,7 +577,7 @@ class Deriver:
         """
         return await self._call_api(
             messages, temperature, max_retries=max_retries, retry_delays=retry_delays,
-            reason=reason, max_tokens=max_tokens,
+            reason=reason, max_tokens=max_tokens, job=job,
         )
 
     async def extract(self, source: Source) -> Extraction:
@@ -583,7 +594,7 @@ class Deriver:
             {"role": "system", "content": EXTRACT_SYSTEM_PROMPT},
             {"role": "user", "content": _source_text(source)},
         ]
-        raw = await self._call_api(messages, DERIVER_EXTRACT_TEMPERATURE)
+        raw = await self._call_api(messages, DERIVER_EXTRACT_TEMPERATURE, job="extract")
         reply = Reply(
             _numbered(_entries(raw, "notes", "quote")), _numbered(_pasted(raw)), read_points(raw),
         )
@@ -607,7 +618,7 @@ class Deriver:
                 {"role": "assistant", "content": json.dumps(raw, ensure_ascii=False)},
                 {"role": "user", "content": _ask_again(reply, quotes, blocks)},
             ]
-            raw = await self._call_api(messages, DERIVER_EXTRACT_TEMPERATURE)
+            raw = await self._call_api(messages, DERIVER_EXTRACT_TEMPERATURE, job="extract")
             again = _entries(raw, "notes", "quote") if quotes else []
             for numbers, old, answers, key in (
                 (quotes, reply.notes, again, "quote"),
@@ -638,23 +649,35 @@ class Deriver:
     async def check_clear(self, source: Source, proposals: list[Excerpt]) -> list[Excerpt]:
         """Return the proposals whose clear version says what the user meant.
 
+        One without an answer is asked about once more, and then it is not among them.
+        The model would leave it out in every new try, and the message has other notes.
+
         Raises:
-            DeriverError: If the API call fails or leaves out a version. That is no "no":
-                the message is to be tried again.
+            DeriverAPIError: If the API call fails. That is no "no": the message is to be
+                tried again.
         """
-        if not proposals:
-            return []
-        versions = json.dumps(to_check(source, proposals), ensure_ascii=False)
-        reply = await self._call_api([
-            {"role": "system", "content": CLEAR_CHECK_PROMPT},
-            {"role": "user", "content": f"{_source_text(replace(source, reply=None))}\n\n"
-                                        f"<versions>\n{versions}\n</versions>"},
-        ], CLEAR_CHECK_TEMPERATURE, reason=False)
-        answers = {_number(entry): entry for entry in _entries(reply, "checks", "n")}
-        if not all(n in answers for n in range(1, len(proposals) + 1)):
-            raise DeriverParseError(f"API checked not all of {len(proposals)} clear versions")
-        right = [e for n, e in enumerate(proposals, start=1) if is_right(answers[n])]
-        logger.info("Checked %d clear versions again, %d are right", len(proposals), len(right))
+        waiting, right = list(proposals), []
+        conversation = _source_text(replace(source, reply=None))
+        for _ in range(1 + CLEAR_CHECK_RETRIES):
+            if not waiting:
+                break
+            versions = json.dumps(to_check(source, waiting), ensure_ascii=False)
+            try:
+                reply = await self._call_api([
+                    {"role": "system", "content": CLEAR_CHECK_PROMPT},
+                    {"role": "user", "content":
+                        f"{conversation}\n\n<versions>\n{versions}\n</versions>"},
+                ], CLEAR_CHECK_TEMPERATURE, reason=False, job="check")
+                answers = {_number(entry): entry for entry in _entries(reply, "checks", "n")}
+            except DeriverParseError as exc:
+                logger.warning("The check of %d clear versions is unusable: %s", len(waiting), exc)
+                continue
+            right += [e for n, e in enumerate(waiting, start=1) if is_right(answers.get(n, {}))]
+            waiting = [e for n, e in enumerate(waiting, start=1) if n not in answers]
+        logger.info(
+            "Checked %d clear versions again: %d are right, %d got no answer",
+            len(proposals), len(right), len(waiting),
+        )
         return right
 
     async def score(self, source: Source, excerpts: list[Excerpt]) -> list[dict]:
@@ -691,7 +714,7 @@ class Deriver:
             {"role": "system", "content": SCORE_SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps(notes, ensure_ascii=False)},
         ]
-        reply = await self._call_api(messages, DERIVER_SCORE_TEMPERATURE)
+        reply = await self._call_api(messages, DERIVER_SCORE_TEMPERATURE, job="score")
         labels = {_number(entry): entry for entry in _entries(reply, "labels", "n")}
         found = [labels.get(n, {}) for n in range(1, len(notes) + 1)]
         if not any(found):

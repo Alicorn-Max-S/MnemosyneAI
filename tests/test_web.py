@@ -1,5 +1,6 @@
 """Tests for the web app: real stores and pipeline, stand-in models."""
 
+import logging
 import re
 import sqlite3
 import time
@@ -26,6 +27,7 @@ from mnemosyne.pipeline.extraction import (
     read_points,
 )
 from mnemosyne.web import create_app
+from mnemosyne.web.app import _show_log
 from tests.fakes import extracted
 from tests.reactions import infer, react
 
@@ -526,3 +528,17 @@ def test_guidelines_are_shown_with_their_reactions_and_can_be_dismissed(make_cli
         res = client.post("/api/guidelines/dismiss", json={"behavior_id": rule})
         assert (res.status_code, res.json()) == (200, [])
         assert client.get("/api/guidelines").json() == []
+
+
+def test_the_log_is_shown_unless_the_program_set_it_up(monkeypatch):
+    package = logging.getLogger("mnemosyne")
+    monkeypatch.setattr(package, "handlers", [])
+    monkeypatch.setattr(package, "level", logging.NOTSET)
+    monkeypatch.setattr(package, "propagate", False)  # as if nothing were set up above it
+    _show_log()
+    _show_log()
+    assert len(package.handlers) == 1 and package.isEnabledFor(logging.INFO)
+    own = [logging.NullHandler()]
+    monkeypatch.setattr(package, "handlers", own)
+    _show_log()
+    assert package.handlers == own

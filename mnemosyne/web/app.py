@@ -225,6 +225,21 @@ def _stored_token(data_dir: str) -> str:
     return path.read_text().strip()
 
 
+def _show_log() -> None:
+    """Print what the package logs, unless the program that runs it has set up logging.
+
+    Uvicorn sets it up for itself only. The lines hold counts and IDs and no text of the
+    user's, among them the tokens used by each message and Dreamer cycle.
+    """
+    package = logging.getLogger("mnemosyne")
+    if package.hasHandlers():
+        return
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    package.addHandler(handler)
+    package.setLevel(logging.INFO)
+
+
 def create_app(
     token: str | None = None,
     data_dir: str | None = None,
@@ -238,6 +253,7 @@ def create_app(
     Raises:
         RuntimeError: If the token is too short to be safe.
     """
+    _show_log()
     data_dir = data_dir or os.environ.get("MNEMOSYNE_DATA_DIR", DEFAULT_DATA_DIR)
     token = token or os.environ.get("MNEMOSYNE_TOKEN") or _stored_token(data_dir)
     if len(token) < WEB_MIN_TOKEN_CHARS:

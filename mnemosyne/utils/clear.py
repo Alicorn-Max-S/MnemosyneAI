@@ -51,6 +51,11 @@ _NEGATIONS = frozenset("""
 """.split())
 # A polite wish and no condition.
 _WISH = re.compile(r"\bwould like\b")
+# "Could you please find me a kayak": how a request begins, and no doubt or condition.
+_REQUEST = re.compile(
+    r"((?:^|[.!?,;:\n])\W*(?:(?:also|and|but|so|then|now|ok|okay|well|yes|hi|hey|thanks|please)\b\W*)*)"
+    r"(?:can|could|would|will) you\b"
+)
 # Said while changing one's mind, and pointless once the mind is made up.
 _TURNS = frozenset({"actually", "wait", "oops", "kidding", "joking", "jk"})
 
@@ -103,9 +108,9 @@ def _markers(text: str) -> tuple[int, set[str]]:
     """Return how often a text negates, and its other words that change a meaning."""
     found = [
         " ".join(match[0].split()).replace("'", "")
-        for match in MARKERS.finditer(_WISH.sub(
+        for match in MARKERS.finditer(_REQUEST.sub(r"\1", _WISH.sub(
             "like", text.translate(STRAIGHT_QUOTES).casefold()
-        ))
+        )))
     ]
     negations = [w for w in found if w in _NEGATIONS or w.endswith("nt") and w != "want"]
     return len(negations), set(found) - set(negations) - _TURNS

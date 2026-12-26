@@ -2,7 +2,7 @@
 
 import pytest
 
-from mnemosyne.utils.clear import clear_problem
+from mnemosyne.utils.clear import changed_meaning, clear_problem
 
 
 @pytest.mark.parametrize(("before", "quote", "clear"), [
@@ -60,3 +60,16 @@ def test_filled_in(before, quote, clear):
 ])
 def test_dropped(before, quote, clear, problem):
     assert clear_problem(clear, quote, [before, quote]) == problem
+
+
+@pytest.mark.parametrize(("quote", "clear", "problem"), [
+    ("Could you please find me a kayak?", "I want a kayak", None),
+    ("Also, would you order it", "I want the kayak ordered", None),
+    ("I like tea. Can you make some?", "I like tea and want some made", None),
+    ("It could be the seal", "It is the seal", "a condition or doubt was added or lost"),
+    ("I think you could fix it", "I want you to fix it", "a condition or doubt was added or lost"),
+    ("Could you check if it leaks?", "I want the kayak checked", "a condition or doubt was added or lost"),
+    ("Could you not order it?", "I want it ordered", "a negation was added or lost"),
+])
+def test_how_a_request_begins_is_no_doubt(quote, clear, problem):
+    assert changed_meaning(clear, quote) == problem
