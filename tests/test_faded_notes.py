@@ -25,14 +25,16 @@ class _World:
         self.zvec, self.embedder = FakeZvec(), FakeEmbedder()
         self.writer = NoteWriter(store, self.embedder, self.zvec)
 
-    async def say(self, text: str, days_ago: float, durability: str = "ephemeral") -> Note:
+    async def say(
+        self, text: str, days_ago: float, durability: str = "ephemeral", weight: object = 0.1,
+    ) -> Note:
         """Let the Extractor make one note of a message."""
         class _Model:
             async def extract(self, source):
                 return extracted(source, source.text)
 
             async def score(self, source, excerpts):
-                return [{"durability": durability} for _ in excerpts]
+                return [{"durability": durability, "emotional_weight": weight} for _ in excerpts]
 
         at = (datetime.now(UTC) - timedelta(days=days_ago)).isoformat()
         message_id = await ingest_message(
@@ -68,6 +70,15 @@ async def world(store, monkeypatch) -> _World:
 ])
 async def test_only_what_was_short_lived_and_is_old_does_not_wait(world, days_ago, durability, waits):
     note = await world.say("My flight leaves from gate nine", days_ago, durability)
+    assert await world.waits(note) is waits
+
+
+@pytest.mark.parametrize(("weight", "waits"), [
+    (0.0, False), (0.2, False), (0.3, True), (0.8, True),
+    (None, True), ("heavy", True),  # the Scorer said nothing usable
+])
+async def test_what_weighed_on_the_user_waits_all_the_same(world, weight, waits):
+    note = await world.say("My sister was in the ER after a bee sting", OLD, weight=weight)
     assert await world.waits(note) is waits
 
 
