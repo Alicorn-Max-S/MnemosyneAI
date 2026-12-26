@@ -31,6 +31,7 @@ from mnemosyne.dreamer.task_builder import (
     build_behavior_check_requests,
     build_distill_requests,
     build_link_requests,
+    build_reaction_check_requests,
     build_relation_requests,
     build_review_requests,
     build_statement_requests,
@@ -191,9 +192,15 @@ class DreamerOrchestrator:
             # An account that was just refused is refused again.
             if not chosen or result.stopped_status is not None:
                 return
-            reviews = await self._reviewer.review(chosen, lambda shown: self._send(
-                build_review_requests(shown), f"review-{peer_id}", result
-            ))
+            reviews = await self._reviewer.review(
+                chosen,
+                send=lambda shown: self._send(
+                    build_review_requests(shown), f"review-{peer_id}", result
+                ),
+                check=lambda notes: self._send(
+                    build_reaction_check_requests(notes), f"check-reactions-{peer_id}", result
+                ),
+            )
             result.sessions_reviewed = reviews.reviewed
             result.behaviors_recorded = reviews.recorded
             result.behaviors_dropped = len(reviews.dropped)

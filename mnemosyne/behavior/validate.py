@@ -86,6 +86,7 @@ class Observation:
     signals: list[str]
     is_standing_instruction: bool
     created_at: str
+    is_elsewhere: bool = False  # what they reacted to is in a report, a file or another chat
 
 
 @dataclass
@@ -230,7 +231,7 @@ def _check(
         behavior_message=answer, behavior_quote=answer.content[slice(*place)],
         reaction_message=said, reaction_quote=quote, signals=kinds,
         is_standing_instruction=is_standing,
-        created_at=created_at,
+        created_at=created_at, is_elsewhere=raw.get("is_elsewhere") is True,
     )
 
 
@@ -261,12 +262,46 @@ def _checked_quote(quote: object, rule: str) -> str:
     return quote
 
 
+def _without_marks(text: str) -> tuple[str, list[int]]:
+    """Return a text without the signs that make words bold or code, and where each was.
+
+    Only a sign at the edge of words is one: "2*3" stays.
+    """
+    kept = [
+        i for i, char in enumerate(text)
+        if char not in "*`" or (
+            0 < i < len(text) - 1 and text[i - 1].isalnum() and text[i + 1].isalnum()
+        )
+    ]
+    return "".join(text[i] for i in kept), kept
+
+
 def _place(text: str, quote: object, rule: str) -> Span:
-    """Return where a quote stands in a text."""
-    span = find_quote(text, _checked_quote(quote, rule))
+    """Return where words of the agent stand in its message.
+
+    Models copy "**No.** Use this" as "No. Use this". The words have to be the same.
+    """
+    quote = _checked_quote(quote, rule)
+    span = find_quote(text, quote)
+    if span is None:
+        plain, places = _without_marks(text)
+        found = find_quote(plain, _without_marks(quote)[0])
+        if found is not None:
+            start = places[found[0]]
+            while start > 0 and text[start - 1] in "*`":  # or "**No.** Use" would lose two of four
+                start -= 1
+            span = start, places[found[1] - 1] + 1
     _need(span, rule)
     _need(_is_enough(text, span), QUOTE_TOO_SHORT)
     return trim(text, *span)
+
+
+def find_passage(text: str, quote: object) -> str | None:
+    """Return a quote in the text's own characters, or None if it may not be stored."""
+    try:
+        return text[slice(*_place(text, quote, BEHAVIOR_QUOTE_MISSING))]
+    except _Refused:
+        return None
 
 
 def _reaction(said: Message, quote: object, pasted: list[Span] | None) -> Span:

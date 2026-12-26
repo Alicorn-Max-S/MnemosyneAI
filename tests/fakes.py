@@ -10,7 +10,12 @@ import re
 
 import numpy as np
 
-from mnemosyne.behavior.prompts import CHECK_PROMPT, DISTILL_PROMPT, REVIEW_PROMPT
+from mnemosyne.behavior.prompts import (
+    CHECK_PROMPT,
+    DISTILL_PROMPT,
+    REACTION_CHECK_PROMPT,
+    REVIEW_PROMPT,
+)
 from mnemosyne.config import COLBERT_TOKEN_DIM, EMBEDDING_DIM
 from mnemosyne.dreamer.prompts import RELATION_PROMPT, STATEMENT_PROMPT, VERIFY_PROMPT
 from mnemosyne.intelligence.reranker import ColBERTReranker
@@ -30,6 +35,21 @@ def agrees(rule: dict) -> dict:
         "moments": [{"id": m["id"], "shows": "for"} for m in rule["moments"]], "adds": None,
         "everywhere": True, "hides_problems": False, "same_as": None, "verdict": "supported",
     }
+
+
+# What the second look says of a note that reads the user right.
+HOLDS = {
+    "says": "It is python3.", "is": "objects", "whose": "agent", "shown": True,
+    "better_quote": None, "adds": None, "is_the_point": True, "helps_elsewhere": True,
+}
+
+
+def all_hold(payload: dict) -> dict:
+    """Let the second look bear out every note of a conversation."""
+    kinds = {"mistake": "objects", "success": "praises"}
+    return {"checks": [
+        HOLDS | {"n": note["n"], "is": kinds[note["kind"]]} for note in payload["notes"]
+    ]}
 
 
 class FakeDreamer:
@@ -89,6 +109,8 @@ class FakeDreamer:
             ]}
         if prompt == REVIEW_PROMPT:
             return self.reviews(payload)
+        if prompt == REACTION_CHECK_PROMPT:
+            return all_hold(payload)
         if prompt == DISTILL_PROMPT:
             return self.distils(payload)
         if prompt == CHECK_PROMPT:

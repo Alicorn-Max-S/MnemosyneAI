@@ -13,7 +13,7 @@ from mnemosyne.config import FORGOTTEN_CHAR
 from mnemosyne.dreamer.chat_client import Refusal
 from mnemosyne.dreamer.orchestrator import CycleResult, DreamerOrchestrator
 from mnemosyne.models import BehavioralNote
-from tests.fakes import FakeDreamer, FakeEmbedder, FakeZvec
+from tests.fakes import HOLDS, FakeDreamer, FakeEmbedder, FakeZvec, all_hold
 
 ASKED = "How do I run the script on my machine?"
 ANSWER = "Sorry! Use `python script.py` for that."
@@ -42,6 +42,8 @@ class World:
         self.reviewer = SessionReviewer(store, FakeEmbedder())
         self.payloads: list[dict] = []
         self.answers = lambda payload: {"observations": [observation()]}
+        self.checked: list[dict] = []
+        self.verdicts = all_hold
 
     async def say(self, session_id: str, turns, at: datetime) -> None:
         """Add messages, a minute apart."""
@@ -67,9 +69,14 @@ class World:
         self.payloads += payloads
         return [self.answers(p) for p in payloads]
 
+    async def check(self, payloads: list[dict]) -> list[dict | None]:
+        """Answer the second look at notes."""
+        self.checked += payloads
+        return [self.verdicts(p) for p in payloads]
+
     async def review(self):
         """Review everything that waits."""
-        return await self.reviewer.review(await self.reviewer.waiting(self.peer_id), self.send)
+        return await self.reviewer.review(await self.reviewer.waiting(self.peer_id), self.send, self.check)
 
     async def notes(self) -> list[BehavioralNote]:
         """Return what is stored."""
@@ -150,7 +157,7 @@ async def test_after_new_messages_only_their_reactions_count(world):
     await world.say(session_id, more, datetime.now(UTC) - timedelta(days=1))
     world.answers = lambda payload: {"observations": [
         observation(10, 11, lesson="Say python3"),  # the old one, in other words
-        observation(12, 13, behavior_quote="python3 script.py, sorry"),
+        observation(12, 13, behavior_quote="python3 script.py, please"),
         observation(12, 13, behavior_quote="python3 script.py", reaction_quote="Stop saying sorry"),
     ]}
     result = await world.review()
@@ -194,11 +201,42 @@ async def test_no_more_than_eight_of_one_conversation(world):
 
 async def test_long_texts_are_cut_but_quotes_are_found_in_all_of_them(world):
     middle = " It has to be python3 here. "
-    await world.talk([BASE[0], ("assistant", "a " * 2000 + ANSWER + " b" * 2000),
+    await world.talk([BASE[0], ("assistant", "a " * 5000 + ANSWER + " b" * 5000),
                       ("user", "c " * 6000 + middle + " d" * 6000)])
     assert (await world.review()).recorded == 1
     _, answer, reaction = world.payloads[0]["messages"]
-    assert len(answer["text"]) <= 1500 and len(reaction["text"]) <= 6000
+    assert len(answer["text"]) <= 8000 and len(reaction["text"]) <= 6000
+
+
+# ── The second look ─────────────────────────────────────────────────
+
+
+async def test_a_misread_note_goes_and_the_conversation_is_done(world):
+    await world.talk()
+    world.verdicts = lambda payload: {"checks": [HOLDS | {"n": 1, "is": "asks"}]}
+    result = await world.review()
+    assert (result.reviewed, result.recorded, result.dropped_by_rule) == (1, 0, {"no_reaction": 1})
+    assert await world.reviewer.waiting(world.peer_id) == [] == await world.notes()
+
+
+async def test_without_an_answer_to_the_second_look_it_waits(world):
+    session_id = await world.talk()
+    for answer in (None, {"checks": []}, {"checks": "yes"}):
+        world.verdicts = lambda payload, answer=answer: answer
+        assert (await world.review()).failed_session_ids == [session_id]
+    assert await world.notes() == []
+    world.checked.clear()
+    world.answers = lambda payload: {"observations": []}
+    assert (await world.review()).reviewed == 1 and world.checked == []  # nothing to look at
+
+
+async def test_what_the_user_reacts_to_can_stand_elsewhere(world):
+    await world.talk()
+    world.answers = lambda payload: {"observations": [observation(is_elsewhere=True)]}
+    await world.review()
+    note, = await world.notes()
+    assert note.behavior.endswith("(in something that is not part of the conversation)")
+    assert world.checked[0]["notes"][0]["is_elsewhere"] is True
 
 
 # ── What changes meanwhile ──────────────────────────────────────────
@@ -223,7 +261,7 @@ async def test_nothing_is_stored_if_the_conversation_changed_meanwhile(world, ch
                 )
         return [{"observations": [observation()]}]
 
-    result = await world.reviewer.review([session_id], _send)
+    result = await world.reviewer.review([session_id], _send, world.check)
     assert (result.reviewed, result.recorded, await world.notes()) == (0, 0, [])
     assert await world.reviewer.waiting(world.peer_id) == []
 
@@ -235,7 +273,7 @@ async def test_something_forgotten_elsewhere_costs_no_review(world):
         world.db.erasures += 1
         return [{"observations": [observation()]}]
 
-    result = await world.reviewer.review(await world.reviewer.waiting(world.peer_id), _send)
+    result = await world.reviewer.review(await world.reviewer.waiting(world.peer_id), _send, world.check)
     assert result.recorded == 1
 
 
@@ -256,7 +294,7 @@ async def test_the_request_holds_no_belief_and_no_other_conversation(world):
         )
     await world.talk([("user", again)], age=timedelta(minutes=20))
     world.answers = lambda payload: {"observations": []}
-    await world.reviewer.review([session_id], world.send)
+    await world.reviewer.review([session_id], world.send, world.check)
     seen = json.dumps(world.payloads)
     assert "quick_restart" in seen and "repeated_request" in seen
     assert "walrus" not in seen and "zebra" not in seen
@@ -288,7 +326,7 @@ async def test_the_cycle_reviews_without_any_note(world):
     result = await _orchestrator(world, _Dreamer()).run_cycle(world.peer_id)
     assert (result.sessions_reviewed, result.behaviors_recorded, result.sessions_waiting) == (1, 1, 0)
     # The second one looks for what the new reaction has in common with others.
-    assert result.requests_sent == 2 and result.stopped is None
+    assert result.requests_sent == 3 and result.stopped is None  # with the second look, and the distiller
 
 
 async def test_a_failed_review_changes_nothing_about_the_notes(world):
