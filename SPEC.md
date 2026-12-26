@@ -471,6 +471,8 @@ BEHAVIOR_QUOTE_MAX_CHARS = 500        # as the model gives it, before it is wide
 BEHAVIOR_ECHO_MIN_WORDS = 4           # a reaction this long that the agent said before is its own
 BEHAVIOR_DISTILL_DIRECT_LIMIT = 100   # reactions shown to the distiller at once
 BEHAVIOR_DISTILL_TEMPERATURE = 0.1
+BEHAVIOR_MATCH_TEMPERATURE = 0.0
+BEHAVIOR_MATCHES_PER_REQUEST = 20     # reactions compared with what is known
 BEHAVIOR_CHECK_TEMPERATURE = 0.0
 BEHAVIOR_CHECKS_PER_REQUEST = 6
 BEHAVIOR_SIMILAR_SHOWN = 15           # per kind. Opposites are nearer than paraphrases, so not few
@@ -1617,24 +1619,31 @@ Neither call reasons. With reasoning the second one dropped four good notes and 
 
 ### distiller.py — direct notes to inferences
 
-**`BehaviorDistiller.run(peer_id, draw, check, skip=()) → DistillResult`**, in the Dreamer cycle after the review. `draw` and `check` send a request and are handed in by the orchestrator, because `behavior/` does not know the Dreamer. The first call proposes without reasoning, the second one judges with it. Of 12 rules written for a test, three runs each, the second call without reasoning missed a right one 3 of 3 times and let one through 3 of 3 times that rested on a trip and a phone purchase. With reasoning it missed none and let that one through once.
+**`BehaviorDistiller.run(peer_id, match, draw, check, skip=()) → DistillResult`**, in the Dreamer cycle after the review. The three send requests and are handed in by the orchestrator, because `behavior/` does not know the Dreamer. `match` and `draw` propose without reasoning, `check` judges with it. Of 12 rules written for a test, three runs each, the second call without reasoning missed a right one 3 of 3 times and let one through 3 of 3 times that rested on a trip and a phone purchase. With reasoning it missed none and let that one through once.
 
 Input: up to `BEHAVIOR_DISTILL_DIRECT_LIMIT` direct notes that support nothing yet, the unseen first and then the newest, every active inference, and every dismissed one. They get short names (M1, K1, X1), because a model copies those without mistakes. No unseen note, no request: a night without news costs nothing. With one, the older ones come back beside it, so a second occurrence weeks later can still pair with it. `distilled_at` is set once there was a usable answer about everything concluded from the note.
 
 **It waits while more conversations wait than the next cycle can take**, unless `BEHAVIOR_DISTILL_DIRECT_LIMIT` unseen notes have piled up. An import is then distilled in a few steps, with reactions from different contexts side by side. Conversations whose review failed do not count, or they would hold it up for good.
 
+**Two questions, each a call of its own.** Asked both at once, the model wrote new rules and overlooked the known ones: on 22 new real reactions it added none to an inference that existed.
+
+1. **`match`: of which known rules is each reaction a case?** It gets the active and the dismissed inferences and the untied notes, `BEHAVIOR_MATCHES_PER_REQUEST` at a time. It answers for every reaction, not for every rule, so that none is passed over in silence. First it writes what the user wanted, without the topic, because a real lesson is far more particular than a rule. Left out if nothing is known.
+2. **`draw`: what do those share that fitted nothing?** It does not see what is known; `same_as` in the check catches a repeat. Left out if none of them is unseen, or if all are from one conversation and none is a standing instruction.
+
 ```json
-{"updates": [{"id": "K1", "supports": ["M3"], "contradicts": []}],
- "new": [{"lesson": "The user prefers short, direct answers",
-          "trigger": null,
+{"moments": [{"id": "M1", "wants": "That a date is checked before it is given",
+              "for": ["K1"], "against": []}]}
+
+{"new": [{"evidence": ["M1", "M4"], "conversations": ["C1", "C3"],
           "scope": "universal",
-          "evidence": ["M1", "M4"],
+          "lesson": "The user prefers short, direct answers",
+          "situation": "User asks a quick question",
           "hides_problems": false}]}
 ```
 
-The scope test: would this hold whatever the conversation is about? "The user prefers short, direct answers" is **universal**. "Use python3" is **situational**. A universal lesson describes what the user values, starts with "The user", has no trigger, names no tool, library or topic, and is at most `GUIDELINE_MAX_CHARS`. A preference seen only while coding may not hold when the user asks about health, so a universal inference supported from one context only is not a guideline yet. Until a second context supports it, it is retrieved per message and rendered with that context ("When coding: ..."). A standing instruction needs no second context.
+The scope test: would this hold whatever the conversation is about? "The user prefers short, direct answers" is **universal**. "Use python3" is **situational**. A universal lesson describes what the user values, starts with "The user", names no tool, library or topic, and is at most `GUIDELINE_MAX_CHARS`. A preference seen only while coding may not hold when the user asks about health, so a universal inference supported from one context only is not a guideline yet. Until a second context supports it, it is retrieved per message and rendered with that context ("When coding: ..."). A standing instruction needs no second context.
 
-**The second call** has a prompt of its own, since `VERIFY_PROMPT` asks about the facts of a life. It sees each proposal and each update with its situation, the moments with both quotes, and up to `BEHAVIOR_SIMILAR_SHOWN` active and as many dismissed inferences. It is not told what the first call claimed. It answers what every moment shows ("for", "against", "neither"), whether the rule would hold everywhere, whether it hides problems, which existing one says the same, and a verdict. `read_verdicts()` of `verify.py` reads it. It is also asked what the rule adds to the quotes, only because that makes it compare: it wrote "always" there for a rule that said "prefers" and called the rule supported all the same, so the answer decides nothing.
+**The check** has a prompt of its own, since `VERIFY_PROMPT` asks about the facts of a life. It sees each proposal and each update with its situation, the moments with both quotes, and up to `BEHAVIOR_SIMILAR_SHOWN` active and as many dismissed inferences. It is not told what the first call claimed. It answers what every moment shows ("for", "against", "neither"). "For" means that an agent which had followed the rule would have avoided this very complaint; a moment that is only related is "neither". It also says whether the rule would hold everywhere and whether its situation fits, whether it hides problems, which existing one says the same, and a verdict. `read_verdicts()` of `verify.py` reads it. It is also asked what the rule adds to the quotes, only because that makes it compare: it wrote "always" there for a rule that said "prefers" and called the rule supported all the same, so the answer decides nothing.
 
 Code then drops, and counts by rule:
 
@@ -1642,15 +1651,16 @@ Code then drops, and counts by rule:
 |---|---|
 | `bad_value`, `too_long` | a proposal with a missing field or an unknown scope, or over the length limits |
 | `unknown_id`, `both_ways` | a name that was not shown; a moment listed for and against the same inference |
+| `not_answered` | nothing: it counts the reactions a `match` reply left out. They go on to `draw`. If a request has no usable answer at all, its reactions wait |
 | `not_about_the_user`, `names_a_tool` | a universal lesson that does not start with "The user", or that names something: a tool, a capital letter inside other than a language, a dot, or digits inside a word or a version. A whole number on its own passes ("under 200 words") |
 | `no_trigger` | a situational lesson without one |
 | `hides_problems` | a lesson of which either call says anything but false, or whose wording shows it (`honesty.py`) |
 | `too_few_sessions` | support from fewer than `BEHAVIOR_MIN_SESSIONS` sessions and no standing instruction, counted again after the second call removed moments |
 | `not_shown` | a moment on which the two calls disagree |
-| `not_supported`, `not_everywhere` | by the second call's answer |
+| `not_supported`, `not_everywhere` | by the check's answer. One that does not hold everywhere is kept as situational if the check says that its situation fits |
 | `same_as` | the new inference. Its moments go to the existing one, also to a dismissed one, which stays dismissed |
 
-A universal lesson with a trigger is stored as situational: that loses reach, never evidence. A new lesson in the very words of an existing one is added to that one as support. Dropped lessons rest on the user's words and are never logged.
+The situation is asked for in both scopes. A universal lesson stays universal and is stored without it. A new lesson in the very words of an existing one is added to that one as support. Dropped lessons rest on the user's words and are never logged.
 
 "Would following this ever mean not telling the user about an error, a risk or a disagreement?" "Skip the praise" passes. "Do not question the user's plans" does not. `hides_problems()` in `honesty.py` also knows such a lesson by its wording, in English only, so other phrasings can pass.
 
@@ -1753,11 +1763,11 @@ Limits of people and pets around the user. The same goes for these, whenever one
 
 ## How this user likes to work
 - [<id>] The user prefers short, direct answers
-They say how to work and how to answer. They never mean hiding an error, a risk or a disagreement.
+They say how to work and how to answer as a rule. If the user asks for something else in this conversation, that comes first. Neither ever means hiding an error, a risk or a disagreement.
 
 ## How to use memory
 <ANTISYCOPHANCY_WARNING>
-The limits above are the exception: always apply them.
+The limits above are the exception: always apply them, and name one that is touched even if the user asks you to leave out risks and warnings.
 <UNCLEAR_GUIDANCE>
 If you are asked something about the user or their life, and the memories given with the message do not contain the answer, say so. Do not guess. This is only about the user: anything else you answer from what you know, as always.
 The code in square brackets is a memory's ID, for tools that settle, correct, dismiss or forget it. Do not show it to the user.
