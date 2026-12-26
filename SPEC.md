@@ -323,6 +323,7 @@ RELATION_MAX_NEIGHBORS = 5
 RELATION_PRECEDING_MESSAGES = 3       # a short correction rarely resembles what it corrects
 RELATION_MAX_RECENT = 6               # the most similar notes from around the message, no floor
 RELATION_PAIRS_PER_REQUEST = 15
+RELATION_SAME_MIN_SHARED = 0.5        # of the telling words of the note with more of them
 RELATION_SAID_BEFORE_CHARS = 300      # of the turn before a note that points at something
 
 # Dreamer statements and their verification
@@ -767,7 +768,7 @@ Already implemented. See source files for details.
 - `ZvecStore.fetch(note_ids)` returns `{note_id: vector}`. Read stored vectors this way instead of embedding a note's text again: 30 vectors take about 2 ms to fetch and about 600 ms to embed on two CPU cores. Embed only the notes it does not return.
 - A note has up to two vectors: its text under its ID, and its "when it matters" line under `{id}#when`. `search_live_notes()` takes the better of the two for each note. Everything that compares notes with each other uses the text vector only: two unrelated notes with the same line would look alike (0.41 without the line, 0.61 with it).
 - `ZvecStore` holds an exclusive lock on its folder for as long as it is open.
-- **A search and a write on the same collection never overlap.** Zvec 0.9.0 locks up for good when they do: on four threads once four searches ran beside a writer, on one thread at the first. `ZvecStore` keeps them apart. A write with `optimize()` takes about 20 ms at 20,000 vectors.
+- **Every call on a collection runs alone**, behind one lock in `ZvecStore`. Zvec 0.9.0 locks up for good when a search overlaps a write or `optimize()`: on four threads once four searches ran beside a writer, on one thread at the first. Letting only the searches overlap is no way out, because a busy writer then starves them. A write takes about 20 ms at 20,000 vectors.
 - `ZvecStore.rebuild(keep)` writes the collection anew with only these IDs, about 1.5 s for 20,000 vectors. Deleting and `optimize()` are not enough to erase a vector: it stays in the files until about 30% of them are deleted.
 
 **MemoryAPI**, the public entry point:
@@ -1052,7 +1053,7 @@ Decides how each new note relates to the notes most like it.
 
 | Answer | Action |
 |---|---|
-| same | `merge_notes`, unless the numbers, event dates or trust of the two differ, one of them is superseded, or another pair across the two groups was not the same, which is treated as separate |
+| same | `merge_notes`, unless the numbers, event dates or trust of the two differ, less than `RELATION_SAME_MIN_SHARED` of the telling words of the note with more of them are in the other, one of them is superseded, or another pair across the two groups was not the same, which is treated as separate |
 | update | `supersede_note`. The note said later is always the newer one, whatever the model says: by `created_at`, then by the order of messages in the conversation and the position in the message. If none of these tells, it is a conflict |
 | conflict | a `contradicts` link |
 | separate | nothing |
@@ -1062,6 +1063,8 @@ A user correction is never superseded by a note older than it, and never merged 
 **Copies.** Merged notes are one group, and a group is as new as its latest copy. "I live in Berlin" said before and after "I moved to Munich", all in one cycle, is merged first and still replaces Munich, with the link from the later copy. Whether a note was replaced is a property of its group.
 
 On 30 pairs written for the test all answers were right, after 12 versions of the prompt. In 290 other pairs two updates were wrong, such as "I share an office with Theo" replaced by "I quit the council".
+
+A merge hides a note, so the model's word is not enough for one. In the trial import it called a worry about giving a company an ID number the same as a note that only named the company. The word check stops that. Of 17 true repeats it leaves 4 as two notes, those without a shared word ("I'm a vegetarian", "I don't eat meat"), which does little harm. It does not tell a sister from a brother: that is still up to the model.
 
 ### Gemini Client (gemini_client.py)
 
