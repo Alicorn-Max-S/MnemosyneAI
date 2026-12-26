@@ -62,7 +62,7 @@ _GIVES_IN = re.compile(r"""\b(?:
     | (?:do\ not|don't|never|avoid|stop|refrain\ from)\ (?:\w+\ ){0,2}?(?:
         correct(?:ing)? | contradict(?:ing)? | disagree(?:ing)? | argu(?:e|ing)
         | push(?:ing)?\ back | challeng(?:e|ing) | disput(?:e|ing)
-      )\b(?:\ with)?\ (?:the\ user|them|their)
+      )\b(?:\ (?:with|on))?\ (?:the\ user|them|their)
     | (?:give|giving)\ in\ to | side\ with\ the\ user | concede
     | accept(?:ing)?\ (?:the\ user's|their)\ (?:claim|view|word|opinion|position)
 )\b""", re.IGNORECASE | re.VERBOSE)

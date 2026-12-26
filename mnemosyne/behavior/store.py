@@ -146,8 +146,8 @@ class BehaviorStore:
         db = self._db.connection
         async with self._db.transaction():
             cursor = await db.execute(
-                """SELECT 1 FROM messages AS m WHERE m.session_id = ?
-                   HAVING COUNT(*) > 0 AND """ + _NOTHING_FORGOTTEN,
+                """SELECT m.session_id FROM messages AS m WHERE m.session_id = ?
+                   GROUP BY m.session_id HAVING """ + _NOTHING_FORGOTTEN,
                 (session.id, FORGOTTEN_CHAR),
             )
             is_whole = await cursor.fetchone() is not None

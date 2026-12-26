@@ -10,6 +10,7 @@ import re
 
 import numpy as np
 
+from mnemosyne.behavior.prompts import REVIEW_PROMPT
 from mnemosyne.config import COLBERT_TOKEN_DIM, EMBEDDING_DIM
 from mnemosyne.dreamer.prompts import RELATION_PROMPT, STATEMENT_PROMPT, VERIFY_PROMPT
 from mnemosyne.intelligence.reranker import ColBERTReranker
@@ -29,12 +30,14 @@ class FakeDreamer:
     `writes` gets the notes by their words, and returns statements. `judges` gets a
     statement as the second call sees it, and returns what differs from SUPPORTED, or
     None for no answer. Relations are "separate" unless `relates` says otherwise.
+    `reviews` gets a conversation and returns the whole reply; by default nothing is seen.
     """
 
-    def __init__(self, writes=None, judges=None, relates=None) -> None:
+    def __init__(self, writes=None, judges=None, relates=None, reviews=None) -> None:
         self.writes = writes or (lambda numbers, payload: [])
         self.judges = judges or (lambda item: {})
         self.relates = relates or (lambda a, b: "separate")
+        self.reviews = reviews or (lambda payload: {"observations": []})
         self.batches: list[list[dict]] = []
         self.written: list[dict] = []  # payloads of statement requests
         self.judged: list[dict] = []   # statements seen by the second call
@@ -71,6 +74,8 @@ class FakeDreamer:
                  "quote_a": p["a"]["words"], "quote_b": p["b"]["words"]}
                 for p in payload["pairs"]
             ]}
+        if prompt == REVIEW_PROMPT:
+            return self.reviews(payload)
         return {"links": []}
 
 

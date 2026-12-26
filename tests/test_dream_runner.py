@@ -56,6 +56,26 @@ async def test_repeats_until_nothing_is_left_to_try(tmp_path, api, cycles, waiti
     assert last["requests_sent"] == cycles and "failed_note_ids" not in last
 
 
+async def test_goes_on_while_conversations_wait(tmp_path):
+    class _Sessions(_API):
+        sessions = ["s1", "s2", "bad", "s3"]
+
+        async def run_dreamer_cycle(self, peer_id: str, skip=()) -> CycleResult:
+            self.cycles += 1
+            taken = [s for s in self.sessions if s not in skip][:1]
+            done = [s for s in taken if s != "bad"]
+            self.sessions = [s for s in self.sessions if s not in done]
+            return CycleResult(
+                sessions_reviewed=len(done), sessions_waiting=len(self.sessions),
+                failed_session_ids=[s for s in taken if s == "bad"],
+            )
+
+    api = _Sessions(0)
+    last = await _run(tmp_path, api)
+    assert (api.cycles, last["sessions_reviewed"], last["sessions_waiting"]) == (4, 3, 1)
+    assert "failed_session_ids" not in last
+
+
 async def test_says_why_it_stopped(tmp_path):
     last = await _run(tmp_path, _API(9, stop_at=2))
     assert (last["stopped_status"], last["stopped_provider"]) == (402, "inworld")

@@ -15,6 +15,7 @@ from mnemosyne.api.memory_api import MemoryAPI
 from mnemosyne.config import FORGOTTEN_CHAR, SQLITE_DB_NAME, WEB_DREAM_FILE
 from mnemosyne.models import Meaning, NewNote, Note, UnclearWord
 from mnemosyne.pipeline.intake import ingest_message
+from mnemosyne.utils.ids import generate_id
 from mnemosyne.utils.quotes import find_quote
 from tests.fakes import FakeColBERT, FakeEmbedder
 
@@ -51,6 +52,15 @@ NO_USER_TEXT = {
     "feedback_events.feedback_type": "a kind",
     "agent_topic_tracker.topic_cluster": "a vector and IDs: the row is looked for instead",
     "colbert_tokens.token_embeddings": "vectors: the row is looked for instead",
+    "behavioral_notes.kind": "a kind",
+    "behavioral_notes.scope": "a kind",
+    "behavioral_notes.status": "a state",
+    "behavioral_notes.valence": "a kind",
+    "behavioral_notes.context": "a kind",
+    "behavioral_notes.confirmation": "a level",
+    "behavioral_notes.signals": "kinds",
+    "behavioral_notes.embedding": "a vector: its bytes are looked for instead",
+    "behavioral_evidence.relation": "a kind",
     "forgotten_sources.source": "claude, chatgpt or jsonl",
 }
 _ID_OR_TIME = re.compile(r"(?:^|_)id$|_at$")
@@ -97,6 +107,46 @@ class World:
             content=text[start:end], source_start=start, source_end=end, **fields,
         )], source_message_id=message_id)
         return note
+
+    async def observe(self, session_id: str, answer_id: str, reaction_id: str, **fields: str) -> str:
+        """Store a behavioral note, as a review would. Returns its ID."""
+        note_id, texts = generate_id(), {
+            "trigger": "User asked for help", "behavior": "Gave a long answer",
+            "reaction": "User wants it shorter", "lesson": "Keep answers short",
+            "behavior_quote": "a long answer", "reaction_quote": "too long",
+        } | fields
+        vector = FakeEmbedder().embed_document(f"{texts['trigger']}. {texts['lesson']}")
+        async with self.db.transaction():
+            await self.db.connection.execute(
+                """INSERT INTO behavioral_notes
+                   (id, peer_id, kind, session_id, behavior_message_id, source_message_id, embedding,
+                    trigger, behavior, reaction, lesson, behavior_quote, reaction_quote)
+                   VALUES (?, ?, 'direct', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (note_id, self.peer_id, session_id, answer_id, reaction_id,
+                 np.asarray(vector, dtype=np.float32).tobytes(), *texts.values()),
+            )
+        return note_id
+
+    async def generalize(self, lesson: str, *behind: str, relation: str = "supports") -> str:
+        """Store an inference as a guideline that rests on behavioral notes. Returns its ID."""
+        note_id = generate_id()
+        db = self.db.connection
+        async with self.db.transaction():
+            await db.execute(
+                """INSERT INTO behavioral_notes (id, peer_id, kind, lesson)
+                   VALUES (?, ?, 'inference', ?)""", (note_id, self.peer_id, lesson),
+            )
+            for direct in behind:
+                await db.execute(
+                    """INSERT INTO behavioral_evidence (inference_id, direct_id, relation)
+                       VALUES (?, ?, ?)""", (note_id, direct, relation),
+                )
+            await db.execute(
+                """INSERT INTO behavioral_guidelines (peer_id, rank, inference_id, text, strength)
+                   SELECT ?, COUNT(*) + 1, ?, ?, 0.7 FROM behavioral_guidelines""",
+                (self.peer_id, note_id, lesson),
+            )
+        return note_id
 
     async def conclude(self, content: str, *behind: Note, **fields: object) -> Note:
         """Store a statement that rests on some notes, as the Dreamer would."""
@@ -186,6 +236,11 @@ async def _fill(world: World) -> dict[str, str]:
     for number in (note.id, current.id):
         await db.add_entity_mention(number, world.peer_id, WORD, "other", f"My {WORD} hurts")
     await db.create_agent_topic(world.peer_id, json.dumps({"embedding": [0.1], "note_ids": [note.id]}))
+    answer = await world.say(session_id, "Take a rest.", role="assistant")
+    seen = await world.observe(session_id, answer, second, **{name: f"the {WORD} and {name}" for name in (
+        "trigger", "behavior", "reaction", "lesson", "behavior_quote", "reaction_quote",
+    )})
+    await world.generalize(f"The user is careful with the {WORD}", seen)
     task = (await db.get_message_outcome(first))[0]
     await db.fail_task(task.id, f"The provider refused: {WORD}")
     await db.complete_task(task.id)
@@ -273,6 +328,7 @@ async def test_a_forgotten_word_is_in_no_file(api, world, target):
         f"My {WORD} hurts on Mondays", f"My {WORD} hurts on Tuesdays", f"I'm saving for a new {WORD}",
         f"The user has a bad {WORD}.", f"Matters when the {WORD} hurts.",
         f"I kept the bike. My {WORD} hurts on Mondays. I live in Berlin.",
+        f"the {WORD} and trigger. the {WORD} and lesson",
     )]
     assert len([v for v in vectors if _files_with(api, v)]) == len(vectors)
     assert WEB_DREAM_FILE in _files_with(api, WORD.encode())
@@ -763,3 +819,71 @@ async def test_another_program_that_reads_the_log_is_reported(api, world, monkey
     monkeypatch.undo()
     await api._forgetter.finish()
     assert not await world.db.has_flag("unfinished_forget")
+
+
+# ── What was seen of the user's reactions ───────────────────────────
+
+
+def _behaviors(api: MemoryAPI) -> set[str]:
+    """Return the IDs of the behavioral notes that are left."""
+    return {i for i, in _query(api, "SELECT id FROM behavioral_notes")}
+
+
+async def _reactions(world: World) -> dict[str, str]:
+    """Store a conversation with four reactions, and what follows from them. Returns IDs."""
+    chat = await world.session()
+    ids = {"chat": chat, "asked": await world.say(chat, "My knee hurts. What helps?")}
+    ids["answer"] = await world.say(chat, "Here is a long answer about rest.", role="assistant")
+    ids["said"] = await world.say(chat, "That is too long.")
+    ids["later answer"] = await world.say(chat, "Another long answer, with emojis.", role="assistant")
+    ids["later"] = await world.say(chat, "No emojis please.")
+    ids["last answer"] = await world.say(chat, "Fine, here is a long answer.", role="assistant")
+    ids["end"] = await world.say(chat, "Too long for me.")
+    ids["knee"] = await world.note(ids["asked"], "My knee hurts")
+    ids["tied"] = await world.observe(chat, ids["answer"], ids["said"])
+    ids["by word"] = await world.observe(
+        chat, ids["last answer"], ids["end"], trigger="User asked about a knee")
+    ids["other"] = await world.observe(chat, ids["later answer"], ids["later"], lesson="No emojis")
+    ids["both"] = await world.generalize("The user likes it short", ids["tied"], ids["other"])
+    ids["alone"] = await world.generalize("The user dislikes emojis", ids["other"])
+    ids["opposed"] = await world.generalize("The user reads a lot", ids["tied"], relation="contradicts")
+    async with world.db.transaction():
+        await world.db.connection.execute(
+            "INSERT INTO session_reviews (session_id, peer_id, message_count) VALUES (?, ?, 7)",
+            (chat, world.peer_id),
+        )
+    return ids
+
+
+async def test_reactions_tied_to_the_words_go_and_the_others_are_named(api, world):
+    ids = await _reactions(world)
+    preview = await api.preview_forget(world.peer_id, note_id=ids["knee"].id)
+    going = {ids[name] for name in ("tied", "by word", "both")}
+    assert {b.behavior_id for b in preview.behaviors} == going
+    assert [(s.words, s.behavior_id) for s in preview.stays if s.behavior_id] == [("No emojis", ids["other"])]
+    assert "The user likes it short" in preview.text and "No emojis" in preview.text
+
+    report = await world.forget(note_id=ids["knee"].id)
+    assert set(report.behavior_ids) == going
+    assert _behaviors(api) == {ids["other"], ids["alone"], ids["opposed"]}
+    assert _query(api, "SELECT inference_id, direct_id FROM behavioral_evidence") == [
+        (ids["alone"], ids["other"])]
+    assert {i for i, in _query(api, "SELECT inference_id FROM behavioral_guidelines")} == {
+        ids["alone"], ids["opposed"]}
+
+
+async def test_a_conversation_takes_all_its_reactions_with_it(api, world):
+    ids = await _reactions(world)
+    elsewhere = await _reactions(world)
+    await world.forget(session_id=ids["chat"])
+    left = {elsewhere[n] for n in ("tied", "by word", "other", "both", "alone", "opposed")}
+    assert _behaviors(api) == left | {ids["opposed"]}
+    assert _query(api, "SELECT session_id FROM session_reviews") == [(elsewhere["chat"],)]
+
+
+async def test_a_reaction_seen_since_the_preview_needs_a_new_one(api, world):
+    ids = await _reactions(world)
+    preview = await api.preview_forget(world.peer_id, note_id=ids["knee"].id)
+    await world.observe(ids["chat"], ids["answer"], ids["said"])
+    with pytest.raises(ValueError, match="not what the preview"):
+        await api.forget(world.peer_id, note_id=ids["knee"].id, confirm_code=preview.confirm_code)

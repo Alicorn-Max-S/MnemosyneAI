@@ -36,7 +36,6 @@ from mnemosyne.config import (
     SIGNAL_EMBED_CHARS,
 )
 from mnemosyne.db.sqlite_store import SQLiteStore
-from mnemosyne.dreamer.task_builder import build_review_requests
 from mnemosyne.models import Message
 from mnemosyne.utils.dates import local_time
 from mnemosyne.utils.text import hide_forgotten, shorten
@@ -44,8 +43,8 @@ from mnemosyne.vectors.embedder import Embedder
 
 logger = logging.getLogger(__name__)
 
-# Runs a batch of requests, and returns a reply for each, None where there is none.
-Send = Callable[[list[dict], str], Awaitable[list[dict | None]]]
+# Shows conversations to the model, and returns a reply for each, None where there is none.
+Send = Callable[[list[dict]], Awaitable[list[dict | None]]]
 
 
 @dataclass
@@ -117,8 +116,8 @@ class SessionReviewer:
         result = ReviewResult()
         reviews = [r for i in session_ids if (r := await self._store.begin_review(i)) is not None]
         chunks = [_split(review, await self._signals(review)) for review in reviews]
-        requests = build_review_requests([c.payload for parts in chunks for c in parts])
-        replies = iter(await send(requests, "review") if requests else [])
+        payloads = [c.payload for parts in chunks for c in parts]
+        replies = iter(await send(payloads) if payloads else [])
         for review, parts in zip(reviews, chunks):
             answers = [next(replies) for _ in parts]
             if any(read_observations(answer) is None for answer in answers):
