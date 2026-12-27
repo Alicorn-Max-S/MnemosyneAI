@@ -92,7 +92,7 @@ collection.delete(ids="note_abc")
 - Synchronous API — use `asyncio.to_thread()` from async code.
 - Do NOT use scalar FieldSchema fields — the API is too new and may be flaky. Filter by peer_id on the SQLite side.
 - A search finds new vectors without `optimize()`. `ZvecStore` calls it once per 1,000 vectors: every call leaves a small file that stays open for good, so calling it after each insert ran the server out of file handles.
-- Go through `ZvecStore` only. It lets one call run at a time over all collections; without that Zvec 0.9.0 locks up for good.
+- Go through `ZvecStore` only. It lets one call run at a time over all collections; without that Zvec 0.9.0 locks up for good, even when nothing is written (see SPEC.md, "zvec_store.py").
 
 ### python-ulid
 ```python

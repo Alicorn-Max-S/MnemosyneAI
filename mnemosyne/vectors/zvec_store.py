@@ -26,10 +26,10 @@ _MAX_WRITE_BATCH = 1024  # Zvec raises above this
 class ZvecStore:
     """Manages one Zvec collection of embeddings.
 
-    One call at a time, over all collections: Zvec 0.9.0 locks up for good when a search
-    overlaps a write or optimize() on the same collection, and on a machine with two cores
-    also when two collections are searched at once. Letting only searches overlap is no way
-    out, because a busy writer then keeps them waiting for as long as it writes.
+    One call at a time, over all collections: a search over several segments holds one of
+    Arrow's threads while it waits for others, so Zvec 0.9.0 locks up for good when enough
+    searches overlap, even without a write. Letting only as many overlap as there are threads
+    is no way out, because a busy writer then keeps them waiting for as long as it writes.
 
     optimize() runs once per ZVEC_OPTIMIZE_EVERY vectors. Each call leaves a small file that
     Zvec never merges, as IDs only grow, and keeps open: after some 500 single writes the

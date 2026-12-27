@@ -145,7 +145,10 @@ said that they did not know what memory does not hold.
   is a better reranker enough? A larger share for ColBERT looked better on 120 questions.
 - Memories that depend on something an agent may not have, such as a skill.
 - What came of a request is only saved for imported chats, not for live ones.
-- The next Zvec release: does it still lock up when two calls run at once?
+- The next Zvec release. 0.9.0, the newest one, locks up when searches over a collection
+  with two segments take all of Arrow's threads. Nothing has to be written for that. The
+  source has changed since (02a4810), which should end it for vector searches, but that is
+  not tested. If it holds, searches no longer have to wait for each other.
 - For Phase 8: turn off the random swap (`ANTISYC_EPSILON`). One in ten searches trades
   its last result for a random memory, so that the same few do not keep coming up. Being
   shown no longer lifts a memory, so it only adds results that do not fit.
