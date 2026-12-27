@@ -34,7 +34,7 @@ def unscored(note: Note, source: str = "note") -> RetrievalResult:
     """Wrap a note that no search has scored, to show it like the others."""
     return RetrievalResult(
         note=note, score=0.0, rrf_score=0.0, decay_strength=1.0, provenance_weight=1.0,
-        fatigue_factor=1.0, inference_discount=1.0, source=source,
+        inference_discount=1.0, source=source,
     )
 
 

@@ -37,6 +37,14 @@ SECTION_TITLES = {
 _GOES_ON = re.compile(r"\b(?:from|since|starting|every|each|always)\b", re.IGNORECASE)
 
 
+# A street address: "120 Maple Avenue". Capital letters tell it from "10 minutes each way".
+_ADDRESS = re.compile(
+    r"\b\d{1,6}[A-Z]?\s+(?:[A-Z0-9][\w.'-]*\s+){1,4}"
+    r"(?:Street|St|Avenue|Ave|Road|Rd|Drive|Dr|Lane|Ln|Boulevard|Blvd|Court|Ct|Way|Place|Pl"
+    r"|Terrace|Ter|Circle|Cir|Parkway|Pkwy|Highway|Hwy|Square|Sq|Trail|Trl)\b"
+)
+
+
 def _is_kept(result: RetrievalResult) -> bool:
     """Whether a promise is over by the date the user gave. One without a date stays."""
     if LIMIT_PROMISE not in result.note.tags:
@@ -71,7 +79,8 @@ async def build_peer_card(
     Limits are never cut: one that is missing can hurt. Only a promise leaves when its
     date has passed, and a budget when it is old. With more than LIMITS_WITH_QUOTES the lines stand without the user's
     words, unless `all_quotes` is set or the user also said the opposite. The rest shares
-    PROFILE_MAX_FACTS lines, the most important first.
+    PROFILE_MAX_FACTS lines, the most important first. A street address is not among them:
+    the card goes to a model provider with every message, and search finds it when needed.
     """
     lines = [
         n for n in await db.get_statements(peer_id)
@@ -79,7 +88,10 @@ async def build_peer_card(
     ]
     limits = [n for n in lines if n.card_section in PROFILE_LIMIT_SECTIONS]
     others = sorted(
-        (n for n in lines if n.card_section not in PROFILE_LIMIT_SECTIONS),
+        (
+            n for n in lines
+            if n.card_section not in PROFILE_LIMIT_SECTIONS and not _ADDRESS.search(n.content)
+        ),
         key=lambda n: n.importance, reverse=True,
     )[:PROFILE_MAX_FACTS]
     results = await add_evidence(db, [unscored(n, "card") for n in limits + others])

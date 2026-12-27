@@ -14,11 +14,9 @@ from mnemosyne.config import (
     COLBERT_BLEND_WEIGHT,
     COLBERT_MIN_SPREAD,
     CORRECTION_PROVENANCE_WEIGHT,
-    DECAY_ACCESS_BOOST,
-    DECAY_HIGH_IMPORTANCE_FLOOR,
-    DECAY_HIGH_IMPORTANCE_THRESHOLD,
+    DECAY_FLOOR,
+    DECAY_HALF_LIFE_DAYS,
     DECAY_IMPORTANCE_FACTOR,
-    DECAY_LAMBDA_BASE,
     DECAY_MEMORY_THRESHOLD,
     DECAY_RAMP_MAX,
     IMPORTANCE_EMOTIONAL_WEIGHT,
@@ -26,7 +24,6 @@ from mnemosyne.config import (
     IMPORTANCE_FREQUENCY_WEIGHT,
     INFERENCE_DISCOUNT,
     PROVENANCE_WEIGHTS,
-    SURFACING_FATIGUE_RATE,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,33 +44,20 @@ def compute_importance(emotional_weight: float, occasions: int = 1) -> float:
 
 
 def compute_decay_strength(
-    importance: float,
-    days_since_access: float,
-    access_count: int,
-    total_memories: int,
+    importance: float, days_since_said: float, total_memories: int
 ) -> float:
-    """Compute Ebbinghaus-style memory decay strength.
+    """Return what age leaves of a memory's score, from DECAY_FLOOR to 1.0.
 
-    Returns 1.0 (no decay) when total_memories < DECAY_MEMORY_THRESHOLD.
-    Ramps linearly from threshold to DECAY_RAMP_MAX. High-importance
-    memories are protected by a floor value.
+    Nothing decays below DECAY_MEMORY_THRESHOLD memories, and the full effect comes at
+    DECAY_RAMP_MAX. What is important ages more slowly. How often a memory was shown does
+    not count: each search would lift what it found, whether it fitted or not.
     """
     if total_memories < DECAY_MEMORY_THRESHOLD:
         return 1.0
-
     ramp = min(1.0, total_memories / DECAY_RAMP_MAX)
-    lambda_eff = DECAY_LAMBDA_BASE * (1 - importance * DECAY_IMPORTANCE_FACTOR) * ramp
-
-    strength = (
-        importance
-        * exp(-lambda_eff * days_since_access)
-        * (1 + DECAY_ACCESS_BOOST * access_count)
-    )
-
-    if importance >= DECAY_HIGH_IMPORTANCE_THRESHOLD:
-        strength = max(strength, DECAY_HIGH_IMPORTANCE_FLOOR)
-
-    return max(strength, 0.0)
+    half_lives = days_since_said / DECAY_HALF_LIFE_DAYS * ramp
+    left = 0.5 ** (half_lives * (1 - importance * DECAY_IMPORTANCE_FACTOR))
+    return DECAY_FLOOR + (1 - DECAY_FLOOR) * left
 
 
 def compute_provenance_weight(provenance: str, is_correction: bool = False) -> float:
@@ -85,14 +69,6 @@ def compute_provenance_weight(provenance: str, is_correction: bool = False) -> f
     if is_correction:
         return CORRECTION_PROVENANCE_WEIGHT
     return PROVENANCE_WEIGHTS.get(provenance, 0.5)
-
-
-def compute_surfacing_fatigue(times_surfaced: int) -> float:
-    """Compute surfacing fatigue discount.
-
-    Monotonically decreasing: 1.0 at 0, ~0.91 at 1, ~0.83 at 2, etc.
-    """
-    return 1.0 / (1.0 + SURFACING_FATIGUE_RATE * times_surfaced)
 
 
 def compute_inference_discount(note_type: str) -> float:
@@ -123,7 +99,6 @@ def compute_composite_score(
     rrf_score: float,
     decay: float,
     provenance: float,
-    fatigue: float,
     inference_discount: float,
     q_boost: float = 0.0,
     agent_topic_penalty: float = 1.0,
@@ -138,7 +113,6 @@ def compute_composite_score(
         rrf_score
         * decay
         * provenance
-        * fatigue
         * inference_discount
         * agent_topic_penalty
     )

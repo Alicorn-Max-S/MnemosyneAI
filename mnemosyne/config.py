@@ -14,7 +14,7 @@ EMBEDDING_QUERY_PREFIX = "search_query: "
 EMBEDDING_DOC_PREFIX = "search_document: "
 
 RRF_K = 60
-SCHEMA_VERSION = 9                    # one step per entry in db/migrations.py
+SCHEMA_VERSION = 10                   # one step per entry in db/migrations.py
 
 PROVENANCE_ORGANIC = "organic"
 PROVENANCE_AGENT_PROMPTED = "agent_prompted"
@@ -182,7 +182,7 @@ BEHAVIOR_MAX_DIRECT = 3
 BEHAVIOR_MAX_INFERENCES = 2
 BEHAVIOR_MAX_SUCCESSES = 2            # a mistake says more about what to do than praise
 BEHAVIOR_SEARCH_LIMIT = 10
-GUIDELINE_MAX = 10
+GUIDELINE_MAX = 10                    # beside those the user confirmed, which have no limit
 GUIDELINE_MAX_CHARS = 120
 GUIDELINE_MIN_SESSIONS = 2
 GUIDELINE_MIN_CONTEXTS = 2
@@ -251,13 +251,11 @@ DERIVE_MAX_ATTEMPTS = 6
 TASK_RETRY_DELAYS = [30.0, 120.0, 600.0, 3600.0, 21600.0]
 
 # Phase 3: Retrieval scoring
-DECAY_LAMBDA_BASE = 0.1
+DECAY_HALF_LIFE_DAYS = 90           # since the user said it; longer for what is important
+DECAY_FLOOR = 0.7                   # what age leaves at least, so that it only nudges
 DECAY_IMPORTANCE_FACTOR = 0.8
-DECAY_ACCESS_BOOST = 0.15
 DECAY_MEMORY_THRESHOLD = 100        # disabled below this count
 DECAY_RAMP_MAX = 1000               # full effect at this count
-DECAY_HIGH_IMPORTANCE_THRESHOLD = 0.7
-DECAY_HIGH_IMPORTANCE_FLOOR = 0.3
 
 PROVENANCE_WEIGHTS = {
     "organic": 1.0,
@@ -270,8 +268,6 @@ PROVENANCE_WEIGHTS = {
 # agreement with the agent, so it is not discounted. Fused rank scores are so
 # close together that 0.8 would push a top-ranked correction down ~15 places.
 CORRECTION_PROVENANCE_WEIGHT = 1.0
-
-SURFACING_FATIGUE_RATE = 0.1
 
 INFERENCE_DISCOUNT = 0.7            # inferences weighted lower than observations
 
@@ -298,12 +294,12 @@ COLBERT_MODEL = "answerdotai/answerai-colbert-small-v1"
 COLBERT_TOP_N = 10
 COLBERT_LOAD_RETRY_SECONDS = 300.0    # wait before retrying a model that failed to load
 # Share of the final score taken by ColBERT relevance; the rest is the composite
-# score (rank fusion x decay x provenance x fatigue x ...), both scaled to [0, 1].
+# score (rank fusion x decay x provenance x ...), both scaled to [0, 1].
 COLBERT_BLEND_WEIGHT = 0.7
 # Smallest ColBERT spread, as a fraction of the best score, stretched to the full
 # [0, 1] range. Keeps near-ties near-tied so that feedback can still reorder them.
 # This model puts 30 unrelated notes within 0.01 to 0.04 of the best score, so a
-# larger value would flatten real differences and let surfacing fatigue decide.
+# larger value would flatten real differences and let the composite decide.
 COLBERT_MIN_SPREAD = 0.02
 
 # A-MEM link generation

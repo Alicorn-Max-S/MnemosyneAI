@@ -284,7 +284,6 @@ class TestRetrieverScoring:
         assert r.rrf_score > 0
         assert r.decay_strength > 0
         assert r.provenance_weight > 0
-        assert r.fatigue_factor > 0
         assert r.inference_discount > 0
 
     @pytest.mark.asyncio

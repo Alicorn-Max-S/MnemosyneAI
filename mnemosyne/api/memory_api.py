@@ -820,6 +820,23 @@ class MemoryAPI:
         """Return how the user likes to work whatever the topic, with the reactions behind it."""
         return await self._behavior.guidelines(peer_id)
 
+    async def confirm_behavior(self, peer_id: str, behavior_id: str) -> BehavioralNote:
+        """Always tell agents something that was concluded about how the user likes to work.
+
+        **Only when the user says that it should always hold.** It joins the guidelines at
+        once and stays one until the user dismisses it or states a rule against it. Safe to
+        call twice.
+
+        Args:
+            peer_id: Whose memory it is.
+            behavior_id: From the brackets before a line of get_context(), if the line says
+                when it was last seen. One reaction by itself cannot be confirmed.
+
+        Raises:
+            ValueError: If there is no such conclusion. The message says what to do instead.
+        """
+        return await self._behavior.confirm(peer_id, behavior_id)
+
     async def dismiss_behavior(self, peer_id: str, behavior_id: str) -> BehavioralNote:
         """Stop following something that was concluded about how the user likes to work.
 

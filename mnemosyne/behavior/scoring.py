@@ -53,12 +53,13 @@ class Reaction:
 
 @dataclass(frozen=True)
 class Candidate:
-    """An active universal inference with its evidence."""
+    """An active inference with its evidence: a universal one, or one the user confirmed."""
 
     id: str
     supports: Sequence[Reaction]
     contradicts: Sequence[Reaction]
     is_guideline: bool
+    is_confirmed: bool = False
 
 
 @dataclass(frozen=True)
@@ -106,6 +107,17 @@ def _still_stands(supports: Sequence[Reaction], contradicts: Sequence[Reaction])
     )
 
 
+def is_confirmed(contradicts: Sequence[Reaction], confirmed_at: str | None) -> bool:
+    """Whether the user said that an inference always holds, and has set no other rule since.
+
+    A complaint about one answer does not undo that. The user can dismiss it.
+    """
+    if confirmed_at is None:
+        return False
+    at = datetime.fromisoformat(confirmed_at)
+    return not any(r.is_standing and r.at > at for r in contradicts)
+
+
 def strength(supports: Sequence[Reaction], contradicts: Sequence[Reaction]) -> float:
     """Return how sure an inference is, from 0 to 1.
 
@@ -150,19 +162,25 @@ def lacks(
 
 
 def choose(candidates: Sequence[Candidate], now: datetime) -> list[Chosen]:
-    """Return the guidelines, the strongest first, GUIDELINE_MAX at most.
+    """Return the guidelines, the strongest first.
 
+    What the user confirmed is always one, as strong as a rule they stated at least. Of the
+    others there are GUIDELINE_MAX at most, so that nothing confirmed costs one its place.
     Of two that are equally strong the one with newer support goes first. `now` only
     decides which have had no support for a while.
     """
-    found = []
+    found, confirmed = [], set()
     for item in candidates:
-        if not lacks(item.supports, item.contradicts, item.is_guideline):
-            newest = max(r.at for r in item.supports)
+        if item.is_confirmed or not lacks(item.supports, item.contradicts, item.is_guideline):
+            newest = max((r.at for r in item.supports), default=now)
             is_stale = now - newest > timedelta(days=GUIDELINE_STALE_DAYS)
-            found.append((newest, Chosen(
-                item.id, strength(item.supports, item.contradicts), is_stale,
-            )))
+            sure = strength(item.supports, item.contradicts)
+            if item.is_confirmed:
+                confirmed.add(item.id)
+                sure = max(sure, STANDING_INSTRUCTION_FLOOR)
+            found.append((newest, Chosen(item.id, sure, is_stale)))
     # Rounded, or the order of adding up would decide a tie.
     found.sort(key=lambda f: (-round(f[1].strength, 9), -f[0].timestamp(), f[1].id))
-    return [chosen for _, chosen in found[:GUIDELINE_MAX]]
+    others = [chosen.id for _, chosen in found if chosen.id not in confirmed]
+    kept = confirmed.union(others[:GUIDELINE_MAX])
+    return [chosen for _, chosen in found if chosen.id in kept]

@@ -107,7 +107,7 @@ async def test_what_was_said_18_months_ago_is_18_months_old(api, peer_id, tmp_pa
              await api.retrieve("which colour is the harbour crane painted", peer_id)}
     old, new = found["yellow"], found["green"]
     assert old.note.importance == new.note.importance > 0  # only the age differs
-    assert old.decay_strength < new.decay_strength * 0.8
+    assert old.decay_strength < new.decay_strength * 0.95  # age only nudges
     assert old.score < new.score
 
 

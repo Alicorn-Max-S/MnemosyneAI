@@ -285,23 +285,23 @@ class TestQValueInCompositeScore:
     """Q-value enters the composite score additively."""
 
     def test_composite_changes_with_qvalue(self):
-        base = compute_composite_score(0.5, 1.0, 1.0, 1.0, 1.0)
-        boosted = compute_composite_score(0.5, 1.0, 1.0, 1.0, 1.0, q_boost=0.2)
-        penalized = compute_composite_score(0.5, 1.0, 1.0, 1.0, 1.0, q_boost=-0.2)
+        base = compute_composite_score(0.5, 1.0, 1.0, 1.0)
+        boosted = compute_composite_score(0.5, 1.0, 1.0, 1.0, q_boost=0.2)
+        penalized = compute_composite_score(0.5, 1.0, 1.0, 1.0, q_boost=-0.2)
         assert boosted > base > penalized
 
     def test_composite_is_additive_not_multiplicative(self):
-        result = compute_composite_score(0.5, 1.0, 1.0, 1.0, 1.0, q_boost=0.2)
+        result = compute_composite_score(0.5, 1.0, 1.0, 1.0, q_boost=0.2)
         assert abs(result - 0.7) < 1e-9
 
     def test_negative_qvalue_cannot_zero_out_a_relevant_memory(self):
         """The design guarantee: a bad Q-value discounts, never erases."""
         result = compute_composite_score(
-            0.5, 1.0, 1.0, 1.0, 1.0, q_boost=-QVALUE_BOOST_CLAMP
+            0.5, 1.0, 1.0, 1.0, q_boost=-QVALUE_BOOST_CLAMP
         )
         assert result > 0.0
 
     def test_zero_qboost_matches_legacy_signature(self):
-        assert compute_composite_score(0.8, 0.9, 0.7, 0.6, 0.5) == (
-            compute_composite_score(0.8, 0.9, 0.7, 0.6, 0.5, q_boost=0.0)
+        assert compute_composite_score(0.8, 0.9, 0.7, 0.6) == (
+            compute_composite_score(0.8, 0.9, 0.7, 0.6, q_boost=0.0)
         )

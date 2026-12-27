@@ -159,6 +159,19 @@ async def test_only_a_budget_leaves_with_age(world, tags, days, stands):
     assert found.id in {r.note.id for r in await world.search("user 40")}
 
 
+@pytest.mark.parametrize(("content", "section", "stands"), [
+    ("The user lives at 120 Maple Avenue, Springfield.", "identity", False),
+    ("The user's house is 7B Old Mill Rd.", "identity", False),
+    ("The user lives in Springfield.", "identity", True),
+    ("The user walks 10 minutes each way to school.", "professional", True),
+    ("The user must not go near 120 Maple Avenue.", "limits", True),
+])
+async def test_a_street_address_is_left_to_the_search(world, content, section, stands):
+    found = await world.conclude(content, await world.say("my place"), section=section)
+    assert bool((await build_peer_card(world.store, world.peer_id)).sections) is stands
+    assert found.id in {r.note.id for r in await world.search(content)}
+
+
 # ── Search results ──────────────────────────────────────────────────
 
 

@@ -123,6 +123,31 @@ async def test_dismissing_holds_and_covers_what_was_behind_it(store, peer):
     assert set(await _found(store, peer, 50)) == {free, *behind}
 
 
+async def test_a_confirmed_conclusion_is_a_guideline_until_it_is_dismissed(store, peer):
+    behind = await react(store, peer)
+    rule = await infer(store, peer, "Name the drawbacks", [behind], trigger="User asks what to buy")
+    behavior = BehaviorStore(store)
+    assert await behavior.refresh_guidelines(peer) == []
+    assert (await behavior.confirm(peer, rule)).confirmed_at is not None
+    for found in (await behavior.guidelines(peer), await behavior.refresh_guidelines(peer)):
+        assert [(g.inference_id, g.trigger, g.strength, g.is_confirmed) for g in found] == [
+            (rule, "User asks what to buy", 0.7, True)]
+    assert await _found(store, peer) == []  # the agent has it anyway, and the reaction behind it
+    assert (await behavior.dismiss(peer, rule)).confirmed_at is None
+    assert await behavior.refresh_guidelines(peer) == []
+    await behavior.confirm(peer, rule)  # a changed mind
+    assert len(await behavior.guidelines(peer)) == 1
+
+
+async def test_only_a_conclusion_of_ones_own_can_be_confirmed(store, peer):
+    other = (await store.create_peer("other")).id
+    note = await react(store, peer)
+    rule = await infer(store, peer, "The user prefers short answers", [note])
+    for owner, name in ((peer, note), (other, rule), (peer, "nothing")):
+        with pytest.raises(ValueError, match="no such observation"):
+            await BehaviorStore(store).confirm(owner, name)
+
+
 async def test_a_dismissed_reaction_supports_nothing(store, peer):
     behind = [await react(store, peer, context=c) for c in ("coding", "planning")]
     await infer(store, peer, "The user prefers short answers", behind)

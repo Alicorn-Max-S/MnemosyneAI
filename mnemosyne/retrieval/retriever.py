@@ -31,10 +31,8 @@ from mnemosyne.retrieval.scorer import (
     compute_composite_score,
     compute_decay_strength,
     compute_final_score,
-    compute_importance,
     compute_inference_discount,
     compute_provenance_weight,
-    compute_surfacing_fatigue,
     scale_by_max,
     scale_colbert,
 )
@@ -275,17 +273,9 @@ class Retriever:
         for nid, note in notes_map.items():
             rrf = rrf_scores.get(nid, 0.0)
 
-            # Parse last_accessed_at or fall back to created_at
-            ts_str = note.last_accessed_at or note.created_at
-            ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-            days_since_access = max((now - ts).total_seconds() / 86400.0, 0.0)
-
-            # Notes from before importance was set on write still hold 0.0, which
-            # would zero their composite; score them as a first-time mention.
-            importance = note.importance or compute_importance(note.emotional_weight)
-            decay = compute_decay_strength(
-                importance, days_since_access, note.access_count, total_memories
-            )
+            said_at = datetime.fromisoformat(note.created_at)
+            days = max((now - said_at).total_seconds() / 86400.0, 0.0)
+            decay = compute_decay_strength(note.importance, days, total_memories)
             # A fact or rule is as good as the best the user said for it.
             sources = [e.note for e in behind.get(nid, ())]
             prov = max(
@@ -294,12 +284,11 @@ class Retriever:
                 )
                 for n in sources or [note]
             )
-            fatigue = compute_surfacing_fatigue(note.times_surfaced)
             inf_disc = 1.0 if sources else compute_inference_discount(note.note_type)
             q_boost = q_boosts.get(nid, 0.0)
             topic_penalty = compute_agent_topic_penalty(nid, flagged_ids)
             composite = compute_composite_score(
-                rrf, decay, prov, fatigue, inf_disc,
+                rrf, decay, prov, inf_disc,
                 q_boost=q_boost,
                 agent_topic_penalty=topic_penalty,
             )
@@ -313,7 +302,6 @@ class Retriever:
                     rrf_score=rrf,
                     decay_strength=decay,
                     provenance_weight=prov,
-                    fatigue_factor=fatigue,
                     inference_discount=inf_disc,
                     colbert_score=None,
                     q_value_boost=q_boost,

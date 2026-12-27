@@ -525,6 +525,16 @@ async def _to_version_9(db: aiosqlite.Connection) -> None:
     """)
 
 
+# ── Version 10 ──────────────────────────────────────────────────────
+
+async def _to_version_10(db: aiosqlite.Connection) -> None:
+    """Remember which conclusions about how the user works they said always hold."""
+    cursor = await db.execute("PRAGMA table_info(behavioral_notes)")
+    columns = {row[1] for row in await cursor.fetchall()}
+    if columns and "confirmed_at" not in columns:
+        await db.execute("ALTER TABLE behavioral_notes ADD COLUMN confirmed_at TEXT")
+
+
 MIGRATIONS: dict[int, Callable[[aiosqlite.Connection], Awaitable[None]]] = {
     2: _to_version_2,
     3: _to_version_3,
@@ -534,4 +544,5 @@ MIGRATIONS: dict[int, Callable[[aiosqlite.Connection], Awaitable[None]]] = {
     7: _to_version_7,
     8: _to_version_8,
     9: _to_version_9,
+    10: _to_version_10,
 }

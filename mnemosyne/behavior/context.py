@@ -59,8 +59,8 @@ _GUIDELINES_END = (
     "Neither ever means hiding an error, a risk or a disagreement."
 )
 _ABOUT_IDS = (
-    "The code in square brackets is a memory's ID, for tools that settle, correct, dismiss or "
-    "forget it. Do not show it to the user."
+    "The code in square brackets is a memory's ID, for tools that settle, correct, confirm, "
+    "dismiss or forget it. Do not show it to the user."
 )
 # How to say that something was only seen in one kind of conversation so far.
 _IN_CONTEXT = {
@@ -127,14 +127,18 @@ def _situation(trigger: str) -> str:
     return text if text.lower().startswith("when ") else f"Situation: {text}"
 
 
+def _when(trigger: str | None) -> str:
+    """Return the beginning of a line about something that only applies in a situation."""
+    return f"{_situation(trigger)}: " if trigger else ""
+
+
 def render_behavior(result: BehavioralResult) -> str:
     """Return what to do in a situation, with how it was learned."""
     note = result.note
     day = local_time(note.last_supported_at or note.created_at).date().isoformat()
-    if note.trigger:
-        when = f"{_situation(note.trigger)}: "
-    else:
-        when = f"{_IN_CONTEXT[note.context]}: " if note.context in _IN_CONTEXT else ""
+    when = _when(note.trigger)
+    if not when and note.context in _IN_CONTEXT:
+        when = f"{_IN_CONTEXT[note.context]}: "
     learned = "last seen on" if note.kind == KIND_INFERENCE else f"from a {note.valence},"
     return f"{when}{_one_line(note.lesson).rstrip(' .')} ({learned} {day})"
 
@@ -159,7 +163,7 @@ def render_system_block(card: PeerCard, guidelines: Sequence[Guideline]) -> str:
     if guidelines:
         blocks.append("\n".join([
             "## How this user likes to work",
-            *(f"- [{g.inference_id}] {_one_line(g.text)}" for g in guidelines),
+            *(f"- [{g.inference_id}] {_when(g.trigger)}{_one_line(g.text)}" for g in guidelines),
             _GUIDELINES_END,
         ]))
     has_limits = any(section in card.sections for section in PROFILE_LIMIT_SECTIONS)

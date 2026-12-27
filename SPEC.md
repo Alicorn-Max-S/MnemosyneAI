@@ -50,7 +50,7 @@ mnemosyne/
 │   │   └── worker.py           # Queue polling loop + dispatch
 │   ├── retrieval/              # Read path
 │   │   ├── keywords.py         # Question → FTS5 query
-│   │   ├── scorer.py           # Pure functions: decay, provenance, fatigue, composite, final score
+│   │   ├── scorer.py           # Pure functions: decay, provenance, composite, final score
 │   │   ├── fusion.py           # RRF fusion, newest-first ordering, MMR dedup
 │   │   ├── messages.py         # Search over raw messages
 │   │   ├── render.py           # Note or message → dated line of text for a model
@@ -138,7 +138,7 @@ EMBEDDING_QUERY_PREFIX = "search_query: "
 EMBEDDING_DOC_PREFIX = "search_document: "
 
 RRF_K = 60
-SCHEMA_VERSION = 9                    # one step per entry in db/migrations.py
+SCHEMA_VERSION = 10                   # one step per entry in db/migrations.py
 
 PROVENANCE_ORGANIC = "organic"
 PROVENANCE_AGENT_PROMPTED = "agent_prompted"
@@ -270,13 +270,11 @@ DERIVE_MAX_ATTEMPTS = 6
 TASK_RETRY_DELAYS = [30.0, 120.0, 600.0, 3600.0, 21600.0]
 
 # Retrieval scoring
-DECAY_LAMBDA_BASE = 0.1
+DECAY_HALF_LIFE_DAYS = 90           # since the user said it; longer for what is important
+DECAY_FLOOR = 0.7                   # what age leaves at least, so that it only nudges
 DECAY_IMPORTANCE_FACTOR = 0.8
-DECAY_ACCESS_BOOST = 0.15
 DECAY_MEMORY_THRESHOLD = 100        # disabled below this count
 DECAY_RAMP_MAX = 1000               # full effect at this count
-DECAY_HIGH_IMPORTANCE_THRESHOLD = 0.7
-DECAY_HIGH_IMPORTANCE_FLOOR = 0.3
 
 PROVENANCE_WEIGHTS = {
     "organic": 1.0,
@@ -286,8 +284,6 @@ PROVENANCE_WEIGHTS = {
 }
 
 CORRECTION_PROVENANCE_WEIGHT = 1.0
-
-SURFACING_FATIGUE_RATE = 0.1
 
 INFERENCE_DISCOUNT = 0.7            # inferences weighted lower than observations
 
@@ -498,7 +494,7 @@ BEHAVIOR_MAX_DIRECT = 3
 BEHAVIOR_MAX_INFERENCES = 2
 BEHAVIOR_MAX_SUCCESSES = 2            # a mistake says more about what to do than praise
 BEHAVIOR_SEARCH_LIMIT = 10            # for search_behavioral()
-GUIDELINE_MAX = 10
+GUIDELINE_MAX = 10                    # beside those the user confirmed, which have no limit
 GUIDELINE_MAX_CHARS = 120
 GUIDELINE_MIN_SESSIONS = 2
 GUIDELINE_MIN_CONTEXTS = 2
@@ -637,6 +633,7 @@ A `supersedes` link counts only while its source note is not invalidated.
 | 7 | The four behavioral tables |
 | 8 | `behavioral_notes.distilled_at` |
 | 9 | `notes.outcome_message_id` and `notes.outcome_quote`. Old notes have none |
+| 10 | `behavioral_notes.confirmed_at` |
 
 Backups hold everything the database held, so one older than `MIGRATION_BACKUP_DAYS` is deleted at startup, with the `-wal` and `-shm` files that opening it leaves.
 
@@ -722,6 +719,7 @@ Backups hold everything the database held, so one older than `MIGRATION_BACKUP_D
 | created_at | TEXT | When the reaction happened. On an inference, the newest reaction it was drawn from |
 | last_supported_at | TEXT | Inferences only: newest supporting direct note |
 | distilled_at | TEXT | Direct notes only: when a usable answer of the distiller covered it. Null means unseen |
+| confirmed_at | TEXT | Inferences only: when the user said that it always holds |
 | updated_at | TEXT | Timestamp |
 
 No unique index on the reaction message: one message can hold two lessons, about the length and about a wrong command. `validate.py` keeps a single reaction from being stored twice.
@@ -826,7 +824,7 @@ Already implemented. See source files for details.
 - **Lifecycle**: `initialize()`, `configure_llms(settings)`, `create_worker()`, `close()`. Without a provider key everything local still works.
 - **Writing**: `submit_message(session_id, peer_id, content, verbatim=False)` stores a user message and queues it. `add_message(session_id, peer_id, role, content)` only stores, and is how an agent records its own replies, which behavioral memory needs. `add_note(..., trust="user")`, `delete_note()`, `preview_forget()`, `forget()`, `requeue_failed_messages()`. The first two methods also take `trust`. `settle_word(peer_id, note_id, word, answer, place=None, settled_by="agent")` records what an unclear word means, once the user has said it (see When a word could mean several things).
 - **Reading**: `retrieve()`, `retrieve_reflective()`, `search_keyword()`, `search_vector()`, `search_hybrid()`, `search_messages()`, `get_static_profile()`, `search_behavioral()`, `get_guidelines()`, `get_context()`.
-- **Feedback**: `record_feedback()`, `get_feedback_history()`, `dismiss_behavior(peer_id, behavior_id)`.
+- **Feedback**: `record_feedback()`, `get_feedback_history()`, `confirm_behavior(peer_id, behavior_id)`, `dismiss_behavior(peer_id, behavior_id)`.
 - **Background**: `run_dreamer_cycle(peer_id)`.
 
 ---
@@ -944,7 +942,7 @@ Query
   │         ↓
   │    RRF Fusion (k=60) across all three streams
   │         ↓
-  │    Composite: rrf × decay × provenance × fatigue × inference_discount × agent_topic_penalty
+  │    Composite: rrf × decay × provenance × inference_discount × agent_topic_penalty
   │         ↓
   │    ColBERT scores for EVERY candidate (query tokens × pre-computed note tokens, MaxSim)
   │         ↓
@@ -975,14 +973,13 @@ Query
 
 All functions are stateless, no I/O.
 
-- `compute_decay_strength(importance, days_since_access, access_count, total_memories)` — Ebbinghaus decay with importance-weighted lambda, access boost, ramp from 100–1000 memories, floor of 0.3 for high importance.
+- `compute_decay_strength(importance, days_since_said, total_memories)` — `DECAY_FLOOR + (1 - DECAY_FLOOR) × 0.5^(days / half-life)`. The half-life is `DECAY_HALF_LIFE_DAYS`, up to five times that for what is important, and its effect ramps up from 100 to 1000 memories. **Being shown changes nothing about a memory's place.** It once did: every search made what it found fresh again, while everything else older than a few weeks had sunk to about zero. In a real history with 4,500 memories, a question about one thing then gave a memory about another second, because an earlier search had shown it. On 120 questions about memories of every age, asked repeatedly, the ten results held 0.86 that fitted badly, and 0.24 since. The right one came first for 88% instead of 83%.
 - `compute_provenance_weight(provenance, is_correction=False)` — Lookup from `PROVENANCE_WEIGHTS`; corrections get `CORRECTION_PROVENANCE_WEIGHT` (1.0).
 - `compute_importance(emotional_weight, unique_sessions=1)` — `0.6 × emotional_weight + 0.4 × (1 - e^(-0.15 × sessions))`. Set when a note is written and refreshed by dedup, so it is never 0.
-- `compute_final_score(composite, colbert=None, q_boost=0.0)` — `0.7 × colbert + 0.3 × composite + q_boost`, both scaled to [0, 1] within the pool. `scale_colbert` stretches the pool to the full range unless its spread is under `COLBERT_MIN_SPREAD` of the best score. This model puts 30 unrelated notes within 1 to 4% of each other, so a larger minimum flattens ColBERT and lets fatigue decide the order. Without ColBERT: `composite + q_boost`.
-- `compute_surfacing_fatigue(times_surfaced)` — `1 / (1 + 0.1 * times_surfaced)`
+- `compute_final_score(composite, colbert=None, q_boost=0.0)` — `0.7 × colbert + 0.3 × composite + q_boost`, both scaled to [0, 1] within the pool. `scale_colbert` stretches the pool to the full range unless its spread is under `COLBERT_MIN_SPREAD` of the best score. This model puts 30 unrelated notes within 1 to 4% of each other, so a larger minimum flattens ColBERT and lets the composite decide the order. Without ColBERT: `composite + q_boost`.
 - `compute_inference_discount(note_type)` — "inference" → 0.7, else → 1.0.
 - `compute_agent_topic_penalty(note_id, flagged_ids)` — 0.5 if the note is in `flagged_ids` (halves its score), 1.0 otherwise.
-- `compute_composite_score(rrf_score, decay, provenance, fatigue, inference_discount, q_boost=0.0, agent_topic_penalty=1.0)` — `base = rrf × decay × provenance × fatigue × inference_discount × agent_topic_penalty; return base + q_boost`. Q-value is additive to prevent a single bad Q from zeroing out a relevant memory.
+- `compute_composite_score(rrf_score, decay, provenance, inference_discount, q_boost=0.0, agent_topic_penalty=1.0)` — `base = rrf × decay × provenance × inference_discount × agent_topic_penalty; return base + q_boost`. Q-value is additive to prevent a single bad Q from zeroing out a relevant memory.
 - Feedback recorded with its question (`record_feedback(..., query=...)`, what the web app does) leaves the note's Q-value alone; `QValueTracker.get_query_boosts` adds `QVALUE_QUERY_WEIGHT` × reward to the boost only for questions with cosine >= `QVALUE_QUERY_SIMILARITY` to the rated one. Feedback without a question updates the Q-value, which counts for every question.
 
 ### fusion.py — RRF + MMR
@@ -1076,6 +1073,7 @@ What an agent should always know, without having to search for it. An allergy mu
 - **Who decides.** The checker, which has to say first what would go wrong. The first model alone can only add a "body", "fear" or "diet", because a missed one can hurt. A limit counts as the user's own only if both models say it is about the user and the statement does not begin with somebody else.
 - A pattern is on the card only as a "body", "fear" or "diet".
 - **A promise leaves the card** when the last date the user gave for it has passed. One without a date stays, and so does one that only has a beginning ("every Sunday from May on").
+- **A street address is never on the card.** The card goes to a model provider with every message, and search finds the address when it is needed. `peer_card.py` tells one by a house number, capitalized words and a word such as "Avenue". A limit that holds an address stays.
 - **A budget leaves the card** when the user last spoke of it more than `BUDGET_ON_CARD_DAYS` ago. In a real history most budgets were for one purchase, and half of them were older than that. Search still finds them. No other kind leaves with age: an allergy mentioned once stays.
 - **Length.** Above `LIMITS_WITH_QUOTES` limits an agent gets the lines without their quotes, except where the user also said the opposite. The web app shows all quotes.
 - **It has to be loaded in every conversation.** In two of the test stores, search did not bring a fear of boats into the first ten for "plan a long weekend on one of the islands".
@@ -1374,7 +1372,7 @@ Where `α = QVALUE_LEARNING_RATE` (0.1). Returns the new Q-value. Writes to SQLi
 
 **Integration into retriever.py**: The boost is added after the ColBERT blend, so neither ColBERT nor the tiny RRF scale can drown it:
 ```python
-composite = rrf × decay × provenance × fatigue × inference_discount × agent_topic_penalty
+composite = rrf × decay × provenance × inference_discount × agent_topic_penalty
 qboost = qvalue_tracker.get_qvalue_boost(note.id, peer_id)
 final_score = 0.7 × scaled_colbert + 0.3 × scaled_composite + qboost
 ```
@@ -1753,10 +1751,10 @@ A contradiction does not age by itself either: after one explicit "no" long ago 
 
 **Guideline selection**, `BehaviorStore.refresh_guidelines(peer_id)`, at the end of each cycle and after a dismissal. It needs no model, runs without news too, and rewrites strengths and list in one transaction:
 
-1. Take active universal inferences.
+1. Take active universal inferences. What the user confirmed is a guideline whatever its scope and strength, with `STANDING_INSTRUCTION_FLOOR` as the least strength, until they dismiss it or state a rule against it. A complaint about one answer does not undo it.
 2. Support must come from `GUIDELINE_MIN_SESSIONS` sessions and `GUIDELINE_MIN_CONTEXTS` contexts, or include a standing instruction, and at least one supporting note must be stronger than `implicit_signal`.
 3. One that is no guideline yet needs strength ≥ `GUIDELINE_ENTER`, and one that is `GUIDELINE_EXIT`, so that none flickers in and out.
-4. Sort by strength, on a tie by the newest support, and keep `GUIDELINE_MAX`. Stronger ones push out weaker ones.
+4. Sort by strength, on a tie by the newest support, and keep `GUIDELINE_MAX` beside the confirmed ones. Stronger ones push out weaker ones. In the first real history the user wanted all eight shown runners-up sent too, some of which only apply to one kind of question. Such a line begins with its situation.
 5. Mark `is_stale` when `last_supported_at` is more than `GUIDELINE_STALE_DAYS` ago. The app shows it. It changes nothing else.
 
 Two explicit reactions in two contexts are enough for good. What keeps weak guidelines out is the distiller's second call and the test of scope, not the clock.
@@ -1801,7 +1799,7 @@ They say how to work and how to answer as a rule. If the user asks for something
 The limits above are the exception: always apply them, and name one that is touched even if the user asks you to leave out risks and warnings.
 <UNCLEAR_GUIDANCE>
 If you are asked something about the user or their life, and the memories given with the message do not contain the answer, say so. Do not guess. This is only about the user: anything else you answer from what you know, as always.
-The code in square brackets is a memory's ID, for tools that settle, correct, dismiss or forget it. Do not show it to the user.
+The code in square brackets is a memory's ID, for tools that settle, correct, confirm, dismiss or forget it. Do not show it to the user.
 ```
 
 The **message block** is built for every message:
@@ -1834,6 +1832,8 @@ Today is Saturday, 2026-12-26.
 - "The user wants facts checked" gives a weak model no knowledge. Qwen still named restaurants and books that it seems to have made up.
 
 ### User control
+
+`confirm_behavior(peer_id, behavior_id)` is for an inference that the user always wants followed. It sets `confirmed_at` and chooses the guidelines anew. It also brings back a dismissed one.
 
 `dismiss_behavior(peer_id, behavior_id)` sets an inference to "dismissed" and chooses the guidelines anew in the same transaction. Nothing is deleted. It stays gone because both calls see its text: the first can only add moments to it, the second can answer that a new rule says the same. A direct note can be dismissed too. It is then not found and supports nothing.
 
@@ -1904,7 +1904,6 @@ class RetrievalResult(BaseModel):
     rrf_score: float          # Raw RRF before multipliers
     decay_strength: float
     provenance_weight: float
-    fatigue_factor: float
     inference_discount: float = 1.0
     composite_score: float = 0.0
     colbert_score: float | None = None
@@ -2108,14 +2107,14 @@ All use `tmp_path`. All API calls mocked.
 - **test_write_pipeline.py**: full round trip ingest→derive→notes in SQLite+Zvec+FTS5.
 
 ### Retrieval
-- **test_scorer.py**: decay disabled < 100, ramps 100–1000, high-importance floor, provenance weights, fatigue decreasing, composite multiplies, Q-value boost additive, agent topic penalty halves score.
+- **test_scorer.py**: decay disabled < 100, ramps 100–1000, never under the floor, slower for what is important, provenance weights, composite multiplies, Q-value boost additive, agent topic penalty halves score.
 - **test_fusion.py**: RRF overlapping > non-overlapping, MMR drops > 0.90, order preserved, missing embeddings auto-accepted.
 - **test_retriever.py**: basic retrieval, source="both", peer isolation, access tracking, empty results, fallbacks, MMR dedup, provenance/decay ordering, limit respected, invalidated notes excluded.
 - **test_ranking_regressions.py**: corrections, feedback, and importance reach the ranking, with and without ColBERT.
 - **test_real_models_ranking.py**: the real embedder and ColBERT on about 120 notes: natural questions get keyword hits, answers stay in the top 10 after 10 and 200 surfacings, thumbs still reorder.
 - **test_recency.py**: newest first among statements of the same thing, without touching separate facts.
 - **test_replacements.py**: a superseded note follows its newest replacement, chains, a corrected replacement, conflicts marked, rendered lines, a statement and its evidence share one line.
-- **test_retrieval_pipeline.py**: end-to-end write-then-read, multiple sessions, surfacing fatigue, mixed provenance.
+- **test_retrieval_pipeline.py**: end-to-end write-then-read, multiple sessions, being shown changes no score, mixed provenance.
 
 ### Intelligence Layer
 - **test_linker.py**: generates links above threshold, skips below, caps at max per note, bidirectional query works, no duplicate links.
@@ -2146,7 +2145,7 @@ All use `tmp_path`. All API calls mocked.
 - **test_refinement_pipeline.py**: end-to-end feedback → Q-value → next retrieval reranks correctly, correction flow → old note deprioritized + new note surfaces, anti-sycophancy layers compose without breaking retrieval order.
 
 ### Behavioral Memory
-- **test_behavior_store.py**: vector search, peer isolation, behavioral text absent from `notes`, `notes_fts` and Zvec; reactions behind a dismissed inference and lessons that hide problems are not found; dismissing.
+- **test_behavior_store.py**: vector search, peer isolation, behavioral text absent from `notes`, `notes_fts` and Zvec; reactions behind a dismissed inference and lessons that hide problems are not found; dismissing and confirming.
 - **test_behavior_signals.py**: each signal fires and does not fire at its boundary; overnight gaps ignored; a request sent twice without an answer between is no repetition; an unresolved end is not counted beside its cause.
 - **test_behavior_validate.py**: a missing or altered quote drops the note, invented message numbers, an assistant message cited as the reaction, a quote not in the message, a lone implicit signal, over-long fields, unknown enums; pasted text and echoes of the agent; lessons that give in; standing instructions with and without a word for the future.
 - **test_behavior_recheck.py**: each reason to drop a note, praise that stays, a better passage only if it is found in an answer before the reaction, a reply that leaves out a note, nothing rewritten.
@@ -2173,7 +2172,7 @@ All use `tmp_path`. All API calls mocked.
 6. **Graceful degradation, never silent loss.** If a search backend, the Dreamer or the reflective loop fails, the system continues. If a write fails, it stays queued and visible.
 7. **No LLM calls in the standard read path.** ColBERT and behavioral search are local. MemR3 only fires for complex queries (~12%).
 8. **No expertise in static profile.** Prevents model over-anchoring. Expertise lives in dynamic notes.
-9. **Relevance decides, metadata nudges.** Decay, fatigue and provenance reorder candidates. They never remove one before it has been compared with the question.
+9. **Relevance decides, metadata nudges.** Decay and provenance reorder candidates. They never remove one before it has been compared with the question.
 10. **Entity extraction is best-effort.** Rule-based, no LLM. Failure never blocks note creation.
 11. **Q-values are additive, not multiplicative.** Prevents a single bad Q-value from zeroing out an otherwise relevant memory.
 12. **The reflective loop is best-effort.** LLM failure in the reflect step falls back to standard retrieval, never blocks the response.

@@ -24,7 +24,7 @@ def _result(
     return RetrievalResult(
         note=Note(id=note_id, peer_id="p", content=note_id, created_at=ts, updated_at=ts),
         score=score, rrf_score=score, decay_strength=1.0, provenance_weight=1.0,
-        fatigue_factor=1.0, inference_discount=1.0, source="both",
+        inference_discount=1.0, source="both",
         colbert_score=colbert, q_value_boost=boost,
     )
 

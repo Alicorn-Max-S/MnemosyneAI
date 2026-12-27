@@ -9,7 +9,14 @@ from datetime import UTC, datetime, timedelta
 import numpy as np
 
 from mnemosyne.behavior.honesty import hides_problems
-from mnemosyne.behavior.scoring import Candidate, Reaction, choose, strength, weight
+from mnemosyne.behavior.scoring import (
+    Candidate,
+    Reaction,
+    choose,
+    is_confirmed,
+    strength,
+    weight,
+)
 from mnemosyne.behavior.validate import Observation
 from mnemosyne.config import (
     BEHAVIOR_CROWD,
@@ -402,9 +409,10 @@ class BehaviorStore:
                 i: ([Reaction.of(n) for n in e.supports], [Reaction.of(n) for n in e.contradicts])
                 for i, e in evidence.items()
             }
+            confirmed = {n.id for n in active if is_confirmed(sides[n.id][1], n.confirmed_at)}
             chosen = choose([
-                Candidate(n.id, *sides[n.id], n.id in entered)
-                for n in active if n.scope == SCOPE_UNIVERSAL
+                Candidate(n.id, *sides[n.id], n.id in entered, n.id in confirmed)
+                for n in active if n.scope == SCOPE_UNIVERSAL or n.id in confirmed
             ], now)
             weights = {i: strength(*reactions) for i, reactions in sides.items()}
             for note in active:
@@ -431,8 +439,9 @@ class BehaviorStore:
     async def guidelines(self, peer_id: str) -> list[Guideline]:
         """Return the current guidelines, the strongest first, with what each rests on."""
         cursor = await self._db.connection.execute(
-            """SELECT inference_id, text, strength, is_stale FROM behavioral_guidelines
-               WHERE peer_id = ? ORDER BY rank""", (peer_id,),
+            """SELECT g.inference_id, g.text, n.trigger, g.strength, g.is_stale, n.confirmed_at
+               FROM behavioral_guidelines AS g JOIN behavioral_notes AS n ON n.id = g.inference_id
+               WHERE g.peer_id = ? ORDER BY g.rank""", (peer_id,),
         )
         rows = [dict(row) for row in await cursor.fetchall()]
         evidence = await self.evidence_of(row["inference_id"] for row in rows)
@@ -440,8 +449,10 @@ class BehaviorStore:
         # Forgetting can leave a gap in the stored ranks until the next cycle.
         for rank, row in enumerate(rows, start=1):
             behind = evidence[row["inference_id"]]
+            against = [Reaction.of(n) for n in behind.contradicts]
             found.append(Guideline(
-                rank=rank, **row, supports=behind.supports, contradicts=behind.contradicts,
+                rank=rank, is_confirmed=is_confirmed(against, row.pop("confirmed_at")), **row,
+                supports=behind.supports, contradicts=behind.contradicts,
                 contexts=sorted({n.context for n in behind.supports if n.context}),
                 sessions=len({n.session_id for n in behind.supports}),
                 last_supported_at=behind.supports[0].created_at if behind.supports else None,
@@ -454,11 +465,29 @@ class BehaviorStore:
         Raises:
             ValueError: If the peer has no such note.
         """
+        return await self._judge(peer_id, behavior_id, DISMISSED)
+
+    async def confirm(self, peer_id: str, behavior_id: str) -> BehavioralNote:
+        """Mark an inference as what the user always wants, and choose the guidelines anew.
+
+        It is a guideline from then on, however weak its evidence is and whatever situation
+        it was learned in, until the user dismisses it or states a rule against it.
+
+        Raises:
+            ValueError: If the peer has no such inference.
+        """
+        return await self._judge(peer_id, behavior_id, ACTIVE)
+
+    async def _judge(self, peer_id: str, behavior_id: str, status: str) -> BehavioralNote:
+        """Store what the user says of a note. Only an inference can be confirmed."""
         async with self._db.transaction():
             cursor = await self._db.connection.execute(
                 """UPDATE behavioral_notes
-                   SET status = 'dismissed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                   WHERE id = ? AND peer_id = ? RETURNING *""", (behavior_id, peer_id),
+                   SET status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                       confirmed_at = CASE ? WHEN 'active'
+                                      THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END
+                   WHERE id = ? AND peer_id = ? AND (kind = 'inference' OR ? = 'dismissed')
+                   RETURNING *""", (status, status, behavior_id, peer_id, status),
             )
             row = await cursor.fetchone()
             await cursor.close()
@@ -468,7 +497,7 @@ class BehaviorStore:
                     "from the square brackets in front of a line of get_context()"
                 )
             await self.refresh_guidelines(peer_id)
-        logger.info("Dismissed behavioral note %s", behavior_id)
+        logger.info("Behavioral note %s is now %s, as the user said", behavior_id, status)
         return BehavioralNote.from_row(dict(row))
 
     # ── Search ──────────────────────────────────────────────────────

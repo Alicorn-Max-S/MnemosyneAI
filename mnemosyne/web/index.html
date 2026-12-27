@@ -223,7 +223,7 @@ function show(tab) {
 const SCORE_LABELS = {
   score: "Final score", colbert_score: "ColBERT match", composite_score: "Composite before rerank",
   rrf_score: "Keyword + vector rank", decay_strength: "Freshness", provenance_weight: "Provenance",
-  fatigue_factor: "Repeat-surfacing fatigue", inference_discount: "Inference discount",
+  inference_discount: "Inference discount",
   q_value_boost: "Learned from feedback", agent_topic_penalty: "Agent-topic penalty",
 };
 
@@ -634,8 +634,9 @@ function guidelineCard(g) {
     } catch (e) { status.textContent = e.message; dismiss.disabled = false; }
   };
   return el("article", { className: "note" }, el("p", { textContent: g.text }),
+    ...(g.trigger ? [el("div", { className: "meta", textContent: "When: " + g.trigger })] : []),
     el("div", { className: "meta", textContent: [
-      `Strength ${Math.round(g.strength * 100)}%`, count(g.sessions, "conversation", "conversations"), g.contexts.join(", "),
+      g.is_confirmed ? "You said to always follow it" : `Strength ${Math.round(g.strength * 100)}%`, count(g.sessions, "conversation", "conversations"), g.contexts.join(", "),
     ].filter(Boolean).join(" · ") }),
     ...(g.is_stale && g.last_supported_at ? [el("div", { className: "meta", textContent: `Last seen ${dayOf(g.supports[0].said_on)}. It still counts.` })] : []),
     el("details", {}, el("summary", { textContent: `Why: ${count(g.supports.length, "reaction", "reactions")}` }), ...g.supports.map(reactionRow),

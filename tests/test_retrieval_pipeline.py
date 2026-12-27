@@ -45,7 +45,6 @@ class TestFullRoundTrip:
         assert r.rrf_score > 0
         assert r.decay_strength > 0
         assert r.provenance_weight > 0
-        assert r.fatigue_factor > 0
         assert r.inference_discount > 0
         assert r.source in ("fts", "vector", "both")
 
@@ -120,23 +119,6 @@ class TestInferenceDiscount:
         results = await api.retrieve("tea coffee preference", peer.id)
         assert len(results) >= 1
         assert results[0].inference_discount == 0.7
-
-
-class TestSurfacingFatigue:
-    """Repeated retrieval increases fatigue (lower factor)."""
-
-    @pytest.mark.asyncio
-    async def test_fatigue_increases_on_repeat(self, api):
-        peer = await api.create_peer("frank")
-        await api.add_note(peer.id, "frank unique hobby stamp collecting worldwide")
-        r1 = await api.retrieve("stamp collecting", peer.id)
-        assert len(r1) >= 1
-        fatigue_first = r1[0].fatigue_factor
-
-        r2 = await api.retrieve("stamp collecting", peer.id)
-        assert len(r2) >= 1
-        fatigue_second = r2[0].fatigue_factor
-        assert fatigue_second < fatigue_first
 
 
 class TestLimitRespected:

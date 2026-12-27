@@ -348,7 +348,6 @@ class RetrievalResult(BaseModel):
     rrf_score: float
     decay_strength: float
     provenance_weight: float
-    fatigue_factor: float
     inference_discount: float
     colbert_score: float | None = None
     q_value_boost: float = 0.0
@@ -471,6 +470,7 @@ class BehavioralNote(BaseModel):
     created_at: str                 # when the user reacted
     last_supported_at: str | None = None
     distilled_at: str | None = None  # when the distiller first saw it
+    confirmed_at: str | None = None  # when the user said that it always holds
     updated_at: str
 
     @classmethod
@@ -487,8 +487,10 @@ class Guideline(BaseModel):
     rank: int                       # 1 is the strongest
     inference_id: str               # what dismiss_behavior() takes
     text: str
+    trigger: str | None = None      # when it applies, None for always
     strength: float
     is_stale: bool = False          # no support for a while, which is no reason to drop it
+    is_confirmed: bool = False      # the user said that it always holds
     contexts: list[str] = Field(default_factory=list)
     sessions: int = 0               # in how many conversations the user showed it
     last_supported_at: str | None = None

@@ -219,6 +219,27 @@ class TestImportance:
         assert results[0].composite_score > 0
 
 
+    async def test_being_shown_changes_no_place(self, store):
+        """An earlier search lifted what it had found over better matches from long ago."""
+        system = _System(store, colbert=None)
+        peer = await store.create_peer("Max")
+        for i in range(120):
+            await system.add(peer.id, f"project{i} uses tool{i}", importance=0.3)
+        home = await system.add(peer.id, "I live in Munich", importance=0.3)
+        other = await system.add(peer.id, "I have a sister in Munich", importance=0.3)
+        async with store.transaction():
+            await store.connection.execute(
+                "UPDATE notes SET created_at = '2025-01-01T10:00:00.000Z'")
+
+        before = await system.retriever.retrieve("live in Munich", peer.id)
+        for _ in range(9):
+            await store.record_access([other.id])
+        after = await system.retriever.retrieve("live in Munich", peer.id)
+        assert before[0].note.id == after[0].note.id == home.id
+        # A day passes between the two searches at most, which is nothing in two years.
+        assert [r.score for r in after] == pytest.approx([r.score for r in before], abs=1e-6)
+
+
 class TestScoring:
     def test_scale_by_max(self):
         assert scale_by_max({"a": 0.04, "b": 0.01}) == {"a": 1.0, "b": 0.25}

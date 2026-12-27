@@ -21,7 +21,7 @@ def _result(note: Note | None = None, **fields) -> RetrievalResult:
         "updated_at": _DAY, "context_description": "SECRET LINE", **fields,
     })
     return RetrievalResult(note=note, score=1, rrf_score=1, decay_strength=1, provenance_weight=1,
-                           fatigue_factor=1, inference_discount=1, source="fts")
+                           inference_discount=1, source="fts")
 
 
 @pytest.mark.parametrize(("fields", "extra", "line"), [

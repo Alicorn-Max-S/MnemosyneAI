@@ -5,7 +5,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from mnemosyne.behavior.scoring import Candidate, Reaction, choose, lacks, strength
+from mnemosyne.behavior.scoring import Candidate, Reaction, choose, is_confirmed, lacks, strength
+from mnemosyne.config import GUIDELINE_MAX
 
 NOW = datetime(2026, 12, 26, tzinfo=UTC)
 EXPLICIT, CLEAR, INFERRED, IMPLICIT = (
@@ -122,6 +123,26 @@ def test_the_strongest_ten_and_stronger_ones_push_out_a_weaker_one():
     assert [c.id for c in choose([old, *nine], NOW)] == [*(f"n{i}" for i in range(9)), "old"]
     ten = [*nine, _candidate("n9", reactions(3))]
     assert "old" not in [c.id for c in choose([old, *ten], NOW)]
+
+
+def test_what_the_user_confirmed_is_always_one_and_takes_no_place():
+    strong = [Candidate(f"I{i}", reactions(3 + i), [], False) for i in range(GUIDELINE_MAX + 1)]
+    weak = Candidate("weak", reactions(1, contexts=("coding",)), reactions(3, name="c"), False, True)
+    bare = Candidate("bare", [], [], False, True)
+    chosen = choose([weak, *strong, bare], NOW)
+    assert {c.id for c in chosen} == {"weak", "bare", *(f"I{i}" for i in range(1, GUIDELINE_MAX + 1))}
+    assert [(c.id, c.strength) for c in chosen[-2:]] == [("bare", 0.7), ("weak", 0.7)]
+
+
+@pytest.mark.parametrize(("against", "holds"), [
+    ([], True),
+    (reactions(5, days_ago=1), True),  # a complaint about an answer is no other rule
+    (reactions(1, days_ago=1, standing=True), False),
+    (reactions(1, days_ago=9, standing=True), True),  # confirmed after that
+])
+def test_a_confirmation_holds_until_the_user_states_another_rule(against, holds):
+    assert is_confirmed(against, (NOW - timedelta(days=5)).isoformat()) is holds
+    assert is_confirmed(against, None) is False
 
 
 def test_of_two_equally_strong_the_newer_goes_first():

@@ -29,7 +29,6 @@ def _result(note_id: str, content: str, score: float = 0.5) -> RetrievalResult:
         rrf_score=score,
         decay_strength=1.0,
         provenance_weight=1.0,
-        fatigue_factor=1.0,
         inference_discount=1.0,
         source="both",
     )

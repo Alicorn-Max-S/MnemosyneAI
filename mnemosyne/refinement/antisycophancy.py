@@ -165,7 +165,6 @@ async def apply_epsilon_exploration(
         # than implying it earned them.
         decay_strength=1.0,
         provenance_weight=1.0,
-        fatigue_factor=1.0,
         inference_discount=1.0,
         source=EXPLORATION_SOURCE,
     )
