@@ -9,7 +9,7 @@ agent gets both kinds of memory from one call: `MemoryAPI.get_context()`.
 SPEC section describes a plan, with Langfuse. It waits for a choice between Langfuse
 and Comet.
 
-Schema version: **9**. Suite: about **1,900 tests**.
+Schema version: **10**. Suite: about **1,900 tests**.
 
 ---
 
@@ -70,6 +70,7 @@ context.failed          # searches that did not work. They are named in the bloc
 
 await api.get_guidelines(peer_id)                 # with the reactions behind each
 await api.search_behavioral(query, peer_id)       # more than get_context() shows
+await api.confirm_behavior(peer_id, behavior_id)  # "always do this", until dismissed
 await api.dismiss_behavior(peer_id, behavior_id)  # "that's not me", for good
 ```
 
@@ -104,6 +105,7 @@ said that they did not know what memory does not hold.
 | Notes and statements | 4,463 notes, 1,203 of them with a clear version; 1,083 statements, 28 of them limits on the card |
 | Conversations reviewed, reactions noted | 753 reviewed, all that have two messages of the user; 762 reactions |
 | Inferences, guidelines, pushed out by the limit of ten | 69 inferences, 15 of them for every topic; ten guidelines, three pushed out by the limit |
+| Verdict of the user | all ten guidelines right, and the eight runners-up on the page wanted as well. What is confirmed no longer counts towards the ten |
 | Cost | about $18.80 at list prices: import $6.30, trial $0.50, Dreamer $10.30, conversations older than six months $1.70 |
 
 ---
@@ -133,5 +135,12 @@ said that they did not know what memory does not hold.
   place of `MISSING_ANSWER` in `context.py`.
 - Repeated quotes: who somebody is gets cited with every statement about them.
 - Thumbs up and down, and the confidence of a memory.
-- One in twenty searches swaps a result for a random older memory. Whether that stays
-  is open.
+- One in ten searches swaps the last result for a random older memory. Whether that
+  stays is open.
+- For Phase 8: a search always returns ten results, however few of them fit. "What are
+  my devices" also brings what only shares the word. "What is my favorite color" has no
+  memory that answers it, and gives one line that lists several tastes.
+- Interaction notes that do not fit the message. Few are left, but a question about the
+  weather still brings one about a journal with a weather tracker.
+- The system block of the first real history has 35,000 characters, 3,200 of them
+  guidelines. Most are quotes behind the lines of the Peer Card.

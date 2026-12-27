@@ -19,7 +19,7 @@ Hostinger VPS: 4 vCPU, 16GB RAM, Ubuntu 24.04, Docker. CPU-only — no GPU.
 - `mnemosyne/config.py` — all constants and configuration
 - `mnemosyne/intelligence/` — ColBERT reranker, A-MEM linker
 - `mnemosyne/forget.py` — erases what the user said from every place that holds it. A new column or file with user text has to be added there; `tests/test_forget.py` fails until it is
-- `mnemosyne/behavior/` — what the agent did and how the user reacted. In the Dreamer cycle a model reviews finished conversations (`reviewer.py`, `validate.py`), a second call checks what it noted (`recheck.py`), another call finds what the reactions have in common (`distiller.py`), and `scoring.py` chooses up to ten core guidelines without a model. `context.py` builds the two text blocks of `MemoryAPI.get_context()`, which is what an agent gets
+- `mnemosyne/behavior/` — what the agent did and how the user reacted. In the Dreamer cycle a model reviews finished conversations (`reviewer.py`, `validate.py`), a second call checks what it noted (`recheck.py`), another call finds what the reactions have in common (`distiller.py`), and `scoring.py` chooses up to ten core guidelines without a model, beside those the user confirmed. `context.py` builds the two text blocks of `MemoryAPI.get_context()`, which is what an agent gets
 - `mnemosyne/dreamer/` — the background cycle: dedup, relations, links, statements and their checks, then behavioral memory
 - `mnemosyne/retrieval/` — notes and raw messages: search, scoring, the Peer Card, and how a memory is written for a model (`render.py`)
 - `mnemosyne/pipeline/` — from a message to notes: worker, Extractor, NoteWriter
