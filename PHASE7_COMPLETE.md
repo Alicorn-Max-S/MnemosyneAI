@@ -135,8 +135,9 @@ said that they did not know what memory does not hold.
   place of `MISSING_ANSWER` in `context.py`.
 - Repeated quotes: who somebody is gets cited with every statement about them.
 - Thumbs up and down, and the confidence of a memory.
-- One in ten searches swaps the last result for a random older memory. Whether that
-  stays is open.
+- For Phase 8: turn off the random swap (`ANTISYC_EPSILON`). One in ten searches trades
+  its last result for a random memory, so that the same few do not keep coming up. Being
+  shown no longer lifts a memory, so it only adds results that do not fit.
 - For Phase 8: a search always returns ten results, however few of them fit. "What are
   my devices" also brings what only shares the word. "What is my favorite color" has no
   memory that answers it, and gives one line that lists several tastes.
