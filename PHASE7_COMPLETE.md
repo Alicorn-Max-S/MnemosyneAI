@@ -100,11 +100,11 @@ said that they did not know what memory does not hold.
 
 | | |
 |---|---|
-| Conversations and messages imported | _to be filled in_ |
-| Notes and statements | _to be filled in_ |
-| Conversations reviewed, reactions noted | _to be filled in_ |
-| Inferences, guidelines, pushed out by the limit of ten | _to be filled in_ |
-| Cost | _to be filled in_ |
+| Conversations and messages imported | 1,137 conversations, 4,295 messages of the user and 4,257 answers, 2025-08-10 to 2026-12-25; no message failed |
+| Notes and statements | 4,463 notes, 1,203 of them with a clear version; 1,083 statements, 28 of them limits on the card |
+| Conversations reviewed, reactions noted | 753 reviewed, all that have two messages of the user; 762 reactions |
+| Inferences, guidelines, pushed out by the limit of ten | 69 inferences, 15 of them for every topic; ten guidelines, three pushed out by the limit |
+| Cost | about $18.80 at list prices: import $6.30, trial $0.50, Dreamer $10.30, conversations older than six months $1.70 |
 
 ---
 
