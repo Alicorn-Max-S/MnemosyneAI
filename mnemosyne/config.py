@@ -172,6 +172,11 @@ BEHAVIOR_CONTRADICTION_WEIGHT = 1.5
 BEHAVIOR_STRENGTH_RATE = 0.5
 STANDING_INSTRUCTION_FLOOR = 0.7
 BEHAVIOR_SIMILARITY_FLOOR = 0.45      # removes only what is clearly unrelated
+# From this many notes on, one is shown beside a message only when it is this much nearer to
+# the message than to the other notes.
+BEHAVIOR_CROWD = 50
+BEHAVIOR_MIN_LEAD = 0.0
+BEHAVIOR_MIN_LEAD_INFERENCE = -0.1    # worded for many situations, so near to everything
 BEHAVIOR_MAX_RESULTS = 5
 BEHAVIOR_MAX_DIRECT = 3
 BEHAVIOR_MAX_INFERENCES = 2

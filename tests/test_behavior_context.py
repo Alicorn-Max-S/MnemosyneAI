@@ -1,5 +1,6 @@
 """The two blocks of text that an agent gets."""
 
+import numpy as np
 import pytest
 
 from mnemosyne.api import memory_api
@@ -12,6 +13,8 @@ from mnemosyne.behavior.context import (
     render_message_block,
     render_system_block,
 )
+from mnemosyne.behavior.store import BehaviorStore, _leads
+from mnemosyne.config import BEHAVIOR_CROWD
 from mnemosyne.models import (
     BehavioralNote,
     BehavioralResult,
@@ -226,6 +229,34 @@ async def test_the_explicit_search_has_no_caps(api, peer):
     assert len(await api.search_behavioral("thai place asked", peer)) == 6
     assert len(await api.search_behavioral("thai place asked", peer, limit=4)) == 4
     assert len((await api.get_context("thai place asked", peer)).behaviors) == 3
+
+
+@pytest.mark.parametrize(("others", "limit", "found"), [
+    (BEHAVIOR_CROWD, None, {"Ask thai first"}),
+    (BEHAVIOR_CROWD, 100, {"Ask thai first", "Say thai please"}),
+    (5, None, {"Ask thai first", "Say thai please"}),
+])
+async def test_a_note_that_is_near_to_everything_is_not_shown(api, peer, others, limit, found):
+    """In a crowd it takes more than one common word. The explicit search shows it anyway."""
+    for i in range(others):
+        await react(api._sqlite, peer, f"Say please {i}", trigger="User wrote please")
+    await react(api._sqlite, peer, "Say thai please", trigger="User wrote please")
+    await react(api._sqlite, peer, "Ask thai first", trigger="Dinner")
+    vector = api._embedder.embed_query("thai dinner please")
+    results = await BehaviorStore(api._sqlite).search(vector, peer, limit)
+    assert {r.note.lesson for r in results if "thai" in r.note.lesson} == found
+
+
+@pytest.mark.parametrize(("kind", "lead", "is_ahead"), [
+    ("direct", 0.05, True), ("direct", -0.05, False),
+    ("inference", -0.05, True), ("inference", -0.15, False),
+])
+def test_an_inference_needs_less_of_a_lead(kind, lead, is_ahead):
+    others = np.tile([1.0, 0.0], (BEHAVIOR_CROWD, 1))
+    matrix = np.vstack([others, [0.6, 0.8]])  # 0.6 near to each of the others
+    rows = [{"kind": "direct"}] * BEHAVIOR_CROWD + [{"kind": kind}]
+    likeness = np.full(len(rows), 0.6 + lead)
+    assert _leads(rows, matrix, likeness)[-1] is is_ahead
 
 
 def test_a_guideline_cannot_open_a_section():

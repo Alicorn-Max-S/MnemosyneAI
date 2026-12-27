@@ -488,6 +488,11 @@ BEHAVIOR_CONTRADICTION_WEIGHT = 1.5
 BEHAVIOR_STRENGTH_RATE = 0.5
 STANDING_INSTRUCTION_FLOOR = 0.7
 BEHAVIOR_SIMILARITY_FLOOR = 0.45      # removes only what is clearly unrelated
+# From this many notes on, one is shown beside a message only when it is this much nearer to
+# the message than to the other notes.
+BEHAVIOR_CROWD = 50
+BEHAVIOR_MIN_LEAD = 0.0
+BEHAVIOR_MIN_LEAD_INFERENCE = -0.1    # worded for many situations, so near to everything
 BEHAVIOR_MAX_RESULTS = 5
 BEHAVIOR_MAX_DIRECT = 3
 BEHAVIOR_MAX_INFERENCES = 2
@@ -1762,14 +1767,15 @@ Two explicit reactions in two contexts are enough for good. What keeps weak guid
 
 Vectors embed trigger and lesson together, because a query resembles the situation and not the advice. On a 16-note check with nomic-embed, the right note was in the top 5 for 16 of 16 queries with trigger and lesson, and 11 of 16 with the lesson alone.
 
-- Drop results under `BEHAVIOR_SIMILARITY_FLOOR`. The floor only removes the clearly unrelated: relevant pairs scored 0.45 and up, and unrelated queries reached 0.54, so the caps below do the real limiting.
+- Drop results under `BEHAVIOR_SIMILARITY_FLOOR`. The floor only removes the clearly unrelated: relevant pairs scored 0.45 and up, and unrelated queries reached 0.54.
+- Beside a message, and from `BEHAVIOR_CROWD` notes on, a note also needs a lead: its similarity to the message minus its average similarity to the other notes. In a real history with 820 notes, similarity alone filled all five places for every question. Unrelated notes reached 0.64, and the same few came up again and again, because they are near to everything. With `BEHAVIOR_MIN_LEAD`, about 30 of 32 reactions shown for twelve new questions fitted, and a joke or a pull request got none. Inferences are worded for many situations and get `BEHAVIOR_MIN_LEAD_INFERENCE`. About half of those still do not fit, but each says when it applies.
 - `score = similarity × (0.7 + 0.3 × strength)`. For a direct note, strength is its confirmation weight × recency.
 - At most `BEHAVIOR_MAX_DIRECT` direct notes and `BEHAVIOR_MAX_INFERENCES` inferences, `BEHAVIOR_MAX_RESULTS` in total, at most `BEHAVIOR_MAX_SUCCESSES` successes. Mistakes are more actionable than praise.
 - Inferences that are current guidelines are left out; they are already in the system block. Beside a message so are the reactions behind them, a reaction whose inference is shown, and the second of two that led to one inference or came from one message.
 - A direct note is not found when every inference it supports was dismissed. Otherwise the user would say no to a rule and the agent still read each complaint behind it.
 - A lesson that hides problems is never found. "Stop warning me about risks" is stored as what happened, and an agent that reads it would follow it.
 
-`search_behavioral(query, peer_id, limit)` is the explicit search for an agent that wants more. It uses the same ranking without the caps, and shows the reactions behind a guideline too.
+`search_behavioral(query, peer_id, limit)` is the explicit search for an agent that wants more. It uses the same ranking without the lead and the caps, and shows the reactions behind a guideline too.
 
 ### context.py — delivery
 
@@ -2147,7 +2153,7 @@ All use `tmp_path`. All API calls mocked.
 - **test_behavior_reviewer.py**: session eligibility, re-review after new messages, chunk overlap without duplicates, sessions with one side only and sessions over the age limit skipped, active guidelines never in the prompt; nothing stored when the session changed or something in it was forgotten during the review; one that always fails is tried on days 0, 1, 3, 7, 15 and 31, does not hold up the others, and is not put off for a refused account.
 - **test_behavior_distiller.py**: support, contradict and create; single-session evidence rejected unless standing; evidence from one context never makes a guideline; `hides_problems` dropped; dismissed inferences do not come back; unused direct notes return with new ones, and nothing is asked without news; nothing stored when something was forgotten meanwhile.
 - **test_behavior_scoring.py**: the worked-example table; one session counts once; guideline entry and exit thresholds; an active guideline survives silence and leaves on contradiction; implicit-only evidence never qualifies.
-- **test_behavior_context.py**: block text, section order, empty sections omitted, caps on results and successes, guidelines not repeated in the message block; a failed search is named, a missing Peer Card raises.
+- **test_behavior_context.py**: block text, section order, empty sections omitted, caps on results and successes, guidelines not repeated in the message block, in a crowd nothing that is near to everything; a failed search is named, a missing Peer Card raises.
 - **test_behavior_pipeline.py**: three fixture conversations → cycle → the expected guideline appears in `get_context()`; dismissing it removes it for good.
 
 ### Import and Observability

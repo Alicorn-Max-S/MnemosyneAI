@@ -12,10 +12,13 @@ from mnemosyne.behavior.honesty import hides_problems
 from mnemosyne.behavior.scoring import Candidate, Reaction, choose, strength, weight
 from mnemosyne.behavior.validate import Observation
 from mnemosyne.config import (
+    BEHAVIOR_CROWD,
     BEHAVIOR_MAX_DIRECT,
     BEHAVIOR_MAX_INFERENCES,
     BEHAVIOR_MAX_RESULTS,
     BEHAVIOR_MAX_SUCCESSES,
+    BEHAVIOR_MIN_LEAD,
+    BEHAVIOR_MIN_LEAD_INFERENCE,
     BEHAVIOR_RETRY_DAYS,
     BEHAVIOR_REVIEW_MAX_AGE_DAYS,
     BEHAVIOR_SESSION_IDLE_HOURS,
@@ -483,7 +486,8 @@ class BehaviorStore:
             query_embedding: The vector of the question.
             peer_id: Whose notes to search.
             limit: The most results. Without one there are few, chosen to stand beside a
-                message: caps per kind, and nothing said twice.
+                message: caps per kind, nothing said twice, and nothing that is as near to
+                everything else.
         """
         cursor = await self._db.connection.execute(
             """SELECT * FROM behavioral_notes AS n
@@ -503,10 +507,14 @@ class BehaviorStore:
             return []
         matrix = np.stack([np.frombuffer(row["embedding"], dtype=np.float32) for row in rows])
         likeness = matrix @ np.asarray(query_embedding, dtype=np.float32)
+        leads = _leads(rows, matrix, likeness) if limit is None else [True] * len(rows)
         now = datetime.now(UTC)
         results = []
-        for row, similarity in zip(rows, likeness.tolist()):
-            if similarity >= BEHAVIOR_SIMILARITY_FLOOR and not hides_problems(row["lesson"]):
+        for row, similarity, is_ahead in zip(rows, likeness.tolist(), leads):
+            if (
+                similarity >= BEHAVIOR_SIMILARITY_FLOOR and is_ahead
+                and not hides_problems(row["lesson"])
+            ):
                 note = BehavioralNote.from_row(row)
                 sure = note.strength if note.kind == KIND_INFERENCE else weight(Reaction.of(note), now)
                 results.append(BehavioralResult(
@@ -555,6 +563,24 @@ class BehaviorStore:
                 reactions.add(note.source_message_id)
             chosen.append(result)
         return sorted(chosen, key=lambda r: (-r.score, r.note.id))[:BEHAVIOR_MAX_RESULTS]
+
+
+def _leads(rows: Sequence[dict], matrix: np.ndarray, likeness: np.ndarray) -> list[bool]:
+    """Return which notes are nearer to the question than to the other notes.
+
+    Some are near to everything, and would stand beside every message. Among a few notes the
+    average says nothing, so all of them pass.
+    """
+    count = len(rows)
+    if count < BEHAVIOR_CROWD:
+        return [True] * count
+    to_itself = np.einsum("ij,ij->i", matrix, matrix)
+    to_others = (matrix @ matrix.sum(axis=0) - to_itself) / (count - 1)
+    needed = np.array([
+        BEHAVIOR_MIN_LEAD_INFERENCE if row["kind"] == KIND_INFERENCE else BEHAVIOR_MIN_LEAD
+        for row in rows
+    ])
+    return (likeness - to_others >= needed).tolist()
 
 
 def vector_text(trigger: str | None, lesson: str) -> str:
