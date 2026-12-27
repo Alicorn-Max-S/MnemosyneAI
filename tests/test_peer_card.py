@@ -1,8 +1,15 @@
 """The Peer Card, and statements next to the words behind them in search results."""
 
+from datetime import timedelta
+
 import pytest
 
-from mnemosyne.config import LIMITS_WITH_QUOTES, PROFILE_MAX_FACTS, PROFILE_SECTIONS
+from mnemosyne.config import (
+    BUDGET_ON_CARD_DAYS,
+    LIMITS_WITH_QUOTES,
+    PROFILE_MAX_FACTS,
+    PROFILE_SECTIONS,
+)
 from mnemosyne.models import NewNote, Note, RetrievalResult
 from mnemosyne.pipeline.note_writer import NoteWriter
 from mnemosyne.refinement.antisycophancy import apply_epsilon_exploration
@@ -10,6 +17,7 @@ from mnemosyne.retrieval.evidence import add_evidence, fold, shown_notes
 from mnemosyne.retrieval.peer_card import build_peer_card, render_peer_card
 from mnemosyne.retrieval.render import render_note, unscored
 from mnemosyne.retrieval.retriever import Retriever
+from mnemosyne.utils.dates import today
 from tests.fakes import FakeColBERT, FakeEmbedder, FakeZvec
 
 
@@ -96,7 +104,7 @@ async def test_a_corrected_fact_leaves_the_card_at_once(world):
 
 
 async def test_limits_are_ordered_by_kind(world):
-    said = await world.say("I said a lot")
+    said = await world.say("I said a lot", day=str(today()))  # an old budget would leave
     for kind in ("money", "promise", "house", "diet", "fear", "body"):
         await world.conclude(f"The user has a {kind}.", said, section="limits", tags=[kind])
     await world.conclude("The user has one from before.", said, section="limits")
@@ -138,6 +146,17 @@ async def test_only_a_promise_leaves_when_its_date_has_passed(world, words, date
     said = await world.say(words, **dates)
     await world.conclude("The user has something to keep.", said, section="limits", tags=[tag])
     assert bool((await build_peer_card(world.store, world.peer_id)).sections) is stands
+
+
+@pytest.mark.parametrize(("tags", "days", "stands"), [
+    (["money"], BUDGET_ON_CARD_DAYS - 1, True), (["money"], BUDGET_ON_CARD_DAYS + 1, False),
+    (["body"], 3000, True), (["money", "promise"], 3000, True), ([], 3000, True),
+])
+async def test_only_a_budget_leaves_with_age(world, tags, days, stands):
+    said = await world.say("40 at most", day=str(today() - timedelta(days=days)))
+    found = await world.conclude("The user has 40.", said, section="limits", tags=tags)
+    assert bool((await build_peer_card(world.store, world.peer_id)).sections) is stands
+    assert found.id in {r.note.id for r in await world.search("user 40")}
 
 
 # ── Search results ──────────────────────────────────────────────────

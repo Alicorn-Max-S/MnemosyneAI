@@ -5,9 +5,12 @@ evidence, and one whose evidence the user corrects is gone at once. No model wri
 """
 
 import re
+from datetime import timedelta
 
 from mnemosyne.config import (
+    BUDGET_ON_CARD_DAYS,
     LIMIT_KINDS,
+    LIMIT_MONEY,
     LIMIT_PROMISE,
     LIMITS_WITH_QUOTES,
     PROFILE_LIMIT_SECTIONS,
@@ -45,6 +48,13 @@ def _is_kept(result: RetrievalResult) -> bool:
     return bool(ends) and all(end is not None and last_day(end) < today() for end in ends)
 
 
+def _is_old_budget(result: RetrievalResult) -> bool:
+    """Whether a limit is only about money, and the user last spoke of it long ago."""
+    if [t for t in result.note.tags if t in LIMIT_KINDS] != [LIMIT_MONEY]:
+        return False
+    return last_day(result.note.created_at[:10]) < today() - timedelta(days=BUDGET_ON_CARD_DAYS)
+
+
 def _kind_place(result: RetrievalResult) -> int:
     """Return where a limit goes, by its kind."""
     return min(
@@ -59,7 +69,7 @@ async def build_peer_card(
     """Collect the statements that have a place on the card, sections in order.
 
     Limits are never cut: one that is missing can hurt. Only a promise leaves when its
-    date has passed. With more than LIMITS_WITH_QUOTES the lines stand without the user's
+    date has passed, and a budget when it is old. With more than LIMITS_WITH_QUOTES the lines stand without the user's
     words, unless `all_quotes` is set or the user also said the opposite. The rest shares
     PROFILE_MAX_FACTS lines, the most important first.
     """
@@ -74,7 +84,9 @@ async def build_peer_card(
     )[:PROFILE_MAX_FACTS]
     results = await add_evidence(db, [unscored(n, "card") for n in limits + others])
     shown = [
-        r for r in results if r.note.card_section not in PROFILE_LIMIT_SECTIONS or not _is_kept(r)
+        r for r in results
+        if r.note.card_section not in PROFILE_LIMIT_SECTIONS
+        or not (_is_kept(r) or _is_old_budget(r))
     ]
     shown_limits = [r for r in shown if r.note.card_section in PROFILE_LIMIT_SECTIONS]
     if len(shown_limits) > LIMITS_WITH_QUOTES and not all_quotes:

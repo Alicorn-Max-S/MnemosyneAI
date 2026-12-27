@@ -319,10 +319,12 @@ SECTION_LIMITS_OF_OTHERS = "limits_of_others"  # the people and pets around the 
 PROFILE_LIMIT_SECTIONS = [SECTION_LIMITS, SECTION_LIMITS_OF_OTHERS]
 # What kind of limit it is, in the order of the card. It is kept in the statement's tags.
 LIMIT_PROMISE = "promise"
-LIMIT_KINDS = ["body", "fear", "diet", "house", LIMIT_PROMISE, "money"]
+LIMIT_MONEY = "money"
+LIMIT_KINDS = ["body", "fear", "diet", "house", LIMIT_PROMISE, LIMIT_MONEY]
 # A missed one of these can hurt somebody, so either model may name it. The checker alone
 # decides about the others.
 LIMIT_KINDS_THAT_HURT = ["body", "fear", "diet"]
+BUDGET_ON_CARD_DAYS = 180             # after that it was for something bought long ago
 LIMITS_WITH_QUOTES = 30               # with more, an agent's card shows the lines alone
 PROFILE_SECTIONS = [
     *PROFILE_LIMIT_SECTIONS, "preferences", "identity", "professional", "relationships",

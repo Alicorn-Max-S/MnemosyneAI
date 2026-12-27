@@ -325,6 +325,7 @@ PROFILE_MAX_FACTS = 30                # limits are always included and do not co
 PROFILE_LIMIT_SECTIONS = ["limits", "limits_of_others"]   # others: people and pets around the user
 LIMIT_KINDS = ["body", "fear", "diet", "house", "promise", "money"]   # in the order of the card
 LIMIT_KINDS_THAT_HURT = ["body", "fear", "diet"]   # either model may name these, the others only the checker
+BUDGET_ON_CARD_DAYS = 180             # after that it was for something bought long ago
 LIMITS_WITH_QUOTES = 30               # with more, an agent's card shows the lines alone
 PROFILE_SECTIONS = [*PROFILE_LIMIT_SECTIONS, "preferences", "identity", "professional", "relationships"]
 
@@ -1070,6 +1071,7 @@ What an agent should always know, without having to search for it. An allergy mu
 - **Who decides.** The checker, which has to say first what would go wrong. The first model alone can only add a "body", "fear" or "diet", because a missed one can hurt. A limit counts as the user's own only if both models say it is about the user and the statement does not begin with somebody else.
 - A pattern is on the card only as a "body", "fear" or "diet".
 - **A promise leaves the card** when the last date the user gave for it has passed. One without a date stays, and so does one that only has a beginning ("every Sunday from May on").
+- **A budget leaves the card** when the user last spoke of it more than `BUDGET_ON_CARD_DAYS` ago. In a real history most budgets were for one purchase, and half of them were older than that. Search still finds them. No other kind leaves with age: an allergy mentioned once stays.
 - **Length.** Above `LIMITS_WITH_QUOTES` limits an agent gets the lines without their quotes, except where the user also said the opposite. The web app shows all quotes.
 - **It has to be loaded in every conversation.** In two of the test stores, search did not bring a fear of boats into the first ten for "plan a long weekend on one of the islands".
 - Limits are always all included. The other sections share `PROFILE_MAX_FACTS`, highest importance first.
@@ -2119,7 +2121,7 @@ All use `tmp_path`. All API calls mocked.
 - **test_relations.py**: Berlin, Munich and Berlin again in one, two and three cycles; neighbor selection, a short correction paired with the message before it, each answer's effect, numbers block a merge, time decides direction, corrections protected, no cycles, unknown pair numbers ignored.
 - **test_verify.py**: invented IDs, IDs not in the request, quotes not in the source, one occasion only, verdicts other than supported, an agent note as evidence, a hedge the statement dropped, a disputed claim, repeats add evidence, `same_as` with different numbers, one quote is enough for a rule but not a pattern, correcting a source retires the statement and its Peer Card line.
 - **test_statements.py**: what the two models are shown and what is stored of their answers; one second try; a passed-over limit gets one, and a failed second look holds nothing up; the note that names a thing becomes evidence; repeats and wider statements; a corrected statement does not come back.
-- **test_peer_card.py**: built from live statements, limits never cut, sections and kinds of limit in order, a promise leaves after its last date, no quotes in a long list.
+- **test_peer_card.py**: built from live statements, limits never cut, sections and kinds of limit in order, a promise leaves after its last date and a budget after half a year, no quotes in a long list.
 - **test_redo_statements.py**: only what the user did not correct is written again.
 - **test_forget.py**: the unique-word test over every text column, found in the database itself, and the raw bytes of the data folder; other notes from the same message still match their spans; versions and corrections; only tied notes lose lines; no code, no forgetting; words read before by an extraction, an index step or the Dreamer are not stored afterwards; a cut-off forget is finished at the next start; an old SQLite refuses first.
 - **test_gemini_client.py**: submit_batch returns job name, poll_until_done handles states (success/fail/expired), get_results parses inline and file responses. All calls mocked.
