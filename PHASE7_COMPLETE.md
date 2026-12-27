@@ -132,9 +132,20 @@ said that they did not know what memory does not hold.
 - Tracing, once the tool is chosen.
 - An MCP server. The blocks and the errors are written for one, and IDs are in the text.
 - A small local model that says whether memory answers a question. Its verdict takes the
-  place of `MISSING_ANSWER` in `context.py`.
+  place of `MISSING_ANSWER` in `context.py`. A small model that picks and a bigger one that
+  checks did best so far. It has to be tested on more questions, with real memories, and
+  the user labels at least some of any training data.
 - Repeated quotes: who somebody is gets cited with every statement about them.
-- Thumbs up and down, and the confidence of a memory.
+- The thumbs up and down, as a whole.
+- The confidence of a memory: it is 0.8 almost always and nothing uses it. "I think" and
+  "it might" should lower it, which a small model could judge.
+- Cheaper models: DeepSeek does most of the work and costs the most.
+- An extraction model, for example on Superlinked, to fill in the clear version of a note.
+- The ranking: is it worth the time to lift memories that surely answer the question, or
+  is a better reranker enough? A larger share for ColBERT looked better on 120 questions.
+- Memories that depend on something an agent may not have, such as a skill.
+- What came of a request is only saved for imported chats, not for live ones.
+- The next Zvec release: does it still lock up when two calls run at once?
 - For Phase 8: turn off the random swap (`ANTISYC_EPSILON`). One in ten searches trades
   its last result for a random memory, so that the same few do not keep coming up. Being
   shown no longer lifts a memory, so it only adds results that do not fit.
